@@ -67,6 +67,14 @@ export interface PageParagraphs {
 }
 
 export interface EditReport {
+  /** 是否已写入。"check" 模式下本页放不下时为 false，需要用户选择处理方式 */
+  applied: boolean
+  /** 放不下时，超出本页可用空间的行数 */
+  extraLines: number
+  /** 放不下时，能放下的最大缩小比例；null 表示缩到下限也放不下 */
+  compressScale: number | null
+  /** 实际使用的压缩比例（1 表示没压缩） */
+  compressed: number
   lines: number
   overflow: boolean // 排版后超出原段落区域，且没能移动下方内容
   shrink: number // 表格单元格放不下时的缩小比例（1 表示没缩小）

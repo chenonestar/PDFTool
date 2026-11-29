@@ -85,19 +85,29 @@
     versions = versions.map((v, i) => (page === undefined || i === page ? v + 1 : v))
   }
 
-  async function applyEdit(text: string) {
+  // 本页放不下时的选择框
+  let fitAsk: { text: string; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
+
+  async function applyEdit(text: string, mode: "check" | "compress" | "force" = "check") {
     if (!doc || !editing) return
     const t = editing
+    fitAsk = null
     busy = true
     try {
       const t0 = performance.now()
-      const r = await engine.edit(doc.id, t.page, t.para.id, text)
+      const r = await engine.edit(doc.id, t.page, t.para.id, text, mode)
+      if (!r.report.applied) {
+        // 没有写入：编辑框保持打开，让用户选择怎么处理
+        fitAsk = { text, lines: r.report.lines, oldLines: t.para.lines, extraLines: r.report.extraLines, compressScale: r.report.compressScale }
+        return
+      }
       hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
       editing = null
       bump(t.page)
       const notes: string[] = []
       const rep = r.report
-      if (rep.overflow) notes.push(`文字排成 ${rep.lines} 行，超出原段落区域，可能与下方内容重叠`)
+      if (rep.overflow) notes.push(`本页下方空间不够，文字与下方内容重叠`)
+      if (rep.compressed < 1) notes.push(`本段字号和行距已缩小到 ${Math.round(rep.compressed * 100)}%`)
       if (rep.shiftBlocked) notes.push(rep.shiftBlocked)
       if (rep.shrink < 1) notes.push(`单元格放不下，字号已缩小到 ${Math.round(rep.shrink * 100)}%`)
       if (rep.missingChars) notes.push(`系统字体中找不到「${rep.missingChars}」，已省略`)
@@ -230,6 +240,48 @@
     <span>{status}</span>
   </footer>
 </div>
+
+{#if fitAsk}
+  <div class="modal-bg">
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="modal wide"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="fit-title"
+      data-testid="fit-dialog"
+      tabindex="-1"
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation()
+          fitAsk = null
+        }
+      }}
+    >
+      <h3 id="fit-title">本页放不下这么多文字</h3>
+      <p>
+        这段文字排成 {fitAsk.lines} 行（原来 {fitAsk.oldLines} 行），本页下方的空间还差约 <b>{fitAsk.extraLines} 行</b>，后面的内容没法再往下移。
+      </p>
+      <div class="choices">
+        <!-- svelte-ignore a11y_autofocus -->
+        <button class="choice" autofocus onclick={() => (fitAsk = null)} data-testid="fit-back">
+          <b>返回修改</b><span>回到编辑框，删减一些文字</span>
+        </button>
+        <button class="choice" disabled={!fitAsk.compressScale} onclick={() => applyEdit(fitAsk!.text, "compress")} data-testid="fit-compress">
+          <b>压缩以适应</b>
+          {#if fitAsk.compressScale}
+            <span>本段字号和行距缩小到 {Math.round(fitAsk.compressScale * 100)}%，正好放下</span>
+          {:else}
+            <span>需要缩小到 85% 以下才放得下，效果太差，不提供</span>
+          {/if}
+        </button>
+        <button class="choice" onclick={() => applyEdit(fitAsk!.text, "force")} data-testid="fit-force">
+          <b>仍然修改</b><span>照样写入，文字会与下方内容重叠</span>
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if pw}
   <div class="modal-bg">
@@ -377,6 +429,34 @@
     border: 1px solid var(--line);
     border-radius: 4px;
     font-size: 14px;
+  }
+  .modal.wide {
+    width: 440px;
+  }
+  .modal p {
+    margin: 0 0 14px;
+    font-size: 13px;
+    line-height: 1.7;
+    color: var(--muted);
+  }
+  .choices {
+    display: grid;
+    gap: 8px;
+  }
+  .choice {
+    display: grid;
+    gap: 2px;
+    text-align: left;
+    padding: 9px 12px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .choice span {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .choice:disabled span {
+    color: #a3a8b0;
   }
   .err {
     color: var(--warn);

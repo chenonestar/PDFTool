@@ -122,7 +122,13 @@ export class EditorDoc {
   }
 
   /** 段落编辑：提取 → 只删文字 → 排版 → 写回。整个过程是一次可撤销操作。 */
-  async editParagraph(pageIndex: number, paraId: number, newText: string): Promise<EditReport> {
+  /**
+   * mode：
+   * - "check"：本页放得下就直接修改；放不下时不修改，返回 applied=false 和可选的处理方式
+   * - "compress"：放不下时缩小本段字号和行距（最多到 85%）再写入
+   * - "force"：放不下也照样写入（会与下方内容重叠）
+   */
+  async editParagraph(pageIndex: number, paraId: number, newText: string, mode: EditMode = "force"): Promise<EditReport> {
     const { styles, paragraphs } = this.paragraphs(pageIndex)
     const para = paragraphs.find((p) => p.id === paraId)
     if (!para) throw new Error("段落不存在")
@@ -193,7 +199,49 @@ export class EditorDoc {
 
     // 段落高度变了：下方内容跟着上移 / 下移（表格单元格除外）
     const empty = chars.every((c) => /\s/.test(c))
-    const plan = para.cell ? null : this.planShift(pageIndex, para, empty ? 0 : lines.length)
+    const last = para.lines[para.lines.length - 1]
+    const descent = last.bbox[3] - last.baseline
+    const bottomOf = (bl: number[], sc: number) => bl[bl.length - 1] + descent * sc
+    let scale = 1
+    let baselines = lineBaselines(para, lines.length, 1)
+    let plan = para.cell ? null : this.planShift(pageIndex, para, empty ? null : bottomOf(baselines, 1))
+    const fits = (pl: ShiftPlan | null) => !pl || pl.delta <= pl.room + 0.5
+
+    if (!fits(plan)) {
+      // 找能放下的最大缩小比例（字号和行距一起缩，最多到 85%）
+      const baseSizes = runStyles.map((r) => r.size)
+      const relayout = (sc: number) => {
+        runStyles.forEach((r, i) => (r.size = baseSizes[i] * sc))
+        lines = layoutParagraph(layoutChars, measure, width, indent)
+        baselines = lineBaselines(para, lines.length, sc)
+      }
+      let compressScale: number | null = null
+      for (let k = 99; k >= MIN_COMPRESS * 100; k--) {
+        relayout(k / 100)
+        if (bottomOf(baselines, k / 100) - para.bbox[3] <= plan!.room + 0.5) {
+          compressScale = k / 100
+          break
+        }
+      }
+      if (mode === "compress" && compressScale) {
+        scale = compressScale
+        relayout(scale)
+        plan = this.planShift(pageIndex, para, bottomOf(baselines, scale))
+      } else {
+        relayout(1)
+        if (mode === "check") {
+          const over = plan!.delta - plan!.room
+          return {
+            ...emptyReport(),
+            applied: false,
+            lines: lines.length,
+            extraLines: Math.max(1, Math.ceil(over / para.pitch - 0.05)),
+            compressScale,
+          }
+        }
+        plan!.blocked = "下方空间不够，后面的内容没有移动，与下方内容重叠"
+      }
+    }
 
     // 3–4. 删除原文字并写回新文字（一次 journal 操作）
     this.doc.beginOperation("编辑段落")
@@ -201,7 +249,7 @@ export class EditorDoc {
       const move = plan && !plan.blocked && plan.members.length ? plan : null
       const form = move ? this.captureRegion(pageIndex, move.region) : null
       this.redactParagraph(pageIndex, para, move?.region)
-      if (!empty) this.writeLines(pageIndex, para, lines, runStyles)
+      if (!empty) this.writeLines(pageIndex, para, lines, runStyles, baselines)
       if (move && form) this.drawShifted(pageIndex, form, move.region, move.delta)
       this.doc.endOperation()
     } catch (e) {
@@ -212,8 +260,12 @@ export class EditorDoc {
 
     const moved = plan && !plan.blocked ? plan.members.length : 0
     return {
+      applied: true,
+      extraLines: 0,
+      compressScale: null,
+      compressed: scale,
       lines: lines.length,
-      overflow: lines.length > para.lines.length && !moved && shrink === 1,
+      overflow: !!plan?.blocked,
       shrink,
       moved,
       movedBy: moved ? plan!.delta : 0,
@@ -228,11 +280,8 @@ export class EditorDoc {
    * 计算段落高度变化后，下方需要移动的内容：同一栏里、紧接着的段落，
    * 遇到线条 / 图片 / 色块、跨栏内容或很大的空白（页脚）就停下。
    */
-  private planShift(pageIndex: number, para: Paragraph, newLineCount: number): ShiftPlan | null {
+  private planShift(pageIndex: number, para: Paragraph, newBottom: number | null): ShiftPlan {
     const { paragraphs, obstacles } = this.paragraphs(pageIndex)
-    const n = para.lines.length
-    const last = para.lines[n - 1]
-    const descent = last.bbox[3] - last.baseline
     const colL = Math.min(para.left, para.bbox[0])
     const colR = Math.max(para.right, para.bbox[2])
     const xOverlap = (b: Rect4) => Math.min(b[2], colR) - Math.max(b[0], colL)
@@ -244,7 +293,9 @@ export class EditorDoc {
 
     const members: Paragraph[] = []
     let bottom = para.bbox[3]
-    let limit = this.pageBounds(pageIndex)[3] - 15
+    // 下边界：不占用页面下边距（按约 2.5 厘米估计）；原有内容本来就更靠下时以原有内容为准
+    const contentBottom = Math.max(...paragraphs.map((p) => p.bbox[3]))
+    let limit = Math.max(contentBottom, this.pageBounds(pageIndex)[3] - 72)
     for (const p of inCol) {
       const gap = p.bbox[1] - bottom
       if (gap > Math.max(p.size * 4, 40) || obs.some((o) => o[1] < p.bbox[3] && o[3] > bottom)) {
@@ -256,23 +307,17 @@ export class EditorDoc {
     }
     for (const o of obs) if (o[1] >= bottom - 0.5) limit = Math.min(limit, o[1])
 
-    let delta: number
-    if (newLineCount === 0) {
-      // 整段删除：下方内容上移到本段原来的位置
-      delta = members.length ? -(members[0].bbox[1] - para.bbox[1]) : 0
-    } else {
-      const base = newLineCount <= n ? para.lines[newLineCount - 1].baseline : last.baseline + para.pitch * (newLineCount - n)
-      delta = base + descent - para.bbox[3]
-    }
-    if (Math.abs(delta) < 0.5 || !members.length) return { members: [], region: [0, 0, 0, 0], delta: 0 }
+    // 整段删除时下方内容上移到本段原来的位置；否则按新的段落底部计算
+    const delta = newBottom === null ? (members.length ? -(members[0].bbox[1] - para.bbox[1]) : 0) : newBottom - para.bbox[3]
+    // 本段（以及要跟着下移的内容）最多还能往下长多少
+    const room = limit - 1 - bottom
+    if (Math.abs(delta) < 0.5 || !members.length) return { members: [], region: [0, 0, 0, 0], delta, room }
 
     const x0 = Math.min(colL, ...members.map((m) => m.bbox[0])) - 2
     const x1 = Math.max(colR, ...members.map((m) => m.bbox[2])) + 2
     const y0 = (para.bbox[3] + members[0].bbox[1]) / 2
     const y1 = Math.min(bottom + 2, (bottom + limit) / 2)
-    const plan: ShiftPlan = { members, region: [x0, y0, x1, y1], delta }
-    if (delta > 0 && bottom + delta > limit - 1) plan.blocked = "下方空间不够，后面的内容没有移动，可能重叠"
-    return plan
+    return { members, region: [x0, y0, x1, y1], delta, room }
   }
 
   /** 把页面上 region 区域内的原始内容（保留原字体）复制成一个 Form XObject */
@@ -380,7 +425,7 @@ export class EditorDoc {
     return ref
   }
 
-  private writeLines(pageIndex: number, para: Paragraph, lines: ReturnType<typeof layoutParagraph>, runStyles: RunStyle[]) {
+  private writeLines(pageIndex: number, para: Paragraph, lines: ReturnType<typeof layoutParagraph>, runStyles: RunStyle[], baselines: number[]) {
     const page = this.doc.loadPage(pageIndex)
     const pageObj = page.getObject()
     const res = ownResources(this.doc, pageObj)
@@ -431,10 +476,9 @@ export class EditorDoc {
     const inv = mupdf.Matrix.invert(page.getTransform())
     const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
     const out: string[] = []
-    const lastBase = para.lines[para.lines.length - 1].baseline
     lines.forEach((line, li) => {
       if (!line.chars.length) return
-      const baseline = li < para.lines.length ? para.lines[li].baseline : lastBase + para.pitch * (li - para.lines.length + 1)
+      const baseline = baselines[li]
       let x0: number
       if (para.align === "center") x0 = (para.left + para.right) / 2 - line.width / 2
       else if (para.align === "right") x0 = para.right - line.width
@@ -508,11 +552,37 @@ export class EditorDoc {
   }
 }
 
+export type EditMode = "check" | "compress" | "force"
+
+/** "压缩以适应"时字号和行距最多缩小到的比例 */
+export const MIN_COMPRESS = 0.85
+
 interface ShiftPlan {
   members: Paragraph[]
   region: Rect4
   delta: number
+  room: number
   blocked?: string
+}
+
+/** 每一行的基线位置：沿用原段落的行距；scale<1 时（压缩）以段落顶部为准按比例缩小 */
+function lineBaselines(para: Paragraph, n: number, scale: number): number[] {
+  const out: number[] = []
+  const orig = para.lines.length
+  const top = para.bbox[1]
+  const b0 = top + (para.lines[0].baseline - top) * scale
+  for (let i = 0; i < Math.max(n, 1); i++) {
+    if (scale === 1) out.push(i < orig ? para.lines[i].baseline : para.lines[orig - 1].baseline + para.pitch * (i - orig + 1))
+    else out.push(b0 + para.pitch * scale * i)
+  }
+  return out
+}
+
+function emptyReport(): EditReport {
+  return {
+    applied: true, extraLines: 0, compressScale: null, compressed: 1, lines: 0, overflow: false, shrink: 1,
+    moved: 0, movedBy: 0, shiftBlocked: "", fonts: [], synthBold: false, missingChars: "",
+  }
 }
 
 function transformRect(r: Rect4 | number[], m: mupdf.Matrix): Rect4 {

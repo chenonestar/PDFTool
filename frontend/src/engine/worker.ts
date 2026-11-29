@@ -1,5 +1,5 @@
 // PDF 引擎 Worker：所有 mupdf 操作都在这里执行，界面线程不卡。
-import { EditorDoc } from "./editor.ts"
+import { EditorDoc, type EditMode } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
 import type { Rect4 } from "./types.ts"
 
@@ -65,9 +65,9 @@ const methods = {
       })),
     }
   },
-  async edit(id: number, page: number, paraId: number, text: string) {
+  async edit(id: number, page: number, paraId: number, text: string, mode: EditMode = "check") {
     const d = get(id)
-    const report = await d.editParagraph(page, paraId, text)
+    const report = await d.editParagraph(page, paraId, text, mode)
     return { report, ...state(d) }
   },
   undo(id: number) {
