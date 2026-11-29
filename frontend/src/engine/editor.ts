@@ -74,9 +74,11 @@ export class EditorDoc {
     return [b[0], b[1], b[2], b[3]]
   }
 
-  render(i: number, scale: number): RenderResult {
+  /** rotate：额外旋转的角度（打印时把横向页面转成适合纸张的方向） */
+  render(i: number, scale: number, rotate = 0): RenderResult {
     const page = this.doc.loadPage(i)
-    const pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true)
+    const m = rotate ? mupdf.Matrix.concat(mupdf.Matrix.scale(scale, scale), mupdf.Matrix.rotate(rotate)) : mupdf.Matrix.scale(scale, scale)
+    const pix = page.toPixmap(m, mupdf.ColorSpace.DeviceRGB, false, true)
     const w = pix.getWidth()
     const h = pix.getHeight()
     const n = pix.getNumberOfComponents()

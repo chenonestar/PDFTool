@@ -159,6 +159,22 @@ const saved = await (await fetch(`${BASE}/api/settings`)).json()
 check(saved.backupDays === 7 && saved.defaultZoom === "1.5", "设置已写入 settings.json")
 await fetch(`${BASE}/api/settings`, { method: "POST", body: JSON.stringify({ ...saved, backupDays: 30, defaultZoom: "fit-width" }) })
 
+console.log("== 打印（开发服务器的假打印机）")
+if (process.env.FAKE_PRINTER) {
+  fs.rmSync(process.env.FAKE_PRINTER, { recursive: true, force: true })
+  await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/08-横向纵向混排.pdf"))}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.keyboard.press("Control+p")
+  await page.getByTestId("print-dialog").waitFor()
+  await act(() => page.getByTestId("print-dialog").locator('button[type="submit"]').click(), /已送到打印机/)
+  const files = fs.readdirSync(process.env.FAKE_PRINTER).sort()
+  check(files.length === 2, `送出 ${files.length} 页：${files.join("，")}`)
+  // 文件名里有位图尺寸和纸上尺寸：横向页自动旋转后应该是竖的，并且适合纸张
+  const dims = files.map((f) => f.match(/-(\d+)x(\d+)-on-(\d+)x(\d+)/).slice(1).map(Number))
+  check(dims.every(([w, h, dw, dh]) => h > w && dh > dw), "横向页面自动旋转成纵向")
+  check(dims.every(([, , dw, dh]) => Math.abs(dw - 4662) <= 2 || Math.abs(dh - 6714) <= 2), "缩放到适合纸张")
+} else console.log("  （跳过：未设置 FAKE_PRINTER）")
+
 console.log("== 加密文件")
 await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/06-加密-密码1234.pdf"))}`)
 await page.getByTestId("password").fill("0000")

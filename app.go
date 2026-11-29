@@ -5,6 +5,8 @@ import (
 	"sync"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"pdftool/internal/printing"
 )
 
 // App 提供原生对话框、窗口控制等少量控制类绑定。文件字节流不走这里。
@@ -71,6 +73,16 @@ func (a *App) SaveAsDialog(defaultName string) (string, error) {
 		DefaultFilename: defaultName,
 		Filters:         pdfFilter,
 	})
+}
+
+// PrintBegin 弹出系统打印对话框并开始打印任务；用户取消时返回 nil。
+func (a *App) PrintBegin(opts printing.Options) (*printing.Job, error) {
+	return printing.Begin(opts)
+}
+
+// PrintEnd 结束打印任务；abort 为 true 表示取消。
+func (a *App) PrintEnd(id string, abort bool) error {
+	return printing.End(id, abort)
 }
 
 // SetTitle 设置窗口标题。

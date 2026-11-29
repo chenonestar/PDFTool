@@ -1,0 +1,240 @@
+//go:build windows
+
+package printing
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var (
+	comdlg32 = windows.NewLazySystemDLL("comdlg32.dll")
+	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
+	user32   = windows.NewLazySystemDLL("user32.dll")
+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+
+	procPrintDlgW            = comdlg32.NewProc("PrintDlgW")
+	procCommDlgExtendedError = comdlg32.NewProc("CommDlgExtendedError")
+	procStartDocW            = gdi32.NewProc("StartDocW")
+	procStartPage            = gdi32.NewProc("StartPage")
+	procEndPage              = gdi32.NewProc("EndPage")
+	procEndDoc               = gdi32.NewProc("EndDoc")
+	procAbortDoc             = gdi32.NewProc("AbortDoc")
+	procDeleteDC             = gdi32.NewProc("DeleteDC")
+	procGetDeviceCaps        = gdi32.NewProc("GetDeviceCaps")
+	procStretchDIBits        = gdi32.NewProc("StretchDIBits")
+	procSetStretchBltMode    = gdi32.NewProc("SetStretchBltMode")
+	procSetBrushOrgEx        = gdi32.NewProc("SetBrushOrgEx")
+	procGetForegroundWindow  = user32.NewProc("GetForegroundWindow")
+	procGlobalFree           = kernel32.NewProc("GlobalFree")
+)
+
+// PRINTDLGW（64 位下按自然对齐，大小 120 字节）
+type printDlg struct {
+	lStructSize         uint32
+	hwndOwner           uintptr
+	hDevMode            uintptr
+	hDevNames           uintptr
+	hDC                 uintptr
+	Flags               uint32
+	nFromPage           uint16
+	nToPage             uint16
+	nMinPage            uint16
+	nMaxPage            uint16
+	nCopies             uint16
+	hInstance           uintptr
+	lCustData           uintptr
+	lpfnPrintHook       uintptr
+	lpfnSetupHook       uintptr
+	lpPrintTemplateName uintptr
+	lpSetupTemplateName uintptr
+	hPrintTemplate      uintptr
+	hSetupTemplate      uintptr
+}
+
+type docInfo struct {
+	cbSize       int32
+	lpszDocName  *uint16
+	lpszOutput   *uint16
+	lpszDatatype *uint16
+	fwType       uint32
+}
+
+type bitmapInfoHeader struct {
+	biSize          uint32
+	biWidth         int32
+	biHeight        int32
+	biPlanes        uint16
+	biBitCount      uint16
+	biCompression   uint32
+	biSizeImage     uint32
+	biXPelsPerMeter int32
+	biYPelsPerMeter int32
+	biClrUsed       uint32
+	biClrImportant  uint32
+}
+
+const (
+	pdPageNums                = 0x2
+	pdNoSelection             = 0x4
+	pdReturnDC                = 0x100
+	pdUseDevModeCopiesAndColl = 0x40000
+	horzRes                   = 8
+	vertRes                   = 10
+	logPixelsX                = 88
+	logPixelsY                = 90
+	halftone                  = 4
+	srcCopy                   = 0x00CC0020
+	dibRGBColors              = 0
+)
+
+// job 的所有 GDI 调用都在 run() 所在的锁定线程上执行
+type job struct {
+	Job
+	hdc   uintptr
+	calls chan func()
+}
+
+func (j *job) do(f func() error) error {
+	done := make(chan error, 1)
+	j.calls <- func() { done <- f() }
+	return <-done
+}
+
+func (j *job) run() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for f := range j.calls {
+		f()
+	}
+}
+
+func Begin(opts Options) (*Job, error) {
+	j := &job{calls: make(chan func())}
+	go j.run()
+	var started bool
+	err := j.do(func() error {
+		pages := opts.Pages
+		if pages < 1 {
+			pages = 1
+		}
+		if pages > 0xFFFF {
+			pages = 0xFFFF
+		}
+		owner, _, _ := procGetForegroundWindow.Call()
+		pd := printDlg{
+			hwndOwner: owner,
+			Flags:     pdReturnDC | pdNoSelection | pdUseDevModeCopiesAndColl,
+			nFromPage: 1,
+			nToPage:   uint16(pages),
+			nMinPage:  1,
+			nMaxPage:  uint16(pages),
+			nCopies:   1,
+		}
+		pd.lStructSize = uint32(unsafe.Sizeof(pd))
+		ok, _, _ := procPrintDlgW.Call(uintptr(unsafe.Pointer(&pd)))
+		if pd.hDevMode != 0 {
+			procGlobalFree.Call(pd.hDevMode)
+		}
+		if pd.hDevNames != 0 {
+			procGlobalFree.Call(pd.hDevNames)
+		}
+		if ok == 0 {
+			if code, _, _ := procCommDlgExtendedError.Call(); code != 0 {
+				return fmt.Errorf("打开打印对话框失败（错误码 %#x）", code)
+			}
+			return nil // 用户取消
+		}
+		if pd.hDC == 0 {
+			return errors.New("没有得到打印机设备")
+		}
+		j.hdc = pd.hDC
+		j.From, j.To = 1, pages
+		if pd.Flags&pdPageNums != 0 {
+			j.From, j.To = int(pd.nFromPage), int(pd.nToPage)
+		}
+		caps := func(i int) int { v, _, _ := procGetDeviceCaps.Call(j.hdc, uintptr(i)); return int(int32(v)) }
+		j.DPIX, j.DPIY = caps(logPixelsX), caps(logPixelsY)
+		j.PrintW, j.PrintH = caps(horzRes), caps(vertRes)
+		name, _ := windows.UTF16PtrFromString(opts.DocName)
+		di := docInfo{lpszDocName: name}
+		di.cbSize = int32(unsafe.Sizeof(di))
+		if r, _, _ := procStartDocW.Call(j.hdc, uintptr(unsafe.Pointer(&di))); int32(r) <= 0 {
+			procDeleteDC.Call(j.hdc)
+			return errors.New("打印机无法开始打印任务")
+		}
+		procSetStretchBltMode.Call(j.hdc, halftone)
+		procSetBrushOrgEx.Call(j.hdc, 0, 0, 0)
+		started = true
+		return nil
+	})
+	if err != nil || !started {
+		close(j.calls)
+		return nil, err
+	}
+	mu.Lock()
+	j.ID = newID()
+	jobs[j.ID] = j
+	mu.Unlock()
+	return &j.Job, nil
+}
+
+func (j *job) page(px []byte, w, h, dw, dh int) error {
+	// RGBA → BGRA（32 位 DIB）
+	for i := 0; i+3 < len(px); i += 4 {
+		px[i], px[i+2] = px[i+2], px[i]
+	}
+	return j.do(func() error {
+		if r, _, _ := procStartPage.Call(j.hdc); int32(r) <= 0 {
+			return errors.New("打印机无法开始新的一页")
+		}
+		bi := bitmapInfoHeader{biWidth: int32(w), biHeight: -int32(h), biPlanes: 1, biBitCount: 32}
+		bi.biSize = uint32(unsafe.Sizeof(bi))
+		x := (j.PrintW - dw) / 2
+		y := (j.PrintH - dh) / 2
+		if x < 0 {
+			x = 0
+		}
+		if y < 0 {
+			y = 0
+		}
+		r, _, _ := procStretchDIBits.Call(j.hdc, uintptr(x), uintptr(y), uintptr(dw), uintptr(dh),
+			0, 0, uintptr(w), uintptr(h), uintptr(unsafe.Pointer(&px[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors, srcCopy)
+		if int32(r) <= 0 {
+			procEndPage.Call(j.hdc)
+			return errors.New("向打印机输出页面失败")
+		}
+		if r, _, _ := procEndPage.Call(j.hdc); int32(r) <= 0 {
+			return errors.New("打印机无法结束这一页")
+		}
+		return nil
+	})
+}
+
+// End 结束打印任务；abort 为 true 时取消（已送出的页可能仍会打印）。
+func End(id string, abort bool) error {
+	j, err := getJob(id)
+	if err != nil {
+		return err
+	}
+	mu.Lock()
+	delete(jobs, id)
+	mu.Unlock()
+	err = j.do(func() error {
+		defer procDeleteDC.Call(j.hdc)
+		if abort {
+			procAbortDoc.Call(j.hdc)
+			return nil
+		}
+		if r, _, _ := procEndDoc.Call(j.hdc); int32(r) <= 0 {
+			return errors.New("打印任务没有正常结束")
+		}
+		return nil
+	})
+	close(j.calls)
+	return err
+}

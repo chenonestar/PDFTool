@@ -42,8 +42,8 @@ const methods = {
     for (let i = 0; i < d.pageCount; i++) bounds.push(d.pageBounds(i))
     return { pages: d.pageCount, bounds, ...state(d) }
   },
-  render(id: number, page: number, scale: number) {
-    return get(id).render(page, scale)
+  render(id: number, page: number, scale: number, rotate = 0) {
+    return get(id).render(page, scale, rotate)
   },
   paragraphs(id: number, page: number) {
     const { styles, paragraphs } = get(id).paragraphs(page)

@@ -13,6 +13,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 
 	"pdftool/internal/backend"
+	"pdftool/internal/printing"
 )
 
 //go:embed all:frontend/dist
@@ -44,6 +45,7 @@ func main() {
 		Store:        store,
 		Fonts:        &backend.FontIndex{Dirs: backend.DefaultFontDirs()},
 		StartupFiles: pdfArgs(os.Args[1:]),
+		Print:        printing.Handler(),
 	}
 	app := NewApp()
 

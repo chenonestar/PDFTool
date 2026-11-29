@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Server 把后端能力以 /api/ 下的 HTTP 接口暴露给前端。
@@ -13,10 +14,15 @@ type Server struct {
 	Store        *Store
 	Fonts        *FontIndex
 	StartupFiles []string
+	Print        http.Handler // /api/print/ 下的接口（打印），可以为空
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if strings.HasPrefix(r.URL.Path, "/api/print/") && s.Print != nil {
+		s.Print.ServeHTTP(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/api/file":
 		s.getFile(w, r)
