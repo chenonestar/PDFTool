@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte"
   import type { Engine } from "./engine"
-  import type { CharStyle, EditTarget, ParaView, Rect4 } from "./types"
+  import type { CharStyle, EditTarget, ParaView, Rect4, Selection } from "./types"
 
   interface Props {
     engine: Engine
@@ -9,14 +9,21 @@
     index: number
     bounds: Rect4
     zoom: number
+    rotate: number
     version: number
     editMode: boolean
     editing: EditTarget | null
+    hits: Rect4[][] // 本页的搜索结果
+    activeHit: Rect4[] | null // 当前选中的那一处
+    selection: Selection | null
     onpick: (t: EditTarget) => void
+    onselect: (s: Selection | null) => void
+    root?: HTMLElement | null // 懒加载用的滚动容器
   }
-  let { engine, docId, index, bounds, zoom, version, editMode, editing, onpick }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, editMode, editing, hits, activeHit, selection, onpick, onselect, root = null }: Props = $props()
 
   let el: HTMLDivElement
+  let inner: HTMLDivElement
   let canvas: HTMLCanvasElement
   let visible = $state(false)
   let renderedKey = ""
@@ -26,9 +33,17 @@
 
   const w = $derived((bounds[2] - bounds[0]) * zoom)
   const h = $derived((bounds[3] - bounds[1]) * zoom)
+  const sideways = $derived(rotate === 90 || rotate === 270)
+  const outerW = $derived(sideways ? h : w)
+  const outerH = $derived(sideways ? w : h)
+  // 旋转只影响显示：内层按原方向排版，整体用 CSS 旋转
+  const innerStyle = $derived(
+    `width:${w}px;height:${h}px;transform:translate(${(outerW - w) / 2}px,${(outerH - h) / 2}px) rotate(${rotate}deg)`,
+  )
+  const canEdit = $derived(editMode && rotate === 0)
 
   onMount(() => {
-    const io = new IntersectionObserver((es) => (visible = es[0].isIntersecting), { rootMargin: "600px 0px" })
+    const io = new IntersectionObserver((es) => (visible = es[0].isIntersecting), { root, rootMargin: "600px 0px" })
     io.observe(el)
     return () => io.disconnect()
   })
@@ -50,7 +65,7 @@
 
   $effect(() => {
     const key = `${version}`
-    if (!visible || !editMode || key === parasKey) return
+    if (!visible || !canEdit || key === parasKey) return
     parasKey = key
     engine.paragraphs(docId, index).then((r) => {
       if (parasKey !== key) return
@@ -59,37 +74,120 @@
     })
   })
 
-  const box = (b: Rect4) =>
-    `left:${(b[0] - bounds[0]) * zoom - 2}px;top:${(b[1] - bounds[1]) * zoom - 2}px;width:${(b[2] - b[0]) * zoom + 4}px;height:${(b[3] - b[1]) * zoom + 4}px`
+  const box = (b: Rect4, pad = 0) =>
+    `left:${(b[0] - bounds[0]) * zoom - pad}px;top:${(b[1] - bounds[1]) * zoom - pad}px;width:${(b[2] - b[0]) * zoom + pad * 2}px;height:${(b[3] - b[1]) * zoom + pad * 2}px`
+
+  // ---- 拖动选取文字（非编辑模式） ----
+  // 鼠标位置换算成页面坐标（考虑旋转）
+  function toPage(e: MouseEvent): [number, number] {
+    const r = el.getBoundingClientRect()
+    const vx = e.clientX - r.left
+    const vy = e.clientY - r.top
+    let ux = vx
+    let uy = vy
+    if (rotate === 90) [ux, uy] = [vy, h - vx]
+    else if (rotate === 180) [ux, uy] = [w - vx, h - vy]
+    else if (rotate === 270) [ux, uy] = [w - vy, vx]
+    return [bounds[0] + ux / zoom, bounds[1] + uy / zoom]
+  }
+
+  let dragFrom: [number, number] | null = null
+  let pending = false
+  let last: [number, number] | null = null
+  function down(e: MouseEvent) {
+    if (canEdit || e.button !== 0) return
+    e.preventDefault()
+    dragFrom = toPage(e)
+    onselect(null)
+    window.addEventListener("mousemove", move)
+    window.addEventListener("mouseup", up, { once: true })
+  }
+  function move(e: MouseEvent) {
+    if (!dragFrom) return
+    last = toPage(e)
+    if (pending) return
+    pending = true
+    requestAnimationFrame(async () => {
+      pending = false
+      if (!dragFrom || !last) return
+      const r = await engine.select(docId, index, dragFrom, last)
+      if (dragFrom) onselect(r.rects.length ? { page: index, ...r } : null)
+    })
+  }
+  function up(e: MouseEvent) {
+    window.removeEventListener("mousemove", move)
+    const a = dragFrom
+    dragFrom = null
+    if (!a) return
+    const b = toPage(e)
+    if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 1) return onselect(null)
+    engine.select(docId, index, a, b).then((r) => onselect(r.rects.length ? { page: index, ...r } : null))
+  }
 </script>
 
-<div class="page" bind:this={el} style="width:{w}px;height:{h}px" data-page={index}>
-  <canvas bind:this={canvas} style="width:{w}px;height:{h}px"></canvas>
-  {#if editMode}
-    {#each paras as p (p.id)}
-      {#if !(editing && editing.page === index && editing.para.id === p.id)}
-        <button
-          class="para"
-          style={box(p.bbox)}
-          title="点击编辑这段文字"
-          data-para={p.id}
-          onclick={() => onpick({ page: index, para: p, style: styles[p.style] })}
-          aria-label={"编辑段落：" + p.text.slice(0, 20)}
-        ></button>
-      {/if}
+<div class="page" bind:this={el} style="width:{outerW}px;height:{outerH}px" data-page={index}>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="inner" bind:this={inner} style={innerStyle} class:selectable={!canEdit} onmousedown={down}>
+    <canvas bind:this={canvas} style="width:{w}px;height:{h}px"></canvas>
+    {#each hits as hit, hi (hi)}
+      {#each hit as r, ri (ri)}
+        <div class="hit" class:active={!!activeHit && activeHit[0]?.join() === hit[0]?.join()} style={box(r, 1)}></div>
+      {/each}
     {/each}
-  {/if}
+    {#if selection && selection.page === index}
+      {#each selection.rects as r, ri (ri)}
+        <div class="sel" style={box(r)}></div>
+      {/each}
+    {/if}
+    {#if canEdit}
+      {#each paras as p (p.id)}
+        {#if !(editing && editing.page === index && editing.para.id === p.id)}
+          <button
+            class="para"
+            style={box(p.bbox, 2)}
+            title="点击编辑这段文字"
+            data-para={p.id}
+            onclick={() => onpick({ page: index, para: p, style: styles[p.style] })}
+            aria-label={"编辑段落：" + p.text.slice(0, 20)}
+          ></button>
+        {/if}
+      {/each}
+    {/if}
+  </div>
 </div>
 
 <style>
   .page {
     position: relative;
+  }
+  .inner {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: center center;
     background: #fff;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.04);
-    margin: 0 auto 16px;
+  }
+  .inner.selectable {
+    cursor: text;
   }
   canvas {
     display: block;
+  }
+  .hit {
+    position: absolute;
+    background: rgba(255, 200, 0, 0.35);
+    border-radius: 2px;
+    pointer-events: none;
+  }
+  .hit.active {
+    background: rgba(255, 120, 0, 0.45);
+    box-shadow: 0 0 0 1.5px rgba(230, 100, 0, 0.9);
+  }
+  .sel {
+    position: absolute;
+    background: rgba(31, 111, 235, 0.28);
+    pointer-events: none;
   }
   .para {
     position: absolute;

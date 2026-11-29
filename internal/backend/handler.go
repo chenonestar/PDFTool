@@ -26,6 +26,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.Fonts.Faces())
 	case "/api/font":
 		s.getFont(w, r)
+	case "/api/settings":
+		s.settings(w, r)
+	case "/api/recent":
+		s.recent(w, r)
 	case "/api/startup":
 		files := s.StartupFiles
 		if files == nil {
@@ -96,6 +100,30 @@ func (s *Server) getFont(w http.ResponseWriter, r *http.Request) {
 	st, _ := f.Stat()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	http.ServeContent(w, r, filepath.Base(face.File), st.ModTime(), f)
+}
+
+func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var st Settings
+		if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.Store.SaveSettings(st); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	writeJSON(w, s.Store.LoadSettings())
+}
+
+func (s *Server) recent(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		if p := r.URL.Query().Get("path"); p != "" {
+			_ = s.Store.AddRecent(p)
+		}
+	}
+	writeJSON(w, s.Store.Recent())
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -239,6 +239,19 @@ def large(pages=600):
         c.rect(60, 60, 475, 740)
         c.showPage()
     c.save()
+    add_outline(os.path.join(OUT, "07-大文件-%d页.pdf" % pages), pages)
+
+
+def add_outline(path, pages):
+    """给大文件加两级书签：每 100 页一章，每 20 页一节"""
+    from pypdf import PdfReader, PdfWriter
+    w = PdfWriter(clone_from=PdfReader(path))
+    for ch in range(0, pages, 100):
+        parent = w.add_outline_item("第 %d 章（第 %d–%d 页）" % (ch // 100 + 1, ch + 1, min(ch + 100, pages)), ch)
+        for sec in range(ch, min(ch + 100, pages), 20):
+            w.add_outline_item("第 %d 节" % (sec // 20 + 1), sec, parent=parent)
+    with open(path, "wb") as fp:
+        w.write(fp)
 
 
 def main():

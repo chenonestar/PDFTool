@@ -2,7 +2,7 @@
 import * as mupdf from "mupdf"
 import { FontResolver } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, type LayoutChar } from "./layout.ts"
-import { extractLines, groupParagraphs } from "./paragraphs.ts"
+import { extractLines, groupParagraphs, STEXT_OPTIONS } from "./paragraphs.ts"
 import type { CharStyle, EditReport, FontFace, PageParagraphs, Paragraph, Rect4 } from "./types.ts"
 
 export interface RenderResult {
@@ -257,6 +257,7 @@ export class EditorDoc {
       throw e
     }
     this.paraCache.delete(pageIndex)
+    this.dropText(pageIndex)
 
     const moved = plan && !plan.blocked ? plan.members.length : 0
     return {
@@ -531,7 +532,72 @@ export class EditorDoc {
   }
   private afterHistoryChange() {
     this.paraCache.clear()
+    this.dropText()
     this.fontRefs.clear()
+  }
+
+  // ---- 阅读功能：书签、搜索、选取文字 ----
+
+  private textCache = new Map<number, mupdf.StructuredText>()
+
+  private stext(i: number): mupdf.StructuredText {
+    let st = this.textCache.get(i)
+    if (!st) {
+      st = this.doc.loadPage(i).toStructuredText(STEXT_OPTIONS)
+      this.textCache.set(i, st)
+      // 只缓存少量页面，避免大文件占用太多内存
+      if (this.textCache.size > 30) {
+        const [k, v] = this.textCache.entries().next().value!
+        v.destroy()
+        this.textCache.delete(k)
+      }
+    }
+    return st
+  }
+
+  private dropText(page?: number) {
+    for (const [k, v] of this.textCache) {
+      if (page === undefined || k === page) {
+        v.destroy()
+        this.textCache.delete(k)
+      }
+    }
+  }
+
+  /** 书签目录，展开成带层级的列表 */
+  outline(): OutlineEntry[] {
+    const out: OutlineEntry[] = []
+    type Item = NonNullable<ReturnType<mupdf.PDFDocument["loadOutline"]>>[number]
+    const walk = (items: Item[] | null | undefined, depth: number) => {
+      for (const it of items ?? []) {
+        let page = it.page
+        if (page === undefined && it.uri) {
+          try {
+            page = this.doc.resolveLink(it.uri)
+          } catch {
+            page = undefined
+          }
+        }
+        out.push({ title: (it.title ?? "").trim() || "（无标题）", page: page ?? -1, depth, hasChildren: !!it.down?.length })
+        walk(it.down, depth + 1)
+      }
+    }
+    walk(this.doc.loadOutline(), 0)
+    return out
+  }
+
+  /** 在一页中搜索，返回每处结果的矩形（一处可能跨行，有多个矩形） */
+  search(i: number, needle: string): Rect4[][] {
+    if (!needle) return []
+    return this.stext(i)
+      .search(needle, "")
+      .map((hit) => hit.map((q) => quadRect(q)))
+  }
+
+  /** 拖动选取：从点 a 到点 b 之间的文字 */
+  select(i: number, a: [number, number], b: [number, number]): { rects: Rect4[]; text: string } {
+    const st = this.stext(i)
+    return { rects: st.highlight(a, b, 500).map((q) => quadRect(q)), text: st.copy(a, b) }
   }
 
   get dirty() {
@@ -553,6 +619,19 @@ export class EditorDoc {
 }
 
 export type EditMode = "check" | "compress" | "force"
+
+export interface OutlineEntry {
+  title: string
+  page: number // -1 表示没有对应页面（例如外部链接）
+  depth: number
+  hasChildren: boolean
+}
+
+function quadRect(q: number[]): Rect4 {
+  const xs = [q[0], q[2], q[4], q[6]]
+  const ys = [q[1], q[3], q[5], q[7]]
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
 
 /** "压缩以适应"时字号和行距最多缩小到的比例 */
 export const MIN_COMPRESS = 0.85

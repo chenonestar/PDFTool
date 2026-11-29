@@ -28,6 +28,7 @@ func main() {
 			"请把 PDFTool 整个文件夹移动到可写的位置（例如 D:\\Tools\\PDFTool），不要放在 Program Files 下。\n\n详细信息："+err.Error())
 		return
 	}
+	store.BackupDays = store.LoadSettings().BackupDays
 	_, _ = store.CleanBackups()
 
 	// WebView2 查找顺序：系统 → 程序目录下的 webview2/ → 提示退出。
@@ -66,6 +67,8 @@ func main() {
 		},
 		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 1},
 		OnStartup:        app.startup,
+		OnBeforeClose:    app.beforeClose,
+		DragAndDrop:      &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: true},
 		Bind:             []interface{}{app},
 		Windows: &windows.Options{
 			WebviewUserDataPath: filepath.Join(store.DataDir, "webview"),

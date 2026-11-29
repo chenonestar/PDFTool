@@ -76,3 +76,33 @@ func TestFontIndexReadsTTC(t *testing.T) {
 		t.Skip("no CJK fonts on this machine")
 	}
 }
+
+func TestSettingsAndRecent(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := NewStore(filepath.Join(dir, "data"))
+	if st := s.LoadSettings(); st.BackupDays != 30 || st.DefaultZoom != "fit-width" {
+		t.Fatalf("defaults %+v", st)
+	}
+	st := s.LoadSettings()
+	st.BackupDays = 7
+	if err := s.SaveSettings(st); err != nil || s.LoadSettings().BackupDays != 7 || s.BackupDays != 7 {
+		t.Fatalf("save settings: %v", err)
+	}
+	a := filepath.Join(dir, "a.pdf")
+	b := filepath.Join(dir, "b.pdf")
+	os.WriteFile(a, []byte("x"), 0o644)
+	os.WriteFile(b, []byte("x"), 0o644)
+	s.AddRecent(a)
+	s.AddRecent(b)
+	s.AddRecent(a)
+	if r := s.Recent(); len(r) != 2 || r[0] != a || r[1] != b {
+		t.Fatalf("recent %v", r)
+	}
+	os.Remove(b)
+	if r := s.Recent(); len(r) != 1 {
+		t.Fatalf("missing file should be skipped: %v", r)
+	}
+	if bk, _ := filepath.Glob(filepath.Join(s.BackupDir(), "*")); len(bk) != 0 {
+		t.Fatalf("data files must not be backed up: %v", bk)
+	}
+}

@@ -85,6 +85,15 @@ const methods = {
     const bytes = d.save()
     return { bytes, ...state(d) }
   },
+  outline(id: number) {
+    return get(id).outline()
+  },
+  search(id: number, page: number, needle: string) {
+    return get(id).search(page, needle)
+  },
+  select(id: number, page: number, a: [number, number], b: [number, number]) {
+    return get(id).select(page, a, b)
+  },
   close(id: number) {
     docs.get(id)?.doc.destroy()
     docs.delete(id)
