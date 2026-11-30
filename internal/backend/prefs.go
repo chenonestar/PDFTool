@@ -38,6 +38,8 @@ func (s *Store) LoadSettings() Settings {
 }
 
 func (s *Store) SaveSettings(st Settings) error {
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
@@ -68,6 +70,8 @@ func (s *Store) Recent() []string {
 
 // AddRecent 把文件放到最近列表最前面。
 func (s *Store) AddRecent(path string) error {
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
@@ -77,15 +81,46 @@ func (s *Store) AddRecent(path string) error {
 			list = append(list, p)
 		}
 	}
+	return s.writeRecent(list)
+}
+
+// RemoveRecent 从最近列表删除一个文件；path 为空时清空整个列表。
+func (s *Store) RemoveRecent(path string) error {
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
+	list := []string{}
+	if path != "" {
+		for _, p := range s.Recent() {
+			if !strings.EqualFold(p, path) {
+				list = append(list, p)
+			}
+		}
+	}
+	return s.writeRecent(list)
+}
+
+func (s *Store) writeRecent(list []string) error {
 	b, _ := json.MarshalIndent(list, "", "  ")
 	return writeAtomic(s.recentPath(), b)
 }
 
 // writeAtomic 先写临时文件再替换，不做备份（用于程序自己的数据文件）。
 func writeAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	if _, err = f.Write(data); err == nil {
+		err = f.Close()
+	} else {
+		f.Close()
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }

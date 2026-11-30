@@ -27,6 +27,7 @@ func main() {
 	if *fonts != "" {
 		dirs = strings.Split(*fonts, ",")
 	}
+	printing.SetLogDir(store.DataDir)
 	api := &backend.Server{Store: store, Fonts: &backend.FontIndex{Dirs: dirs}, StartupFiles: flag.Args(), Print: printing.Handler()}
 	files := http.FileServer(http.Dir(*dist))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

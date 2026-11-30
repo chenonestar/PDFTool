@@ -1,9 +1,11 @@
 package backend
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -104,5 +106,36 @@ func TestSettingsAndRecent(t *testing.T) {
 	}
 	if bk, _ := filepath.Glob(filepath.Join(s.BackupDir(), "*")); len(bk) != 0 {
 		t.Fatalf("data files must not be backed up: %v", bk)
+	}
+}
+
+func TestRecentConcurrentAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := NewStore(filepath.Join(dir, "data"))
+	var files []string
+	for i := 0; i < 8; i++ {
+		f := filepath.Join(dir, fmt.Sprintf("f%d.pdf", i))
+		os.WriteFile(f, []byte("x"), 0o644)
+		files = append(files, f)
+	}
+	var wg sync.WaitGroup
+	for _, f := range files {
+		wg.Add(1)
+		go func(f string) { defer wg.Done(); s.AddRecent(f) }(f)
+	}
+	wg.Wait()
+	if r := s.Recent(); len(r) != len(files) {
+		t.Fatalf("concurrent adds lost entries: got %d want %d", len(r), len(files))
+	}
+	s.RemoveRecent(files[0])
+	if r := s.Recent(); len(r) != len(files)-1 {
+		t.Fatalf("remove one: %d", len(r))
+	}
+	s.RemoveRecent("")
+	if r := s.Recent(); len(r) != 0 {
+		t.Fatalf("clear: %v", r)
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(s.DataDir, "*.tmp")); len(tmp) != 0 {
+		t.Fatalf("temp files left: %v", tmp)
 	}
 }

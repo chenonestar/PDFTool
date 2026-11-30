@@ -38,6 +38,10 @@ func Begin(opts Options) (*Job, error) {
 
 func (j *job) page(px []byte, w, h, dw, dh int) error {
 	j.count++
+	// px 是 BGRA，存 PNG 前换回 RGBA
+	for i := 0; i+3 < len(px); i += 4 {
+		px[i], px[i+2] = px[i+2], px[i]
+	}
 	img := &image.NRGBA{Pix: px, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
 	f, err := os.Create(filepath.Join(j.dir, fmt.Sprintf("%s-p%03d-%dx%d-on-%dx%d.png", j.ID, j.count, w, h, dw, dh)))
 	if err != nil {

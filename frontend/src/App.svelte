@@ -5,6 +5,7 @@
     confirmQuit,
     copyText,
     getSettings,
+    inWails,
     onEvent,
     pickPDFs,
     pickSavePath,
@@ -13,6 +14,7 @@
     printPage,
     readFile,
     recentFiles,
+    removeRecent,
     saveFile,
     saveSettings,
     setDirty,
@@ -421,8 +423,8 @@
         const rot = printOpts.autoRotate && pw > ph !== paperW > paperH ? 90 : 0
         if (rot) [pw, ph] = [ph, pw]
         const s = printOpts.fit === "fit" ? Math.min(paperW / pw, paperH / ph) : Math.min(1, paperW / pw, paperH / ph)
-        const r = await engine.render(t.docId, i, (s * renderDpi) / 72, rot)
-        await printPage(job, r.data, r.width, r.height, ((pw * s) / 72) * job.dpiX, ((ph * s) / 72) * job.dpiY)
+        const r = await engine.renderPNG(t.docId, i, (s * renderDpi) / 72, rot)
+        await printPage(job, r.bytes, ((pw * s) / 72) * job.dpiX, ((ph * s) / 72) * job.dpiY)
         printing.done++
       }
       const cancelled = printing.cancel
@@ -509,12 +511,33 @@
     stepZoom(e.deltaY < 0 ? 1 : -1)
   }
 
-  // 浏览器（开发模式）里拖文件进窗口；Wails 里由 Go 端发 files-dropped 事件
+  // 拖文件进窗口：
+  // - Windows 版由 Wails 把文件的完整路径通过 files-dropped 事件发过来，按路径打开（能记入最近文件、能直接保存）
+  // - 浏览器开发模式拿不到路径，只能按内容打开
+  // Windows 版里如果 1 秒内没等到路径，也退回按内容打开，并提示保存时需要选位置
+  let lastPathDrop = 0
+  let waitPathDrop: ((got: boolean) => void) | null = null
   async function ondrop(e: DragEvent) {
     const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.name.toLowerCase().endsWith(".pdf"))
     if (!files.length) return
     e.preventDefault()
-    for (const f of files) await openBytes(await f.arrayBuffer(), f.name, "")
+    if (inWails()) {
+      if (Date.now() - lastPathDrop < 1500) return
+      const got = await new Promise<boolean>((resolve) => {
+        waitPathDrop = resolve
+        setTimeout(() => resolve(false), 1000)
+      })
+      waitPathDrop = null
+      if (got) return
+    }
+    for (const f of files) {
+      if (await openBytes(await f.arrayBuffer(), f.name, "") && inWails()) say(`已打开「${f.name}」`, "没能获得拖入文件的路径，保存时需要选择位置")
+    }
+  }
+
+  async function forgetRecent(path?: string) {
+    recent = await removeRecent(path)
+    if (!path) recentOpen = false
   }
 
   onMount(() => {
@@ -530,7 +553,11 @@
         const q = new URLSearchParams(location.search).getAll("open")
         openPaths(q.length ? q : await startupFiles())
       })
-    const offDrop = onEvent("files-dropped", (paths) => openPaths(paths as string[]))
+    const offDrop = onEvent("files-dropped", (paths) => {
+      lastPathDrop = Date.now()
+      waitPathDrop?.(true)
+      openPaths(paths as string[])
+    })
     const offClose = onEvent("close-requested", () => {
       const dirty = tabs.filter((t) => t.hist.dirty)
       if (dirty.length) closeAsk = { tabs: dirty, quit: true }
@@ -563,14 +590,19 @@
         <div class="menu" data-testid="recent-menu">
           {#if recent.length}
             {#each recent as p (p)}
-              <button
-                onclick={() => {
-                  recentOpen = false
-                  openPath(p)
-                }}
-                title={p}><b>{baseName(p)}</b><span>{p}</span></button
-              >
+              <div class="ritem">
+                <button
+                  class="ropen"
+                  onclick={() => {
+                    recentOpen = false
+                    openPath(p)
+                  }}
+                  title={p}><b>{baseName(p)}</b><span>{p}</span></button
+                >
+                <button class="rx" title="从列表中删除" aria-label="从列表中删除" onclick={() => forgetRecent(p)}>×</button>
+              </div>
             {/each}
+            <button class="rclear" onclick={() => forgetRecent()} data-testid="recent-clear">清除最近打开</button>
           {:else}
             <p class="none">还没有最近打开的文件</p>
           {/if}
@@ -687,9 +719,13 @@
         {#if recent.length}
           <div class="recent">
             <h4>最近打开</h4>
-            {#each recent.slice(0, 8) as p (p)}
-              <button onclick={() => openPath(p)} title={p}><b>{baseName(p)}</b><span>{p}</span></button>
+            {#each recent.slice(0, 10) as p (p)}
+              <div class="ritem">
+                <button class="ropen" onclick={() => openPath(p)} title={p}><b>{baseName(p)}</b><span>{p}</span></button>
+                <button class="rx" title="从列表中删除" aria-label="从列表中删除" onclick={() => forgetRecent(p)}>×</button>
+              </div>
             {/each}
+            <button class="rclear" onclick={() => forgetRecent()}>清除最近打开</button>
           </div>
         {/if}
         <p class="keys">Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+W 关闭标签</p>
@@ -984,12 +1020,34 @@
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
     padding: 4px;
   }
-  .menu button,
-  .recent button {
+  .ritem {
+    display: flex;
+    align-items: center;
+  }
+  .ropen {
     display: grid;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     text-align: left;
     padding: 5px 8px;
+  }
+  .rx {
+    padding: 2px 8px;
+    color: var(--muted);
+    visibility: hidden;
+  }
+  .ritem:hover .rx {
+    visibility: visible;
+  }
+  .rclear {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 6px 8px;
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 4px 4px;
+    color: var(--muted);
+    font-size: 12px;
   }
   .menu span,
   .recent span {

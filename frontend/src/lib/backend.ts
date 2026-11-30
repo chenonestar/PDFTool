@@ -73,6 +73,12 @@ export async function addRecent(path: string): Promise<string[]> {
   return r.ok ? r.json() : []
 }
 
+/** 从最近列表删除一个文件；不给 path 时清空整个列表 */
+export async function removeRecent(path?: string): Promise<string[]> {
+  const r = await fetch("/api/recent" + (path ? "?path=" + encodeURIComponent(path) : ""), { method: "DELETE" })
+  return r.ok ? r.json() : []
+}
+
 export async function pickPDFs(): Promise<string[]> {
   const w = wails()
   if (w) return (await w.OpenPDFDialog()) ?? []
@@ -131,9 +137,10 @@ export async function printBegin(docName: string, pages: number): Promise<PrintJ
   return r.json()
 }
 
-export async function printPage(job: PrintJob, rgba: Uint8ClampedArray, w: number, h: number, dw: number, dh: number) {
-  const q = `job=${job.id}&w=${w}&h=${h}&dw=${Math.round(dw)}&dh=${Math.round(dh)}`
-  const r = await fetch("/api/print/page?" + q, { method: "POST", body: rgba as unknown as BodyInit })
+/** 送出一页：png 是页面图片，dw×dh 是它在纸上的大小（打印机像素） */
+export async function printPage(job: PrintJob, png: Uint8Array, dw: number, dh: number) {
+  const q = `job=${job.id}&dw=${Math.round(dw)}&dh=${Math.round(dh)}`
+  const r = await fetch("/api/print/page?" + q, { method: "POST", body: png as BodyInit })
   if (!r.ok) throw new Error(await r.text())
 }
 

@@ -123,11 +123,20 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.Store.LoadSettings())
 }
 
+// GET 列表；POST ?path= 添加；DELETE ?path= 删除一项，不带 path 清空
 func (s *Server) recent(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
+	var err error
+	switch r.Method {
+	case http.MethodPost:
 		if p := r.URL.Query().Get("path"); p != "" {
-			_ = s.Store.AddRecent(p)
+			err = s.Store.AddRecent(p)
 		}
+	case http.MethodDelete:
+		err = s.Store.RemoveRecent(r.URL.Query().Get("path"))
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 	writeJSON(w, s.Store.Recent())
 }

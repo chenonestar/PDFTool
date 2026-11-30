@@ -14,7 +14,6 @@ import (
 var (
 	comdlg32 = windows.NewLazySystemDLL("comdlg32.dll")
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
-	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	procPrintDlgW            = comdlg32.NewProc("PrintDlgW")
@@ -29,7 +28,6 @@ var (
 	procStretchDIBits        = gdi32.NewProc("StretchDIBits")
 	procSetStretchBltMode    = gdi32.NewProc("SetStretchBltMode")
 	procSetBrushOrgEx        = gdi32.NewProc("SetBrushOrgEx")
-	procGetForegroundWindow  = user32.NewProc("GetForegroundWindow")
 	procGlobalFree           = kernel32.NewProc("GlobalFree")
 )
 
@@ -108,6 +106,12 @@ func (j *job) do(f func() error) error {
 func (j *job) run() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	// 打印对话框和打印机驱动内部用到 COM，调用线程必须先初始化为单线程套间
+	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil {
+		logf("CoInitializeEx：%v", err)
+	} else {
+		defer windows.CoUninitialize()
+	}
 	for f := range j.calls {
 		f()
 	}
@@ -125,9 +129,8 @@ func Begin(opts Options) (*Job, error) {
 		if pages > 0xFFFF {
 			pages = 0xFFFF
 		}
-		owner, _, _ := procGetForegroundWindow.Call()
+		// 不指定父窗口：父窗口属于另一个线程（界面线程），跨线程挂靠容易出问题
 		pd := printDlg{
-			hwndOwner: owner,
 			Flags:     pdReturnDC | pdNoSelection | pdUseDevModeCopiesAndColl,
 			nFromPage: 1,
 			nToPage:   uint16(pages),
@@ -136,7 +139,9 @@ func Begin(opts Options) (*Job, error) {
 			nCopies:   1,
 		}
 		pd.lStructSize = uint32(unsafe.Sizeof(pd))
+		logf("打开打印对话框（%s，%d 页）", opts.DocName, pages)
 		ok, _, _ := procPrintDlgW.Call(uintptr(unsafe.Pointer(&pd)))
+		logf("打印对话框返回 %d，Flags=%#x，范围 %d-%d", ok, pd.Flags, pd.nFromPage, pd.nToPage)
 		if pd.hDevMode != 0 {
 			procGlobalFree.Call(pd.hDevMode)
 		}
@@ -163,6 +168,7 @@ func Begin(opts Options) (*Job, error) {
 		name, _ := windows.UTF16PtrFromString(opts.DocName)
 		di := docInfo{lpszDocName: name}
 		di.cbSize = int32(unsafe.Sizeof(di))
+		logf("打印机：%d×%d DPI，可打印区域 %d×%d", j.DPIX, j.DPIY, j.PrintW, j.PrintH)
 		if r, _, _ := procStartDocW.Call(j.hdc, uintptr(unsafe.Pointer(&di))); int32(r) <= 0 {
 			procDeleteDC.Call(j.hdc)
 			return errors.New("打印机无法开始打印任务")
@@ -183,11 +189,8 @@ func Begin(opts Options) (*Job, error) {
 	return &j.Job, nil
 }
 
+// page 输出一页；px 是 BGRA 像素
 func (j *job) page(px []byte, w, h, dw, dh int) error {
-	// RGBA → BGRA（32 位 DIB）
-	for i := 0; i+3 < len(px); i += 4 {
-		px[i], px[i+2] = px[i+2], px[i]
-	}
 	return j.do(func() error {
 		if r, _, _ := procStartPage.Call(j.hdc); int32(r) <= 0 {
 			return errors.New("打印机无法开始新的一页")
@@ -224,6 +227,7 @@ func End(id string, abort bool) error {
 	mu.Lock()
 	delete(jobs, id)
 	mu.Unlock()
+	logf("任务 %s：结束（取消=%v）", id, abort)
 	err = j.do(func() error {
 		defer procDeleteDC.Call(j.hdc)
 		if abort {
