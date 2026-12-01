@@ -26,6 +26,7 @@ var (
 	procDeleteDC             = gdi32.NewProc("DeleteDC")
 	procGetDeviceCaps        = gdi32.NewProc("GetDeviceCaps")
 	procStretchDIBits        = gdi32.NewProc("StretchDIBits")
+	procSetDIBitsToDevice    = gdi32.NewProc("SetDIBitsToDevice")
 	procSetStretchBltMode    = gdi32.NewProc("SetStretchBltMode")
 	procSetBrushOrgEx        = gdi32.NewProc("SetBrushOrgEx")
 	procGlobalFree           = kernel32.NewProc("GlobalFree")
@@ -85,6 +86,11 @@ const (
 	vertRes                   = 10
 	logPixelsX                = 88
 	logPixelsY                = 90
+	rasterCaps                = 38
+	rcBitBlt                  = 0x1
+	rcDIBToDev                = 0x200
+	rcStretchBlt              = 0x800
+	rcStretchDIB              = 0x2000
 	halftone                  = 4
 	srcCopy                   = 0x00CC0020
 	dibRGBColors              = 0
@@ -168,7 +174,9 @@ func Begin(opts Options) (*Job, error) {
 		name, _ := windows.UTF16PtrFromString(opts.DocName)
 		di := docInfo{lpszDocName: name}
 		di.cbSize = int32(unsafe.Sizeof(di))
-		logf("打印机：%d×%d DPI，可打印区域 %d×%d", j.DPIX, j.DPIY, j.PrintW, j.PrintH)
+		rc := caps(rasterCaps)
+		logf("打印机：%d×%d DPI，可打印区域 %d×%d，RASTERCAPS=%#x（StretchDIB=%v DIBToDev=%v StretchBlt=%v BitBlt=%v）",
+			j.DPIX, j.DPIY, j.PrintW, j.PrintH, rc, rc&rcStretchDIB != 0, rc&rcDIBToDev != 0, rc&rcStretchBlt != 0, rc&rcBitBlt != 0)
 		if r, _, _ := procStartDocW.Call(j.hdc, uintptr(unsafe.Pointer(&di))); int32(r) <= 0 {
 			procDeleteDC.Call(j.hdc)
 			return errors.New("打印机无法开始打印任务")
@@ -189,33 +197,63 @@ func Begin(opts Options) (*Job, error) {
 	return &j.Job, nil
 }
 
-// page 输出一页；px 是 BGRA 像素
+// page 输出一页；px 是 BGRA 像素，dw×dh 是在纸上的大小（打印机像素）
 func (j *job) page(px []byte, w, h, dw, dh int) error {
 	return j.do(func() error {
-		if r, _, _ := procStartPage.Call(j.hdc); int32(r) <= 0 {
-			return errors.New("打印机无法开始新的一页")
+		if r, _, e := procStartPage.Call(j.hdc); int32(r) <= 0 {
+			return fmt.Errorf("打印机无法开始新的一页（%v）", e)
 		}
-		bi := bitmapInfoHeader{biWidth: int32(w), biHeight: -int32(h), biPlanes: 1, biBitCount: 32}
-		bi.biSize = uint32(unsafe.Sizeof(bi))
-		x := (j.PrintW - dw) / 2
-		y := (j.PrintH - dh) / 2
-		if x < 0 {
-			x = 0
+		x := max((j.PrintW-dw)/2, 0)
+		y := max((j.PrintH-dh)/2, 0)
+		err := j.stretchBands(px, w, h, x, y, dw, dh)
+		if err != nil {
+			logf("任务 %s：StretchDIBits 失败（%v），改用 SetDIBitsToDevice", j.ID, err)
+			err = j.setBitsBands(px, w, h, x, y, dw, dh)
 		}
-		if y < 0 {
-			y = 0
+		if r, _, e := procEndPage.Call(j.hdc); int32(r) <= 0 && err == nil {
+			err = fmt.Errorf("打印机无法结束这一页（%v）", e)
 		}
-		r, _, _ := procStretchDIBits.Call(j.hdc, uintptr(x), uintptr(y), uintptr(dw), uintptr(dh),
-			0, 0, uintptr(w), uintptr(h), uintptr(unsafe.Pointer(&px[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors, srcCopy)
-		if int32(r) <= 0 {
-			procEndPage.Call(j.hdc)
-			return errors.New("向打印机输出页面失败")
+		if err == nil {
+			logf("任务 %s：一页输出完成", j.ID)
 		}
-		if r, _, _ := procEndPage.Call(j.hdc); int32(r) <= 0 {
-			return errors.New("打印机无法结束这一页")
-		}
-		return nil
+		return err
 	})
+}
+
+// gdiOK：StretchDIBits / SetDIBitsToDevice 返回 0 或 GDI_ERROR(-1) 表示失败
+func gdiOK(r uintptr) bool { return int32(r) > 0 }
+
+// 方式一：24 位自下而上 DIB，分条缩放输出（大多数驱动支持）
+func (j *job) stretchBands(px []byte, w, h, x, y, dw, dh int) error {
+	for i, b := range splitBands(h, dh, 256) {
+		bits := bandDIB(px, w, b.r0, b.r1)
+		bi := bitmapInfoHeader{biWidth: int32(w), biHeight: int32(b.r1 - b.r0), biPlanes: 1, biBitCount: 24}
+		bi.biSize = uint32(unsafe.Sizeof(bi))
+		r, _, e := procStretchDIBits.Call(j.hdc, uintptr(x), uintptr(y+b.d0), uintptr(dw), uintptr(b.d1-b.d0),
+			0, 0, uintptr(w), uintptr(b.r1-b.r0), uintptr(unsafe.Pointer(&bits[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors, srcCopy)
+		runtime.KeepAlive(bits)
+		if !gdiOK(r) {
+			return fmt.Errorf("第 %d 条返回 %d（%v）", i+1, int32(r), e)
+		}
+	}
+	return nil
+}
+
+// 方式二：先在程序里缩放到打印机像素，再分条原样输出（驱动不支持缩放输出时用）
+func (j *job) setBitsBands(px []byte, w, h, x, y, dw, dh int) error {
+	for d0 := 0; d0 < dh; d0 += 128 {
+		d1 := min(d0+128, dh)
+		bits := scaledBandDIB(px, w, h, dw, dh, d0, d1)
+		bi := bitmapInfoHeader{biWidth: int32(dw), biHeight: int32(d1 - d0), biPlanes: 1, biBitCount: 24}
+		bi.biSize = uint32(unsafe.Sizeof(bi))
+		r, _, e := procSetDIBitsToDevice.Call(j.hdc, uintptr(x), uintptr(y+d0), uintptr(dw), uintptr(d1-d0),
+			0, 0, 0, uintptr(d1-d0), uintptr(unsafe.Pointer(&bits[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors)
+		runtime.KeepAlive(bits)
+		if !gdiOK(r) {
+			return fmt.Errorf("向打印机输出页面失败：SetDIBitsToDevice 在第 %d 行返回 %d（%v）", d0, int32(r), e)
+		}
+	}
+	return nil
 }
 
 // End 结束打印任务；abort 为 true 时取消（已送出的页可能仍会打印）。
