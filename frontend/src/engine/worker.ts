@@ -45,8 +45,8 @@ const methods = {
   render(id: number, page: number, scale: number, rotate = 0) {
     return get(id).render(page, scale, rotate)
   },
-  renderPNG(id: number, page: number, scale: number, rotate = 0) {
-    return { bytes: get(id).renderPNG(page, scale, rotate) }
+  renderImage(id: number, page: number, scale: number, format: "png" | "jpeg" = "png", rotate = 0, quality = 90) {
+    return { bytes: get(id).renderImage(page, scale, format, rotate, quality) }
   },
   paragraphs(id: number, page: number) {
     const { styles, paragraphs } = get(id).paragraphs(page)

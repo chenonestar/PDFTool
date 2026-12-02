@@ -23,6 +23,7 @@
     type Settings,
   } from "./lib/backend"
   import { createEngine } from "./lib/engine"
+  import { browserPrint, parseRange } from "./lib/print"
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
@@ -386,15 +387,59 @@
   // ---------- 打印 ----------
 
   let printOpen = $state(false)
-  let printOpts = $state({ fit: "fit" as "fit" | "actual", autoRotate: true })
-  let printing: { done: number; total: number; cancel: boolean } | null = $state(null)
+  let printOpts = $state({
+    method: "browser" as "browser" | "system",
+    range: "all" as "all" | "current" | "custom",
+    custom: "",
+    dpi: 200,
+    fit: "fit" as "fit" | "actual",
+    autoRotate: true,
+  })
+  let printError = $state("")
+  let printing: { done: number; total: number; cancel: boolean; preparing?: boolean } | null = $state(null)
 
   function openPrint() {
     if (!tab) return
+    printError = ""
     printOpen = true
   }
 
   async function doPrint() {
+    if (printOpts.method === "browser") return doBrowserPrint()
+    return doSystemPrint()
+  }
+
+  async function doBrowserPrint() {
+    const t = tab
+    if (!t) return
+    const n = t.bounds.length
+    const pages =
+      printOpts.range === "all" ? Array.from({ length: n }, (_, i) => i) : printOpts.range === "current" ? [t.page] : parseRange(printOpts.custom, n)
+    if (!pages || !pages.length) {
+      printError = `页码范围写得不对，例如：1-3, 5, 8-（共 ${n} 页）`
+      return
+    }
+    printOpen = false
+    printing = { done: 0, total: pages.length, cancel: false, preparing: true }
+    try {
+      const ok = await browserPrint(
+        engine,
+        t.docId,
+        t.bounds,
+        pages,
+        printOpts.dpi,
+        (done) => printing && (printing.done = done),
+        () => !!printing?.cancel,
+      )
+      say(ok ? `已打开打印预览（${pages.length} 页）` : "已取消打印")
+    } catch (e) {
+      say("", "打印失败：" + (e as Error).message)
+    } finally {
+      printing = null
+    }
+  }
+
+  async function doSystemPrint() {
     const t = tab
     if (!t) return
     printOpen = false
@@ -423,7 +468,7 @@
         const rot = printOpts.autoRotate && pw > ph !== paperW > paperH ? 90 : 0
         if (rot) [pw, ph] = [ph, pw]
         const s = printOpts.fit === "fit" ? Math.min(paperW / pw, paperH / ph) : Math.min(1, paperW / pw, paperH / ph)
-        const r = await engine.renderPNG(t.docId, i, (s * renderDpi) / 72, rot)
+        const r = await engine.renderImage(t.docId, i, (s * renderDpi) / 72, "png", rot)
         await printPage(job, r.bytes, ((pw * s) / 72) * job.dpiX, ((ph * s) / 72) * job.dpiY)
         printing.done++
       }
@@ -816,20 +861,57 @@
     >
       <h3>打印「{tab?.name}」</h3>
       <div class="field">
-        <span class="lbl">页面大小</span>
+        <span class="lbl">打印方式</span>
         <div class="radios">
-          <label><input type="radio" bind:group={printOpts.fit} value="fit" /> 适合纸张（放大或缩小到可打印区域）</label>
-          <label><input type="radio" bind:group={printOpts.fit} value="actual" /> 实际大小（只在超出纸张时缩小）</label>
+          <label><input type="radio" bind:group={printOpts.method} value="browser" data-testid="print-browser" /> 打印预览（推荐）：可选打印机、页码、份数、方向、缩放</label>
+          <label><input type="radio" bind:group={printOpts.method} value="system" /> 系统打印接口（实验）</label>
         </div>
       </div>
-      <div class="field check">
-        <label><input type="checkbox" bind:checked={printOpts.autoRotate} /> 自动旋转：横向页面打印在纵向纸张上时转 90°</label>
-      </div>
-      <p>下一步在系统打印对话框里选择打印机、页码范围和份数。</p>
+      {#if printOpts.method === "browser"}
+        <div class="field">
+          <span class="lbl">页码范围</span>
+          <div class="radios">
+            <label><input type="radio" bind:group={printOpts.range} value="all" /> 全部（{tab?.bounds.length} 页）</label>
+            <label><input type="radio" bind:group={printOpts.range} value="current" /> 当前页（第 {(tab?.page ?? 0) + 1} 页）</label>
+            <label class="inline">
+              <input type="radio" bind:group={printOpts.range} value="custom" /> 指定页码
+              <input
+                class="range"
+                placeholder="例如 1-3, 5"
+                bind:value={printOpts.custom}
+                onfocus={() => (printOpts.range = "custom")}
+                data-testid="print-range"
+              />
+            </label>
+          </div>
+        </div>
+        <div class="field">
+          <label for="p-dpi">清晰度</label>
+          <select id="p-dpi" bind:value={printOpts.dpi}>
+            <option value={150}>标准（150 DPI，页数多时更快）</option>
+            <option value={200}>较高（200 DPI）</option>
+            <option value={300}>高（300 DPI）</option>
+          </select>
+        </div>
+        {#if printError}<p class="err">{printError}</p>{/if}
+        <p>下一步会打开打印预览，在里面选择打印机、份数、方向等。</p>
+      {:else}
+        <div class="field">
+          <span class="lbl">页面大小</span>
+          <div class="radios">
+            <label><input type="radio" bind:group={printOpts.fit} value="fit" /> 适合纸张（放大或缩小到可打印区域）</label>
+            <label><input type="radio" bind:group={printOpts.fit} value="actual" /> 实际大小（只在超出纸张时缩小）</label>
+          </div>
+        </div>
+        <div class="field check">
+          <label><input type="checkbox" bind:checked={printOpts.autoRotate} /> 自动旋转：横向页面打印在纵向纸张上时转 90°</label>
+        </div>
+        <p>直接调用 Windows 打印接口，下一步在系统打印对话框里选择打印机、页码范围和份数。过程记录在 data\print.log。</p>
+      {/if}
       <div class="row">
         <button type="button" class="ghost" onclick={() => (printOpen = false)}>取消</button>
         <!-- svelte-ignore a11y_autofocus -->
-        <button type="submit" class="primary" autofocus>选择打印机…</button>
+        <button type="submit" class="primary" autofocus data-testid="print-go">{printOpts.method === "browser" ? "打印预览…" : "选择打印机…"}</button>
       </div>
     </form>
   </div>
@@ -838,8 +920,8 @@
 {#if printing}
   <div class="modal-bg">
     <div class="modal" data-testid="print-progress">
-      <h3>正在打印…</h3>
-      <p>已送出 {printing.done} / {printing.total} 页</p>
+      <h3>{printing.preparing ? "正在准备打印…" : "正在打印…"}</h3>
+      <p>{printing.preparing ? "已准备" : "已送出"} {printing.done} / {printing.total} 页</p>
       <div class="bar"><div style="width:{(printing.done / printing.total) * 100}%"></div></div>
       <div class="row">
         <button class="ghost" disabled={printing.cancel} onclick={() => printing && (printing.cancel = true)}>{printing.cancel ? "正在取消…" : "取消"}</button>
@@ -1223,6 +1305,19 @@
   .radios {
     display: grid;
     gap: 6px;
+  }
+  .radios .inline {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .range {
+    width: 120px;
+    font: inherit;
+    font-size: 13px;
+    padding: 2px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
   }
   .bar {
     height: 6px;

@@ -159,14 +159,59 @@ const saved = await (await fetch(`${BASE}/api/settings`)).json()
 check(saved.backupDays === 7 && saved.defaultZoom === "1.5", "设置已写入 settings.json")
 await fetch(`${BASE}/api/settings`, { method: "POST", body: JSON.stringify({ ...saved, backupDays: 30, defaultZoom: "fit-width" }) })
 
-console.log("== 打印（开发服务器的假打印机）")
-if (process.env.FAKE_PRINTER) {
-  fs.rmSync(process.env.FAKE_PRINTER, { recursive: true, force: true })
-  await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/08-横向纵向混排.pdf"))}`)
+console.log("== 打印预览（浏览器打印）")
+{
+  const mixed = path.join(ROOT, "testdata/samples/08-横向纵向混排.pdf")
+  await page.goto(`${BASE}/?open=${encodeURIComponent(mixed)}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  // headless 下 window.print() 什么也不做；记下调用，再用 page.pdf() 走同一套打印排版生成 PDF 检查
+  await page.evaluate(() => {
+    window.__printed = 0
+    window.print = () => {
+      window.__printed++
+    }
+  })
   await page.keyboard.press("Control+p")
   await page.getByTestId("print-dialog").waitFor()
-  await act(() => page.getByTestId("print-dialog").locator('button[type="submit"]').click(), /已送到打印机/)
+  await page.getByTestId("print-go").click()
+  await page.waitForFunction(() => window.__printed === 1)
+  check((await page.locator("#print-root .print-page").count()) === 2, "准备好 2 页打印内容")
+  const pdf = await page.pdf({ preferCSSPageSize: true, printBackground: true })
+  const mupdf = await import("mupdf")
+  const out = mupdf.Document.openDocument(pdf, "application/pdf")
+  const sizes = [0, 1].map((i) => out.loadPage(i).getBounds().map((v) => Math.round(v)))
+  check(out.countPages() === 2, `打印结果 ${out.countPages()} 页`)
+  check(sizes[0][2] === 842 && sizes[0][3] === 595 && sizes[1][2] === 595 && sizes[1][3] === 842, `每页按自己的尺寸：${JSON.stringify(sizes.map((b) => b.slice(2)))}`)
+  // 横向页的红色边框应该打印出来（检查页面中间偏左的边框位置有红色像素）
+  const pix = out.loadPage(0).toPixmap(mupdf.Matrix.scale(0.5, 0.5), mupdf.ColorSpace.DeviceRGB, false)
+  const px = pix.getPixels()
+  let red = 0
+  for (let i = 0; i < px.length; i += 3) if (px[i] > 150 && px[i + 1] < 80 && px[i + 2] < 80) red++
+  check(red > 500, `打印内容完整（红色边框像素 ${red}）`)
+  fs.writeFileSync(path.join(OUT, "6-打印结果.pdf"), pdf)
+  await page.evaluate(() => window.dispatchEvent(new Event("afterprint")))
+  check((await page.locator("#print-root").count()) === 0, "打印结束后清理打印内容")
+  // 指定页码
+  await page.keyboard.press("Control+p")
+  await page.getByTestId("print-range").fill("2")
+  await page.getByTestId("print-go").click()
+  await page.waitForFunction(() => window.__printed === 2)
+  check((await page.locator("#print-root .print-page").count()) === 1, "指定页码「2」只打印 1 页")
+  await page.evaluate(() => window.dispatchEvent(new Event("afterprint")))
+  await page.keyboard.press("Control+p")
+  await page.getByTestId("print-range").fill("3-1")
+  await page.getByTestId("print-go").click()
+  check((await page.locator(".err").innerText()).includes("页码范围"), "页码范围写错时提示")
+  await page.keyboard.press("Escape")
+  await page.locator('[data-testid="print-dialog"] button.ghost').click()
+}
+
+console.log("== 系统打印接口（开发服务器的假打印机）")
+if (process.env.FAKE_PRINTER) {
+  fs.rmSync(process.env.FAKE_PRINTER, { recursive: true, force: true })
+  await page.keyboard.press("Control+p")
+  await page.getByTestId("print-dialog").locator('input[value="system"]').check()
+  await act(() => page.getByTestId("print-go").click(), /已送到打印机/)
   const files = fs.readdirSync(process.env.FAKE_PRINTER).sort()
   check(files.length === 2, `送出 ${files.length} 页：${files.join("，")}`)
   // 文件名里有位图尺寸和纸上尺寸：横向页自动旋转后应该是竖的，并且适合纸张

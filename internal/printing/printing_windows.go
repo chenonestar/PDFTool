@@ -220,27 +220,39 @@ func (j *job) page(px []byte, w, h, dw, dh int) error {
 	})
 }
 
-// gdiOK：StretchDIBits / SetDIBitsToDevice 返回 0 或 GDI_ERROR(-1) 表示失败
-func gdiOK(r uintptr) bool { return int32(r) > 0 }
+// gdiError：StretchDIBits / SetDIBitsToDevice 返回 GDI_ERROR(-1) 表示明确失败。
+// 返回 0 时打印机驱动（例如记录到 EMF 的打印队列）有可能其实已经输出了，所以只记日志、继续输出，
+// 由打印结果判断。
+func gdiError(r uintptr) bool { return int32(r) == -1 }
 
 // 方式一：24 位自下而上 DIB，分条缩放输出（大多数驱动支持）
 func (j *job) stretchBands(px []byte, w, h, x, y, dw, dh int) error {
-	for i, b := range splitBands(h, dh, 256) {
+	zero := 0
+	bands := splitBands(h, dh, 256)
+	for i, b := range bands {
 		bits := bandDIB(px, w, b.r0, b.r1)
 		bi := bitmapInfoHeader{biWidth: int32(w), biHeight: int32(b.r1 - b.r0), biPlanes: 1, biBitCount: 24}
 		bi.biSize = uint32(unsafe.Sizeof(bi))
 		r, _, e := procStretchDIBits.Call(j.hdc, uintptr(x), uintptr(y+b.d0), uintptr(dw), uintptr(b.d1-b.d0),
 			0, 0, uintptr(w), uintptr(b.r1-b.r0), uintptr(unsafe.Pointer(&bits[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors, srcCopy)
 		runtime.KeepAlive(bits)
-		if !gdiOK(r) {
-			return fmt.Errorf("第 %d 条返回 %d（%v）", i+1, int32(r), e)
+		if gdiError(r) {
+			return fmt.Errorf("第 %d 条返回 GDI_ERROR（%v）", i+1, e)
 		}
+		if int32(r) == 0 {
+			zero++
+		}
+	}
+	if zero > 0 {
+		logf("任务 %s：StretchDIBits 有 %d / %d 条返回 0（继续输出，请检查打印结果）", j.ID, zero, len(bands))
 	}
 	return nil
 }
 
-// 方式二：先在程序里缩放到打印机像素，再分条原样输出（驱动不支持缩放输出时用）
+// 方式二：先在程序里缩放到打印机像素，再分条原样输出（StretchDIBits 明确失败时用）
 func (j *job) setBitsBands(px []byte, w, h, x, y, dw, dh int) error {
+	zero := 0
+	n := 0
 	for d0 := 0; d0 < dh; d0 += 128 {
 		d1 := min(d0+128, dh)
 		bits := scaledBandDIB(px, w, h, dw, dh, d0, d1)
@@ -249,9 +261,16 @@ func (j *job) setBitsBands(px []byte, w, h, x, y, dw, dh int) error {
 		r, _, e := procSetDIBitsToDevice.Call(j.hdc, uintptr(x), uintptr(y+d0), uintptr(dw), uintptr(d1-d0),
 			0, 0, 0, uintptr(d1-d0), uintptr(unsafe.Pointer(&bits[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors)
 		runtime.KeepAlive(bits)
-		if !gdiOK(r) {
-			return fmt.Errorf("向打印机输出页面失败：SetDIBitsToDevice 在第 %d 行返回 %d（%v）", d0, int32(r), e)
+		n++
+		if gdiError(r) {
+			return fmt.Errorf("向打印机输出页面失败：SetDIBitsToDevice 在第 %d 行返回 GDI_ERROR（%v）", d0, e)
 		}
+		if int32(r) == 0 {
+			zero++
+		}
+	}
+	if zero > 0 {
+		logf("任务 %s：SetDIBitsToDevice 有 %d / %d 条返回 0（继续输出，请检查打印结果）", j.ID, zero, n)
 	}
 	return nil
 }

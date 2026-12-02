@@ -99,14 +99,14 @@ export class EditorDoc {
     return { width: w, height: h, data }
   }
 
-  /** 渲染成 PNG（打印用：比原始像素小得多，传给 Go 端更快更稳） */
-  renderPNG(i: number, scale: number, rotate = 0): Uint8Array {
+  /** 渲染成图片文件（打印用）：PNG 无损，JPEG 体积小得多（适合多页） */
+  renderImage(i: number, scale: number, format: "png" | "jpeg" = "png", rotate = 0, quality = 90): Uint8Array {
     const page = this.doc.loadPage(i)
     const m = rotate ? mupdf.Matrix.concat(mupdf.Matrix.scale(scale, scale), mupdf.Matrix.rotate(rotate)) : mupdf.Matrix.scale(scale, scale)
     const pix = page.toPixmap(m, mupdf.ColorSpace.DeviceRGB, false, true)
-    const png = pix.asPNG().slice()
+    const out = (format === "jpeg" ? pix.asJPEG(quality) : pix.asPNG()).slice()
     pix.destroy()
-    return png
+    return out
   }
 
   paragraphs(i: number): PageParagraphs {
