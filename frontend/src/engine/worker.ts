@@ -98,6 +98,27 @@ const methods = {
     const bytes = d.save()
     return { bytes, ...state(d) }
   },
+  images(id: number, page: number) {
+    return get(id).images(page)
+  },
+  exportImage(id: number, page: number, imageId: number) {
+    return { bytes: get(id).exportImage(page, imageId) }
+  },
+  deleteImage(id: number, page: number, imageId: number) {
+    const d = get(id)
+    d.deleteImage(page, imageId)
+    return state(d)
+  },
+  moveImage(id: number, page: number, imageId: number, to: Rect4) {
+    const d = get(id)
+    d.moveImage(page, imageId, to)
+    return state(d)
+  },
+  replaceImage(id: number, page: number, imageId: number, bytes: ArrayBuffer) {
+    const d = get(id)
+    d.replaceImage(page, imageId, new Uint8Array(bytes))
+    return state(d)
+  },
   outline(id: number) {
     return get(id).outline()
   },

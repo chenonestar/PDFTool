@@ -261,6 +261,37 @@ def landscape():
     c.save()
 
 
+def images():
+    """带图片的页面：一张 JPEG 照片风格的图、一张带透明背景的 PNG 图标，周围有文字"""
+    from PIL import Image, ImageDraw
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+    pdfmetrics.registerFont(TTFont("ZenHei3", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", subfontIndex=0))
+    photo = Image.new("RGB", (600, 400))
+    d = ImageDraw.Draw(photo)
+    for y in range(400):
+        d.line([(0, y), (600, y)], fill=(40 + y // 4, 120 + y // 8, 200 - y // 4))
+    d.ellipse((380, 60, 520, 200), fill=(250, 220, 80))
+    d.polygon([(0, 400), (200, 220), (420, 400)], fill=(40, 110, 60))
+    icon = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    d = ImageDraw.Draw(icon)
+    d.ellipse((10, 10, 190, 190), fill=(200, 40, 40, 255))
+    d.rectangle((85, 40, 115, 160), fill=(255, 255, 255, 255))
+    c = canvas.Canvas(os.path.join(OUT, "09-图片.pdf"), pagesize=A4)
+    c.setFont("ZenHei3", 18)
+    c.drawString(72, 780, "图片编辑测试")
+    c.setFont("ZenHei3", 11)
+    c.drawString(72, 750, "下面是一张风景图，右边是一个带透明背景的图标。")
+    c.drawImage(ImageReader(photo), 72, 480, width=300, height=200)
+    c.drawImage(ImageReader(icon), 420, 560, width=100, height=100, mask="auto")
+    c.drawString(72, 450, "图片下方的说明文字：移动、缩放、替换或删除图片时，这行字不应受影响。")
+    c.showPage()
+    c.save()
+
+
 def add_outline(path, pages):
     """给大文件加两级书签：每 100 页一章，每 20 页一节"""
     from pypdf import PdfReader, PdfWriter
@@ -281,7 +312,7 @@ def main():
         steps = [("01 混合字体", lambda: doc_report(tmp)), ("02 表格", lambda: doc_table(tmp)),
                  ("03 双栏", lambda: doc_columns(tmp)), ("04 扫描件", lambda: scan(tmp)),
                  ("05 表单", form), ("06 加密", encrypted), ("07 大文件", large),
-                 ("08 横向纵向混排", landscape)]
+                 ("08 横向纵向混排", landscape), ("09 图片", images)]
         for name, fn in steps:
             fn()
             print("ok", name)

@@ -73,5 +73,21 @@ func (a *App) SaveAsDialog(defaultName string) (string, error) {
 	})
 }
 
+var imageFilter = []runtime.FileFilter{{DisplayName: "图片 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)", Pattern: "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff"}}
+
+// OpenImageDialog 选择一张图片（替换图片用），返回空字符串表示取消。
+func (a *App) OpenImageDialog() (string, error) {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择图片", Filters: imageFilter})
+}
+
+// SaveImageDialog 导出图片的保存位置，返回空字符串表示取消。
+func (a *App) SaveImageDialog(defaultName string) (string, error) {
+	return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+		Title:           "导出图片",
+		DefaultFilename: defaultName,
+		Filters:         []runtime.FileFilter{{DisplayName: "PNG 图片 (*.png)", Pattern: "*.png"}},
+	})
+}
+
 // SetTitle 设置窗口标题。
 func (a *App) SetTitle(title string) { runtime.WindowSetTitle(a.ctx, title) }

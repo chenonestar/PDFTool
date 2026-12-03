@@ -34,7 +34,14 @@ export interface FontChoice {
   cjk: boolean
 }
 
-export type Tool = "select" | "edit" | "add"
+export type Tool = "select" | "edit" | "add" | "image"
+
+export interface ImageView {
+  id: number
+  bbox: Rect4
+  w: number
+  h: number
+}
 
 export interface SearchHit {
   page: number
@@ -74,4 +81,15 @@ export interface Tab {
   scrollLeft: number
   outline: OutlineEntry[] | null
   search: SearchState | null
+}
+
+/** 图片编辑的操作（由 App 实现，经 Viewer、Page 传给图片层） */
+export interface ImageOps {
+  selected: { page: number; id: number } | null
+  busy: boolean
+  select(page: number, id: number | null): void
+  move(page: number, id: number, to: Rect4): void
+  replace(page: number, id: number): void
+  exportImage(page: number, id: number): void
+  remove(page: number, id: number): void
 }

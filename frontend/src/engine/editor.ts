@@ -323,6 +323,7 @@ export class EditorDoc {
       throw e
     }
     this.paraCache.delete(pageIndex)
+    this.imageCache.delete(pageIndex)
     this.dropText(pageIndex)
 
     const moved = plan && !plan.blocked ? plan.members.length : 0
@@ -598,8 +599,160 @@ export class EditorDoc {
   }
   private afterHistoryChange() {
     this.paraCache.clear()
+    this.imageCache.clear()
     this.dropText()
     this.fontRefs.clear()
+  }
+
+  // ---- 图片编辑 ----
+
+  private imageCache = new Map<number, ImageInfo[]>()
+
+  /** 遍历页面上的图片（按绘制顺序编号）；fn 在回调里直接使用图片，避免回调结束后图片对象失效 */
+  private eachImage(pageIndex: number, fn: (id: number, image: mupdf.Image, ctm: mupdf.Matrix) => boolean | void) {
+    let n = 0
+    let stop = false
+    const dev = new mupdf.Device({
+      fillImage(image, ctm) {
+        if (stop) return
+        if (fn(n++, image, ctm) === true) stop = true
+      },
+    })
+    try {
+      this.doc.loadPage(pageIndex).run(dev, mupdf.Matrix.identity)
+    } finally {
+      dev.close()
+      dev.destroy()
+    }
+  }
+
+  images(pageIndex: number): ImageInfo[] {
+    let list = this.imageCache.get(pageIndex)
+    if (!list) {
+      list = []
+      const out = list
+      this.eachImage(pageIndex, (id, image, ctm) => {
+        out.push({ id, bbox: transformRect([0, 0, 1, 1], ctm), w: image.getWidth(), h: image.getHeight() })
+      })
+      this.imageCache.set(pageIndex, list)
+    }
+    return list
+  }
+
+  private withImage<T>(pageIndex: number, id: number, fn: (image: mupdf.Image, ctm: mupdf.Matrix) => T): T {
+    let result: { v: T } | null = null
+    this.eachImage(pageIndex, (n, image, ctm) => {
+      if (n !== id) return
+      result = { v: fn(image, ctm) }
+      return true
+    })
+    if (!result) throw new Error("图片不存在（页面可能已经改变）")
+    return (result as { v: T }).v
+  }
+
+  /** 导出图片为 PNG */
+  exportImage(pageIndex: number, id: number): Uint8Array {
+    return this.withImage(pageIndex, id, (image) => {
+      const pix = image.toPixmap()
+      const rgb = pix.getColorSpace()?.isRGB() || pix.getColorSpace()?.isGray() ? pix : pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB)
+      const png = rgb.asPNG().slice()
+      return png
+    })
+  }
+
+  /** 删除图片：只删图片的 redaction（文字和线条不动） */
+  private redactImage(pageIndex: number, bbox: Rect4) {
+    const page = this.doc.loadPage(pageIndex)
+    // 只覆盖图片中间部分，避免碰到相邻的图片
+    const ix = Math.min((bbox[2] - bbox[0]) * 0.2, 6)
+    const iy = Math.min((bbox[3] - bbox[1]) * 0.2, 6)
+    const r: Rect4 = [bbox[0] + ix, bbox[1] + iy, bbox[2] - ix, bbox[3] - iy]
+    const annot = page.createAnnotation("Redact")
+    annot.setRect(r as unknown as mupdf.Rect)
+    annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE)
+  }
+
+  /**
+   * 在页面上画一张图片。m 是"图片单位方块 → 页面坐标（y 向下）"的矩阵，采用 MuPDF 设备的约定：
+   * (0,0) 是图片左上角。PDF 解析图片时会自己再乘一次上下翻转 [1,0,0,-1,0,1]，所以写入前先抵消它。
+   */
+  private drawImage(pageIndex: number, ref: mupdf.PDFObject, m: mupdf.Matrix) {
+    const page = this.doc.loadPage(pageIndex)
+    const pageObj = page.getObject()
+    const res = ownResources(this.doc, pageObj)
+    let xo = res.get("XObject")
+    if (xo.isNull()) {
+      xo = this.doc.newDictionary()
+      res.put("XObject", xo)
+    }
+    let i = 1
+    while (!xo.get("PTI" + i).isNull()) i++
+    xo.put("PTI" + i, ref)
+    const pm = mupdf.Matrix.concat(mupdf.Matrix.concat([1, 0, 0, -1, 0, 1], m), mupdf.Matrix.invert(page.getTransform()))
+    const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(4).replace(/\.?0+$/, ""))
+    appendContent(this.doc, pageObj, `q ${pm.map(f).join(" ")} cm /PTI${i} Do Q\n`)
+  }
+
+  private imageOp<T>(pageIndex: number, name: string, fn: () => T): T {
+    this.doc.beginOperation(name)
+    try {
+      const r = fn()
+      this.doc.endOperation()
+      return r
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.paraCache.delete(pageIndex)
+      this.imageCache.delete(pageIndex)
+      this.dropText(pageIndex)
+    }
+  }
+
+  deleteImage(pageIndex: number, id: number) {
+    const info = this.images(pageIndex).find((x) => x.id === id)
+    if (!info) throw new Error("图片不存在")
+    this.imageOp(pageIndex, "删除图片", () => this.redactImage(pageIndex, info.bbox))
+  }
+
+  /** 移动 / 缩放：保持原图片的方向，把原位置映射到新位置 */
+  moveImage(pageIndex: number, id: number, to: Rect4) {
+    const info = this.images(pageIndex).find((x) => x.id === id)
+    if (!info) throw new Error("图片不存在")
+    const b = info.bbox
+    this.imageOp(pageIndex, "移动图片", () => {
+      const { ref, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ ref: this.doc.addImage(image), ctm }))
+      this.redactImage(pageIndex, b)
+      const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
+      const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
+      const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
+      this.drawImage(pageIndex, ref, mupdf.Matrix.concat(ctm, t))
+    })
+  }
+
+  /** 替换：新图片按原位置等比缩放、居中放入 */
+  replaceImage(pageIndex: number, id: number, bytes: Uint8Array) {
+    const info = this.images(pageIndex).find((x) => x.id === id)
+    if (!info) throw new Error("图片不存在")
+    let img: mupdf.Image
+    try {
+      img = new mupdf.Image(bytes)
+    } catch {
+      throw new Error("无法读取这张图片（支持 PNG、JPEG 等常见格式）")
+    }
+    const b = info.bbox
+    this.imageOp(pageIndex, "替换图片", () => {
+      const ref = this.doc.addImage(img)
+      this.redactImage(pageIndex, b)
+      const bw = b[2] - b[0]
+      const bh = b[3] - b[1]
+      const k = Math.min(bw / img.getWidth(), bh / img.getHeight())
+      const w = img.getWidth() * k
+      const h = img.getHeight() * k
+      const x0 = b[0] + (bw - w) / 2
+      const y0 = b[1] + (bh - h) / 2
+      this.drawImage(pageIndex, ref, [w, 0, 0, h, x0, y0])
+    })
   }
 
   // ---- 阅读功能：书签、搜索、选取文字 ----
@@ -685,6 +838,13 @@ export class EditorDoc {
 }
 
 export type EditMode = "check" | "compress" | "force"
+
+export interface ImageInfo {
+  id: number
+  bbox: Rect4
+  w: number // 原图像素宽
+  h: number
+}
 
 export interface OutlineEntry {
   title: string

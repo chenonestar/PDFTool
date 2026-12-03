@@ -3,7 +3,7 @@
   import type { Engine } from "./engine"
   import Page from "./Page.svelte"
   import ParaEditor from "./ParaEditor.svelte"
-  import type { EditTarget, FontChoice, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./types"
+  import type { EditTarget, FontChoice, ImageOps, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./types"
 
   interface Props {
     engine: Engine
@@ -19,8 +19,9 @@
     oncancel: () => void
     onselect: (s: Selection | null) => void
     onadd: (page: number, box: NewBlock) => void
+    imageOps: ImageOps
   }
-  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -141,6 +142,7 @@
           {onpick}
           {onselect}
           {onadd}
+          {imageOps}
           root={scroller}
         />
         {#if editing && editing.page === i && tab.rotate === 0}

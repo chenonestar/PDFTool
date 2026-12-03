@@ -7,6 +7,8 @@
     getSettings,
     inWails,
     onEvent,
+    pickImage,
+    pickImageSavePath,
     pickPDFs,
     pickSavePath,
     readFile,
@@ -24,7 +26,7 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
-  import type { EditTarget, Fit, FontChoice, NewBlock, RichChar, Selection, Tab, Tool } from "./lib/types"
+  import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -280,8 +282,72 @@
     editing = { page, para: null, box, style: { font: "", size: 12, color: [0, 0, 0], bold: false, italic: false, serif: true }, styles: [] }
   }
 
+  // ---------- 图片编辑 ----------
+
+  let imageSel: { page: number; id: number } | null = $state(null)
+
+  async function imageAction(label: string, page: number, run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean } | null>) {
+    const t = tab
+    if (!t || busy) return
+    busy = true
+    try {
+      const h = await run(t)
+      if (h) {
+        t.hist = h
+        t.search = null
+        imageSel = null
+        bump(t, page)
+        say(label)
+      }
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  const imageOps: ImageOps = {
+    get selected() {
+      return imageSel
+    },
+    get busy() {
+      return busy
+    },
+    select(page, id) {
+      imageSel = id === null ? null : { page, id }
+    },
+    move(page, id, to: Rect4) {
+      imageAction("已移动图片", page, (t) => engine.moveImage(t.docId, page, id, to))
+    },
+    remove(page, id) {
+      imageAction("已删除图片", page, (t) => engine.deleteImage(t.docId, page, id))
+    },
+    replace(page, id) {
+      imageAction("已替换图片", page, async (t) => {
+        const p = await pickImage()
+        if (!p) return null
+        const bytes = await readFile(p)
+        return engine.replaceImage(t.docId, page, id, bytes)
+      })
+    },
+    async exportImage(page, id) {
+      const t = tab
+      if (!t) return
+      try {
+        const p = await pickImageSavePath(`${t.name.replace(/\.pdf$/i, "")}-第${page + 1}页-图片${id + 1}.png`)
+        if (!p) return
+        const r = await engine.exportImage(t.docId, page, id)
+        await saveFile(p, r.bytes)
+        say(`已导出图片到 ${p}`)
+      } catch (e) {
+        say("", "导出失败：" + (e as Error).message)
+      }
+    },
+  }
+
   function setTool(t: Tool) {
     tool = t
+    imageSel = null
     editing = null
     selection = null
     fitAsk = null
@@ -509,8 +575,11 @@
       goPage(tab.page + (k === "pagedown" ? 1 : -1))
     } else if (tab && (k === "home" || k === "end") && !mod) {
       goPage(k === "home" ? 0 : tab.bounds.length - 1)
+    } else if ((k === "delete" || k === "backspace") && imageSel && tool === "image") {
+      imageOps.remove(imageSel.page, imageSel.id)
     } else if (k === "escape") {
       if (selection) selection = null
+      else if (imageSel) imageSel = null
       else return
     } else return
     e.preventDefault()
@@ -676,6 +745,7 @@
       <button class:on={tool === "select"} onclick={() => setTool("select")} title="选择：拖动鼠标选取文字，Ctrl+C 复制" data-testid="tool-select">选择</button>
       <button class:on={tool === "edit"} onclick={() => setTool("edit")} title="编辑文字：点击段落修改文字和格式" data-testid="tool-edit">编辑文字</button>
       <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
+      <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
     <span class="grow"></span>
@@ -706,6 +776,7 @@
             {fonts}
             {defaultFace}
             onadd={addAt}
+            {imageOps}
             onpick={(t) => (editing = t)}
             onapply={applyEdit}
             oncancel={() => {

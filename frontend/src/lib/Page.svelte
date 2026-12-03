@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte"
   import type { Engine } from "./engine"
-  import type { CharStyle, EditTarget, NewBlock, ParaView, Rect4, Selection, Tool } from "./types"
+  import ImageLayer from "./ImageLayer.svelte"
+  import type { CharStyle, EditTarget, ImageOps, NewBlock, ParaView, Rect4, Selection, Tool } from "./types"
 
   interface Props {
     engine: Engine
@@ -19,9 +20,10 @@
     onpick: (t: EditTarget) => void
     onselect: (s: Selection | null) => void
     onadd: (page: number, box: NewBlock) => void
+    imageOps: ImageOps
     root?: HTMLElement | null // 懒加载用的滚动容器
   }
-  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, root = null }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, root = null }: Props = $props()
 
   let el: HTMLDivElement
   let inner: HTMLDivElement
@@ -97,7 +99,7 @@
   let pending = false
   let last: [number, number] | null = null
   function down(e: MouseEvent) {
-    if (canEdit || e.button !== 0 || (tool === "add" && !canAdd)) return
+    if (canEdit || tool === "image" || e.button !== 0 || (tool === "add" && !canAdd)) return
     if ((e.target as HTMLElement).closest(".editor")) return
     e.preventDefault()
     if (canAdd) return startBox(e)
@@ -169,6 +171,23 @@
     {/if}
     {#if draft}
       <div class="draft" style={box(draft)}></div>
+    {/if}
+    {#if tool === "image" && rotate === 0 && visible}
+      <ImageLayer
+        {engine}
+        {docId}
+        {index}
+        {bounds}
+        {zoom}
+        {version}
+        selected={imageOps.selected?.page === index ? imageOps.selected.id : null}
+        busy={imageOps.busy}
+        onselect={(id) => imageOps.select(index, id)}
+        onmove={(id, to) => imageOps.move(index, id, to)}
+        onreplace={(id) => imageOps.replace(index, id)}
+        onexport={(id) => imageOps.exportImage(index, id)}
+        ondelete={(id) => imageOps.remove(index, id)}
+      />
     {/if}
     {#if canEdit}
       {#each paras as p (p.id)}
