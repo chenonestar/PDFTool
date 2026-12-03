@@ -7,18 +7,6 @@ interface WailsApp {
   SetTitle(t: string): Promise<void>
   SetDirty(d: boolean): Promise<void>
   ConfirmQuit(): Promise<void>
-  PrintBegin(opts: { docName: string; pages: number }): Promise<PrintJob | null>
-  PrintEnd(id: string, abort: boolean): Promise<void>
-}
-
-export interface PrintJob {
-  id: string
-  from: number
-  to: number
-  dpiX: number
-  dpiY: number
-  printW: number
-  printH: number
 }
 interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
@@ -125,27 +113,4 @@ export async function copyText(text: string) {
     document.execCommand("copy")
     ta.remove()
   }
-}
-
-/** 打印：弹出系统打印对话框，返回打印任务；用户取消返回 null */
-export async function printBegin(docName: string, pages: number): Promise<PrintJob | null> {
-  const w = wails()
-  if (w) return w.PrintBegin({ docName, pages })
-  // 浏览器开发模式：走 HTTP（开发服务器上配置了假打印机时可用）
-  const r = await fetch("/api/print/begin", { method: "POST", body: JSON.stringify({ docName, pages }) })
-  if (!r.ok) throw new Error(await r.text())
-  return r.json()
-}
-
-/** 送出一页：png 是页面图片，dw×dh 是它在纸上的大小（打印机像素） */
-export async function printPage(job: PrintJob, png: Uint8Array, dw: number, dh: number) {
-  const q = `job=${job.id}&dw=${Math.round(dw)}&dh=${Math.round(dh)}`
-  const r = await fetch("/api/print/page?" + q, { method: "POST", body: png as BodyInit })
-  if (!r.ok) throw new Error(await r.text())
-}
-
-export async function printEnd(job: PrintJob, abort: boolean) {
-  const w = wails()
-  if (w) return w.PrintEnd(job.id, abort)
-  await fetch(`/api/print/end?job=${job.id}&abort=${abort ? 1 : 0}`, { method: "POST" })
 }

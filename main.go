@@ -14,7 +14,6 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 
 	"pdftool/internal/backend"
-	"pdftool/internal/printing"
 )
 
 //go:embed all:frontend/dist
@@ -34,7 +33,6 @@ func main() {
 	if f, err := os.OpenFile(filepath.Join(store.DataDir, "crash.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
 		_ = debug.SetCrashOutput(f, debug.CrashOptions{})
 	}
-	printing.SetLogDir(store.DataDir)
 	store.BackupDays = store.LoadSettings().BackupDays
 	_, _ = store.CleanBackups()
 
@@ -51,7 +49,6 @@ func main() {
 		Store:        store,
 		Fonts:        &backend.FontIndex{Dirs: backend.DefaultFontDirs()},
 		StartupFiles: pdfArgs(os.Args[1:]),
-		Print:        printing.Handler(),
 	}
 	app := NewApp()
 

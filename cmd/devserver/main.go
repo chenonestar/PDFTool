@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"pdftool/internal/backend"
-	"pdftool/internal/printing"
 )
 
 func main() {
@@ -27,8 +26,7 @@ func main() {
 	if *fonts != "" {
 		dirs = strings.Split(*fonts, ",")
 	}
-	printing.SetLogDir(store.DataDir)
-	api := &backend.Server{Store: store, Fonts: &backend.FontIndex{Dirs: dirs}, StartupFiles: flag.Args(), Print: printing.Handler()}
+	api := &backend.Server{Store: store, Fonts: &backend.FontIndex{Dirs: dirs}, StartupFiles: flag.Args()}
 	files := http.FileServer(http.Dir(*dist))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {

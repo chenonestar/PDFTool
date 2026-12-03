@@ -206,20 +206,6 @@ console.log("== 打印预览（浏览器打印）")
   await page.locator('[data-testid="print-dialog"] button.ghost').click()
 }
 
-console.log("== 系统打印接口（开发服务器的假打印机）")
-if (process.env.FAKE_PRINTER) {
-  fs.rmSync(process.env.FAKE_PRINTER, { recursive: true, force: true })
-  await page.keyboard.press("Control+p")
-  await page.getByTestId("print-dialog").locator('input[value="system"]').check()
-  await act(() => page.getByTestId("print-go").click(), /已送到打印机/)
-  const files = fs.readdirSync(process.env.FAKE_PRINTER).sort()
-  check(files.length === 2, `送出 ${files.length} 页：${files.join("，")}`)
-  // 文件名里有位图尺寸和纸上尺寸：横向页自动旋转后应该是竖的，并且适合纸张
-  const dims = files.map((f) => f.match(/-(\d+)x(\d+)-on-(\d+)x(\d+)/).slice(1).map(Number))
-  check(dims.every(([w, h, dw, dh]) => h > w && dh > dw), "横向页面自动旋转成纵向")
-  check(dims.every(([, , dw, dh]) => Math.abs(dw - 4662) <= 2 || Math.abs(dh - 6714) <= 2), "缩放到适合纸张")
-} else console.log("  （跳过：未设置 FAKE_PRINTER）")
-
 console.log("== 最近打开：删除与清空")
 await page.goto(`${BASE}/`)
 await page.waitForSelector(".recent .ritem")

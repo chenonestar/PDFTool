@@ -10,7 +10,6 @@
 | --- | --- |
 | `main.go`、`app.go`、`platform_*.go` | 程序入口：便携数据目录、WebView2 查找顺序、对话框绑定 |
 | `internal/backend/` | Go 后端：安全保存与备份、系统字体枚举（含 TTC）、设置与最近文件、`/api/` 接口 |
-| `internal/printing/` | 打印：Windows 打印对话框 + GDI 输出；其他平台可用假打印机测试 |
 | `cmd/devserver/` | 开发服务器：在 Linux/普通浏览器里提供同样的 `/api/`，用于调试和自动化测试 |
 | `frontend/src/engine/` | PDF 引擎（Worker）：段落识别、断行、字体匹配、段落编辑、保存 |
 | `frontend/src/lib/`、`App.svelte` | 界面 |
@@ -42,8 +41,8 @@ npm run test:e2e    # 浏览器端到端（Playwright）
 
 `go test ./internal/...` 运行后端测试。
 
-测试打印流程（Linux 上没有打印机）：启动开发服务器时设置 `PDFTOOL_FAKE_PRINTER=<目录>`，
-"假打印机"会把收到的页面存成 PNG；运行浏览器端到端测试时设置同样的 `FAKE_PRINTER=<目录>` 会检查打印结果。
+打印使用 WebView2（Chromium）的打印预览：页面渲染成图片后调用 `window.print()`。
+浏览器端到端测试用 Playwright 的 `page.pdf()` 走同一套打印排版，检查页数、每页尺寸和内容。
 
 ## 快捷键
 
