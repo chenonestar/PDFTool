@@ -24,7 +24,7 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
-  import type { EditTarget, Fit, Selection, Tab } from "./lib/types"
+  import type { EditTarget, Fit, FontChoice, NewBlock, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -35,7 +35,12 @@
   let nextKey = 1
   const tab = $derived(tabs.find((t) => t.key === activeKey) ?? null)
 
-  let editMode = $state(false)
+  let tool: Tool = $state("select")
+  let fonts: FontChoice[] = $state([])
+  // 新增文字默认用宋体（没有时用第一个中文字体）
+  const defaultFace = $derived(
+    (fonts.find((f) => /^(宋体|SimSun)$/i.test(f.name) || /^SimSun$/i.test(f.family)) ?? fonts.find((f) => f.cjk) ?? fonts[0])?.id ?? "",
+  )
   let showSidebar = $state(true)
   let editing: EditTarget | null = $state(null)
   let selection: Selection | null = $state(null)
@@ -52,7 +57,7 @@
   // 对话框
   let pw: { resolve: (v: string | null) => void; error: string; name: string } | null = $state(null)
   let pwValue = $state("")
-  let fitAsk: { text: string; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
+  let fitAsk: { rich: RichChar[]; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
   let closeAsk: { tabs: Tab[]; quit: boolean } | null = $state(null)
   let settingsOpen = $state(false)
   let settingsDraft: Settings | null = $state(null)
@@ -231,7 +236,7 @@
     t.versions = t.versions.map((v, i) => (page === undefined || i === page ? v + 1 : v))
   }
 
-  async function applyEdit(text: string, mode: "check" | "compress" | "force" = "check") {
+  async function applyEdit(rich: RichChar[], mode: "check" | "compress" | "force" = "check") {
     const t = tab
     if (!t || !editing) return
     const target = editing
@@ -239,9 +244,11 @@
     busy = true
     try {
       const t0 = performance.now()
-      const r = await engine.edit(t.docId, target.page, target.para.id, text, mode)
+      const r = target.para
+        ? await engine.edit(t.docId, target.page, target.para.id, rich, mode)
+        : await engine.addText(t.docId, target.page, target.box!, rich)
       if (!r.report.applied) {
-        fitAsk = { text, lines: r.report.lines, oldLines: target.para.lines, extraLines: r.report.extraLines, compressScale: r.report.compressScale }
+        fitAsk = { rich, lines: r.report.lines, oldLines: target.para?.lines ?? 0, extraLines: r.report.extraLines, compressScale: r.report.compressScale }
         return
       }
       t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
@@ -250,7 +257,7 @@
       bump(t, target.page)
       const notes: string[] = []
       const rep = r.report
-      if (rep.overflow) notes.push(`本页下方空间不够，文字与下方内容重叠`)
+      if (rep.overflow) notes.push(target.para ? `本页下方空间不够，文字与下方内容重叠` : `新加的文字超出了页面底部`)
       if (rep.compressed < 1) notes.push(`本段字号和行距已缩小到 ${Math.round(rep.compressed * 100)}%`)
       if (rep.shrink < 1) notes.push(`单元格放不下，字号已缩小到 ${Math.round(rep.shrink * 100)}%`)
       if (rep.missingChars) notes.push(`系统字体中找不到「${rep.missingChars}」，已省略`)
@@ -259,12 +266,26 @@
       const sub = rep.fonts.filter((f) => f.substituted).map((f) => `${f.style.font} → ${f.face}`)
       if (sub.length) notes.push(`字体已替换：${sub.join("，")}`)
       const moved = rep.moved ? `，下方 ${rep.moved} 段内容已${rep.movedBy > 0 ? "下移" : "上移"}` : ""
-      say(`已修改（${Math.round(performance.now() - t0)} ms${moved}），字体：${[...new Set(rep.fonts.map((f) => f.face))].join("、")}`, notes.join("；"))
+      say(`${target.para ? (rich.length ? "已修改" : "已删除这段") : "已添加文字"}（${Math.round(performance.now() - t0)} ms${moved}）${rep.fonts.length ? "，字体：" : ""}${[...new Set(rep.fonts.map((f) => f.face))].join("、")}`, notes.join("；"))
     } catch (e) {
       say("", "修改失败：" + (e as Error).message)
     } finally {
       busy = false
     }
+  }
+
+  function addAt(page: number, box: NewBlock) {
+    if (!tab) return
+    selection = null
+    editing = { page, para: null, box, style: { font: "", size: 12, color: [0, 0, 0], bold: false, italic: false, serif: true }, styles: [] }
+  }
+
+  function setTool(t: Tool) {
+    tool = t
+    editing = null
+    selection = null
+    fitAsk = null
+    if (tab?.rotate && t !== "select") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
   }
 
   async function history(kind: "undo" | "redo") {
@@ -300,7 +321,7 @@
     editing = null
     selection = null
     tab.rotate = (tab.rotate + 90) % 360
-    if (tab.rotate) say("已旋转视图（只影响显示，不修改文件）", editMode ? "旋转视图下不能编辑文字，转回 0° 后可以编辑" : "")
+    if (tab.rotate) say("已旋转视图（只影响显示，不修改文件）", tool !== "select" ? "旋转视图下不能编辑，转回 0° 后可以编辑" : "")
   }
   function toggleSingle() {
     if (!tab) return
@@ -534,12 +555,13 @@
     getSettings()
       .then((s) => {
         settings = s
-        editMode = s.editMode
+        tool = s.editMode ? "edit" : "select"
         showSidebar = s.sidebar
       })
       .catch(() => {})
       .finally(async () => {
         recent = await recentFiles()
+        engine.fontChoices().then((f) => (fonts = f))
         const q = new URLSearchParams(location.search).getAll("open")
         openPaths(q.length ? q : await startupFiles())
       })
@@ -650,18 +672,11 @@
       </span>
     {/if}
     <span class="sep"></span>
-    <label class="toggle" title="开启后，点击页面上的文字段落即可修改；关闭时拖动鼠标可以选取并复制文字">
-      <input
-        type="checkbox"
-        bind:checked={editMode}
-        onchange={() => {
-          editing = null
-          selection = null
-        }}
-        data-testid="edit-toggle"
-      />
-      编辑文字
-    </label>
+    <div class="seg" role="group" aria-label="模式">
+      <button class:on={tool === "select"} onclick={() => setTool("select")} title="选择：拖动鼠标选取文字，Ctrl+C 复制" data-testid="tool-select">选择</button>
+      <button class:on={tool === "edit"} onclick={() => setTool("edit")} title="编辑文字：点击段落修改文字和格式" data-testid="tool-edit">编辑文字</button>
+      <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
+    </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
     <span class="grow"></span>
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
@@ -684,10 +699,13 @@
             bind:this={viewer}
             {engine}
             {tab}
-            {editMode}
+            {tool}
             {editing}
             {busy}
             {selection}
+            {fonts}
+            {defaultFace}
+            onadd={addAt}
             onpick={(t) => (editing = t)}
             onapply={applyEdit}
             oncancel={() => {
@@ -757,7 +775,7 @@
         <button class="choice" autofocus onclick={() => (fitAsk = null)} data-testid="fit-back">
           <b>返回修改</b><span>回到编辑框，删减一些文字</span>
         </button>
-        <button class="choice" disabled={!fitAsk.compressScale} onclick={() => applyEdit(fitAsk!.text, "compress")} data-testid="fit-compress">
+        <button class="choice" disabled={!fitAsk.compressScale} onclick={() => applyEdit(fitAsk!.rich, "compress")} data-testid="fit-compress">
           <b>压缩以适应</b>
           {#if fitAsk.compressScale}
             <span>本段字号和行距缩小到 {Math.round(fitAsk.compressScale * 100)}%，正好放下</span>
@@ -765,7 +783,7 @@
             <span>需要缩小到 85% 以下才放得下，效果太差，不提供</span>
           {/if}
         </button>
-        <button class="choice" onclick={() => applyEdit(fitAsk!.text, "force")} data-testid="fit-force">
+        <button class="choice" onclick={() => applyEdit(fitAsk!.rich, "force")} data-testid="fit-force">
           <b>仍然修改</b><span>照样写入，文字会与下方内容重叠</span>
         </button>
       </div>
@@ -889,7 +907,7 @@
         </select>
       </div>
       <div class="field check">
-        <label><input type="checkbox" bind:checked={settingsDraft.editMode} /> 启动时开启"编辑文字"</label>
+        <label><input type="checkbox" bind:checked={settingsDraft.editMode} /> 启动时进入"编辑文字"模式（不勾选则是"选择"模式）</label>
       </div>
       <div class="field check">
         <label><input type="checkbox" bind:checked={settingsDraft.sidebar} /> 启动时显示左侧面板</label>
@@ -996,14 +1014,19 @@
   .pager button {
     padding: 2px 7px;
   }
-  .toggle {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 13px;
-    cursor: pointer;
-    user-select: none;
-    padding: 0 6px;
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    overflow: hidden;
+    margin: 0 4px;
+  }
+  .seg button {
+    border-radius: 0;
+    padding: 3px 10px;
+  }
+  .seg button + button {
+    border-left: 1px solid var(--line);
   }
   .menu-wrap {
     position: relative;

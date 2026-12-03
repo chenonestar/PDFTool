@@ -56,6 +56,24 @@ export class FontResolver {
     return this.faces.length
   }
 
+  byId(id: string): FontFace | undefined {
+    return this.faces.find((f) => f.id === id)
+  }
+
+  /** 给界面选择用的字体：只列 TrueType（CFF 无法子集化），常规体，同名去重，中文字体在前 */
+  choices(): FontFace[] {
+    const seen = new Set<string>()
+    return this.faces
+      .filter((f) => f.outline !== "cff" && !f.bold && !f.italic)
+      .filter((f) => {
+        const k = (f.familyZh || f.family).toLowerCase()
+        if (seen.has(k)) return false
+        seen.add(k)
+        return true
+      })
+      .sort((a, b) => Number(b.cjk) - Number(a.cjk) || (a.familyZh || a.family).localeCompare(b.familyZh || b.family, "zh"))
+  }
+
   private byKey(k: string): FontFace | undefined {
     return this.keys.get(k)
   }

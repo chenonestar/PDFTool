@@ -86,3 +86,25 @@ export interface EditReport {
   /** 所有可用 TrueType 字体里都没有、因此被省略的字符 */
   missingChars: string
 }
+
+/** 逐字样式覆盖：没给的项沿用原样式 */
+export interface StyleSpec {
+  face?: string // 系统字体 id（FontFace.id）
+  size?: number
+  color?: RGB
+  bold?: boolean
+}
+
+/** 带样式的字符：s 是页面样式表里的原样式序号（新加的字没有），ov 是覆盖 */
+export interface RichChar {
+  c: string
+  s?: number
+  ov?: StyleSpec
+}
+
+/** 新增文本块的位置：左上角和宽度（页面坐标） */
+export interface NewBlock {
+  x: number
+  y: number
+  w: number
+}

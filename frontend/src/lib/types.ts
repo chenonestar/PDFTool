@@ -1,6 +1,6 @@
-import type { CharStyle, EditReport, Rect4 } from "../engine/types.ts"
+import type { CharStyle, EditReport, NewBlock, Rect4, RichChar, RGB, StyleSpec } from "../engine/types.ts"
 import type { OutlineEntry } from "../engine/editor.ts"
-export type { CharStyle, EditReport, OutlineEntry, Rect4 }
+export type { CharStyle, EditReport, NewBlock, OutlineEntry, Rect4, RichChar, RGB, StyleSpec }
 
 export interface ParaView {
   id: number
@@ -13,15 +13,28 @@ export interface ParaView {
   pitch: number
   size: number
   style: number
+  textStyles: number[]
   lines: number
   cell: boolean
 }
 
+/** 编辑已有段落，或在 box 位置新增文本块（para 为 null） */
 export interface EditTarget {
   page: number
-  para: ParaView
+  para: ParaView | null
+  box?: NewBlock
   style: CharStyle
+  styles: CharStyle[] // 本页样式表
 }
+
+export interface FontChoice {
+  id: string
+  name: string
+  family: string
+  cjk: boolean
+}
+
+export type Tool = "select" | "edit" | "add"
 
 export interface SearchHit {
   page: number

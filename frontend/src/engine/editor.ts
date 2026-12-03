@@ -3,7 +3,7 @@ import * as mupdf from "mupdf"
 import { FontResolver } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, STEXT_OPTIONS } from "./paragraphs.ts"
-import type { CharStyle, EditReport, FontFace, PageParagraphs, Paragraph, Rect4 } from "./types.ts"
+import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
   width: number
@@ -133,33 +133,87 @@ export class EditorDoc {
     return { face, font: await this.fonts.load(face), synthBold, substituted: picked.substituted }
   }
 
-  /** 段落编辑：提取 → 只删文字 → 排版 → 写回。整个过程是一次可撤销操作。 */
+  /** 按"有效样式"（原样式 + 覆盖）解析字体；faceId 指定时直接用该系统字体 */
+  private async resolveEffective(style: CharStyle, faceId?: string) {
+    if (!faceId) return this.resolveRunStyle(style)
+    let face = this.fonts.byId(faceId)
+    if (!face) return this.resolveRunStyle(style)
+    let synthBold = false
+    if (style.bold && !face.bold) {
+      const b = this.fonts.boldOf(face)
+      if (b) face = b
+      else synthBold = true
+    }
+    return { face, font: await this.fonts.load(face), synthBold, substituted: false }
+  }
+
   /**
+   * 段落编辑：提取 → 只删文字 → 排版 → 写回。整个过程是一次可撤销操作。
+   * input 可以是纯文本（按前后缀比对沿用原样式），也可以是逐字带样式的内容。
    * mode：
    * - "check"：本页放得下就直接修改；放不下时不修改，返回 applied=false 和可选的处理方式
    * - "compress"：放不下时缩小本段字号和行距（最多到 85%）再写入
    * - "force"：放不下也照样写入（会与下方内容重叠）
    */
-  async editParagraph(pageIndex: number, paraId: number, newText: string, mode: EditMode = "force"): Promise<EditReport> {
+  async editParagraph(pageIndex: number, paraId: number, input: string | RichChar[], mode: EditMode = "force"): Promise<EditReport> {
     const { styles, paragraphs } = this.paragraphs(pageIndex)
     const para = paragraphs.find((p) => p.id === paraId)
     if (!para) throw new Error("段落不存在")
-    const chars = [...newText.replace(/\r\n?/g, "\n")]
-    const charStyles = mapStyles(para.text, para.textStyles, chars.join(""))
+    let rich: RichChar[]
+    if (typeof input === "string") {
+      const chars = [...input.replace(/\r\n?/g, "\n")]
+      const cs = mapStyles(para.text, para.textStyles, chars.join(""))
+      rich = chars.map((c, i) => ({ c, s: cs[i] }))
+    } else rich = input
+    return this.compose(pageIndex, para, styles, rich, mode, false)
+  }
 
-    // 1. 为每种原样式解析字体，并为缺字找回退字体
-    const base = new Map<number, Awaited<ReturnType<EditorDoc["resolveRunStyle"]>>>()
-    for (const si of new Set(charStyles)) base.set(si, await this.resolveRunStyle(styles[si]))
+  /** 在页面上新增一个文本块（左上角 x,y，宽 w）。每个字都要给出完整样式（字体、字号、颜色、粗细）。 */
+  async addTextBlock(pageIndex: number, box: NewBlock, input: RichChar[]): Promise<EditReport> {
+    const size = Math.max(...input.map((c) => c.ov?.size ?? 12), 1)
+    const baseline = box.y + size * 0.88
+    const line = { chars: [], bbox: [box.x, box.y, box.x + box.w, box.y + size * 1.2] as Rect4, baseline, size }
+    const para: Paragraph = {
+      id: -1,
+      lines: [line],
+      bbox: line.bbox,
+      text: "",
+      textStyles: [],
+      align: "left",
+      left: box.x,
+      right: box.x + box.w,
+      firstIndent: 0,
+      pitch: size * 1.5,
+      size,
+      cell: false,
+    }
+    const r = await this.compose(pageIndex, para, this.paragraphs(pageIndex).styles, input, "force", true)
+    if (r.lines * para.pitch + box.y > this.pageBounds(pageIndex)[3]) r.overflow = true
+    return r
+  }
+
+  private async compose(pageIndex: number, para: Paragraph, styles: CharStyle[], rich: RichChar[], mode: EditMode, isNew: boolean): Promise<EditReport> {
+    const chars = rich.map((r) => (r.c === "\r" ? "\n" : r.c))
+    const defaultStyle: CharStyle = styles[para.textStyles[0]] ?? { font: "", size: para.size || 12, color: [0, 0, 0], bold: false, italic: false, serif: true }
+
+    // 1. 每个字的有效样式 → 字体；缺字时找回退字体
+    const resolved = new Map<string, { style: CharStyle; r: Awaited<ReturnType<EditorDoc["resolveRunStyle"]>>; fallback: string }>()
     const runStyles: RunStyle[] = []
     const runIndex = new Map<string, number>()
-    const fallbackChars = new Map<number, string>()
     let missing = ""
     const layoutChars: LayoutChar[] = []
-    for (let i = 0; i < chars.length; i++) {
+    for (let i = 0; i < rich.length; i++) {
       const ch = chars[i]
-      const si = charStyles[i]
-      const st = styles[si]
-      let { face, font, synthBold } = base.get(si)!
+      const base = rich[i].s !== undefined && rich[i].s! >= 0 ? styles[rich[i].s!] : defaultStyle
+      const ov = rich[i].ov ?? {}
+      const st: CharStyle = { ...base, size: ov.size ?? base.size, color: ov.color ?? base.color, bold: ov.bold ?? base.bold }
+      const rkey = `${ov.face ?? ""}|${st.font}|${st.bold}|${st.size}|${st.color.join(",")}`
+      let entry = resolved.get(rkey)
+      if (!entry) {
+        entry = { style: st, r: await this.resolveEffective(st, ov.face), fallback: "" }
+        resolved.set(rkey, entry)
+      }
+      let { face, font, synthBold } = entry.r
       const cp = ch.codePointAt(0)!
       if (ch !== "\n" && font.encodeCharacter(cp) === 0) {
         let found = false
@@ -171,7 +225,7 @@ export class EditorDoc {
             face = f
             font = ff
             synthBold = st.bold && !f.bold
-            fallbackChars.set(si, (fallbackChars.get(si) ?? "") + ch)
+            entry.fallback += ch
             found = true
             break
           }
@@ -216,7 +270,7 @@ export class EditorDoc {
     const bottomOf = (bl: number[], sc: number) => bl[bl.length - 1] + descent * sc
     let scale = 1
     let baselines = lineBaselines(para, lines.length, 1)
-    let plan = para.cell ? null : this.planShift(pageIndex, para, empty ? null : bottomOf(baselines, 1))
+    let plan = para.cell || isNew ? null : this.planShift(pageIndex, para, empty ? null : bottomOf(baselines, 1))
     const fits = (pl: ShiftPlan | null) => !pl || pl.delta <= pl.room + 0.5
 
     if (!fits(plan)) {
@@ -256,11 +310,11 @@ export class EditorDoc {
     }
 
     // 3–4. 删除原文字并写回新文字（一次 journal 操作）
-    this.doc.beginOperation("编辑段落")
+    this.doc.beginOperation(isNew ? "添加文字" : "编辑段落")
     try {
       const move = plan && !plan.blocked && plan.members.length ? plan : null
       const form = move ? this.captureRegion(pageIndex, move.region) : null
-      this.redactParagraph(pageIndex, para, move?.region)
+      if (!isNew) this.redactParagraph(pageIndex, para, move?.region)
       if (!empty) this.writeLines(pageIndex, para, lines, runStyles, baselines)
       if (move && form) this.drawShifted(pageIndex, form, move.region, move.delta)
       this.doc.endOperation()
@@ -283,7 +337,7 @@ export class EditorDoc {
       moved,
       movedBy: moved ? plan!.delta : 0,
       shiftBlocked: plan?.blocked ?? "",
-      fonts: [...base.entries()].map(([si, r]) => ({ style: styles[si], face: r.face.fullZh || r.face.full || r.face.family, fallbackChars: fallbackChars.get(si) ?? "", substituted: r.substituted })),
+      fonts: [...resolved.values()].map((e) => ({ style: e.style, face: e.r.face.fullZh || e.r.face.full || e.r.face.family, fallbackChars: e.fallback, substituted: e.r.substituted })),
       synthBold: runStyles.some((r) => r.synthBold),
       missingChars: missing,
     }

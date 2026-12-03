@@ -3,21 +3,24 @@
   import type { Engine } from "./engine"
   import Page from "./Page.svelte"
   import ParaEditor from "./ParaEditor.svelte"
-  import type { EditTarget, Rect4, Selection, Tab } from "./types"
+  import type { EditTarget, FontChoice, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./types"
 
   interface Props {
     engine: Engine
     tab: Tab
-    editMode: boolean
+    tool: Tool
     editing: EditTarget | null
     busy: boolean
     selection: Selection | null
+    fonts: FontChoice[]
+    defaultFace: string
     onpick: (t: EditTarget) => void
-    onapply: (text: string) => void
+    onapply: (rich: RichChar[]) => void
     oncancel: () => void
     onselect: (s: Selection | null) => void
+    onadd: (page: number, box: NewBlock) => void
   }
-  let { engine, tab, editMode, editing, busy, selection, onpick, onapply, oncancel, onselect }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -130,19 +133,20 @@
           zoom={tab.zoom}
           rotate={tab.rotate}
           version={tab.versions[i]}
-          {editMode}
+          {tool}
           {editing}
           hits={hitsByPage.get(i) ?? []}
           activeHit={activeHit && activeHit.page === i ? activeHit.rects : null}
           {selection}
           {onpick}
           {onselect}
+          {onadd}
           root={scroller}
         />
         {#if editing && editing.page === i && tab.rotate === 0}
           <div class="overlay" style="width:{(tab.bounds[i][2] - tab.bounds[i][0]) * tab.zoom}px">
-            {#key editing.para.id}
-              <ParaEditor target={editing} bounds={tab.bounds[i]} zoom={tab.zoom} {busy} {onapply} {oncancel} />
+            {#key editing.para ? editing.para.id : `new-${editing.box?.x}-${editing.box?.y}`}
+              <ParaEditor target={editing} bounds={tab.bounds[i]} zoom={tab.zoom} {busy} {fonts} {defaultFace} {onapply} {oncancel} />
             {/key}
           </div>
         {/if}
