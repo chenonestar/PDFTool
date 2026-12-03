@@ -52,3 +52,34 @@ button.ghost {
   border-color: var(--line);
   background: var(--bg);
 }
+
+/* 浏览器打印：屏幕上不显示打印区域；打印时只显示打印区域 */
+#print-root {
+  display: none;
+}
+@media print {
+  html,
+  body {
+    height: auto;
+    overflow: visible;
+    background: #fff;
+  }
+  body > *:not(#print-root) {
+    display: none !important;
+  }
+  #print-root {
+    display: block;
+  }
+  .print-page {
+    break-after: page;
+    overflow: hidden;
+  }
+  .print-page:last-child {
+    break-after: auto;
+  }
+  .print-page img {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+}

@@ -1,37 +1,69 @@
 <script lang="ts">
-  import { onMount } from "svelte"
-  import { pickPDF, pickSavePath, readFile, saveFile, setTitle, startupFiles } from "./lib/backend"
+  import { onMount, tick } from "svelte"
+  import {
+    addRecent,
+    confirmQuit,
+    copyText,
+    getSettings,
+    inWails,
+    onEvent,
+    pickPDFs,
+    pickSavePath,
+    readFile,
+    recentFiles,
+    removeRecent,
+    saveFile,
+    saveSettings,
+    setDirty,
+    setTitle,
+    startupFiles,
+    type Settings,
+  } from "./lib/backend"
   import { createEngine } from "./lib/engine"
-  import Page from "./lib/Page.svelte"
-  import ParaEditor from "./lib/ParaEditor.svelte"
-  import type { EditTarget, Rect4 } from "./lib/types"
+  import { browserPrint, parseRange } from "./lib/print"
+  import SearchBar from "./lib/SearchBar.svelte"
+  import Sidebar from "./lib/Sidebar.svelte"
+  import TabBar from "./lib/TabBar.svelte"
+  import type { EditTarget, Fit, Selection, Tab } from "./lib/types"
+  import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
 
-  interface Doc {
-    id: number
-    path: string
-    name: string
-    bounds: Rect4[]
-  }
-  let doc: Doc | null = $state(null)
-  let zoom = $state(1.25)
-  let versions: number[] = $state([])
-  let editMode = $state(true)
+  let settings: Settings = $state({ backupDays: 30, defaultZoom: "fit-width", editMode: false, sidebar: true, zoomStep: 0.25 })
+  let tabs: Tab[] = $state([])
+  let activeKey = $state(-1)
+  let nextKey = 1
+  const tab = $derived(tabs.find((t) => t.key === activeKey) ?? null)
+
+  let editMode = $state(false)
+  let showSidebar = $state(true)
   let editing: EditTarget | null = $state(null)
+  let selection: Selection | null = $state(null)
   let busy = $state(false)
-  let hist = $state({ canUndo: false, canRedo: false, dirty: false })
   let status = $state("")
   let warn = $state("")
   let statusSeq = $state(0) // 每次更新状态栏都 +1，方便自动化测试等待
-  let pw: { resolve: (v: string | null) => void; error: string } | null = $state(null)
+  let recent: string[] = $state([])
+  let recentOpen = $state(false)
+  let searchOpen = $state(false)
+  let viewer: Viewer | null = $state(null)
+  let searchBar: SearchBar | null = $state(null)
+
+  // 对话框
+  let pw: { resolve: (v: string | null) => void; error: string; name: string } | null = $state(null)
   let pwValue = $state("")
+  let fitAsk: { text: string; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
+  let closeAsk: { tabs: Tab[]; quit: boolean } | null = $state(null)
+  let settingsOpen = $state(false)
+  let settingsDraft: Settings | null = $state(null)
 
   const baseName = (p: string) => p.split(/[\\/]/).pop() || p
+  const anyDirty = $derived(tabs.some((t) => t.hist.dirty))
 
   $effect(() => {
-    setTitle(doc ? `${hist.dirty ? "● " : ""}${doc.name} - PDFTool` : "PDFTool")
+    setTitle(tab ? `${tab.hist.dirty ? "● " : ""}${tab.name} - PDFTool` : "PDFTool")
   })
+  $effect(() => setDirty(anyDirty))
 
   function say(msg: string, warning = "") {
     status = msg
@@ -39,41 +71,36 @@
     statusSeq++
   }
 
-  function askPassword(error = ""): Promise<string | null> {
+  function askPassword(name: string, error = ""): Promise<string | null> {
     pwValue = ""
-    return new Promise((resolve) => (pw = { resolve, error }))
+    return new Promise((resolve) => (pw = { resolve, error, name }))
   }
 
-  async function open(path?: string | null) {
-    path = path ?? (await pickPDF())
-    if (!path) return
-    if (doc && hist.dirty && !confirm(`「${doc.name}」有未保存的修改，确定放弃并打开其他文件？`)) return
+  // ---------- 打开 / 关闭 ----------
+
+  function initialZoom(): { zoom: number; fit: Fit } {
+    const z = settings.defaultZoom
+    if (z === "fit-width") return { zoom: 1, fit: "width" }
+    if (z === "fit-page") return { zoom: 1, fit: "page" }
+    return { zoom: Number(z) || 1.25, fit: null }
+  }
+
+  async function openPaths(paths?: string[]) {
+    paths = paths ?? (await pickPDFs())
+    for (const p of paths) await openPath(p)
+  }
+
+  async function openPath(path: string) {
+    const existing = tabs.find((t) => t.path && t.path.toLowerCase() === path.toLowerCase())
+    if (existing) {
+      activate(existing.key)
+      return
+    }
     try {
       busy = true
       say("正在打开…")
       const bytes = await readFile(path)
-      const t0 = performance.now()
-      const { id, needsPassword } = await engine.open(bytes)
-      if (needsPassword) {
-        let err = ""
-        for (;;) {
-          const p = await askPassword(err)
-          if (p === null) {
-            await engine.close(id)
-            say("已取消")
-            return
-          }
-          if (await engine.authenticate(id, p)) break
-          err = "密码不正确，请重试"
-        }
-      }
-      const info = await engine.info(id)
-      if (doc) await engine.close(doc.id)
-      editing = null
-      doc = { id, path, name: baseName(path), bounds: info.bounds }
-      versions = info.bounds.map(() => 0)
-      hist = { canUndo: info.canUndo, canRedo: info.canRedo, dirty: info.dirty }
-      say(`已打开 ${info.pages} 页（${Math.round(performance.now() - t0)} ms）`)
+      if (await openBytes(bytes, baseName(path), path)) recent = await addRecent(path)
     } catch (e) {
       say("", (e as Error).message)
     } finally {
@@ -81,34 +108,150 @@
     }
   }
 
-  function bump(page?: number) {
-    versions = versions.map((v, i) => (page === undefined || i === page ? v + 1 : v))
+  async function openBytes(bytes: ArrayBuffer, name: string, path: string): Promise<boolean> {
+    const t0 = performance.now()
+    const { id, needsPassword } = await engine.open(bytes)
+    if (needsPassword) {
+      let err = ""
+      for (;;) {
+        const p = await askPassword(name, err)
+        if (p === null) {
+          await engine.close(id)
+          say("已取消打开")
+          return false
+        }
+        if (await engine.authenticate(id, p)) break
+        err = "密码不正确，请重试"
+      }
+    }
+    const info = await engine.info(id)
+    const t: Tab = {
+      key: nextKey++,
+      docId: id,
+      path,
+      name,
+      bounds: info.bounds,
+      versions: info.bounds.map(() => 0),
+      hist: { canUndo: info.canUndo, canRedo: info.canRedo, dirty: info.dirty },
+      ...initialZoom(),
+      rotate: 0,
+      single: false,
+      page: 0,
+      scrollTop: 0,
+      scrollLeft: 0,
+      outline: null,
+      search: null,
+    }
+    tabs.push(t)
+    activate(t.key)
+    say(`已打开「${name}」，共 ${info.pages} 页（${Math.round(performance.now() - t0)} ms）`)
+    return true
   }
 
-  // 本页放不下时的选择框
-  let fitAsk: { text: string; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
+  function activate(key: number) {
+    if (key === activeKey) return
+    editing = null
+    selection = null
+    fitAsk = null
+    activeKey = key
+  }
+
+  async function closeTab(key: number) {
+    const t = tabs.find((x) => x.key === key)
+    if (!t) return
+    if (t.hist.dirty) {
+      closeAsk = { tabs: [t], quit: false }
+      return
+    }
+    await dropTab(t)
+  }
+
+  async function dropTab(t: Tab) {
+    const i = tabs.indexOf(t)
+    if (i < 0) return
+    tabs.splice(i, 1)
+    if (activeKey === t.key) {
+      editing = null
+      selection = null
+      activeKey = tabs[Math.min(i, tabs.length - 1)]?.key ?? -1
+    }
+    await engine.close(t.docId)
+  }
+
+  /** 关闭确认框：save=true 先保存再关闭 */
+  async function resolveClose(save: boolean) {
+    if (!closeAsk) return
+    const { tabs: list, quit } = closeAsk
+    closeAsk = null
+    if (save) {
+      for (const t of list) {
+        if (!(await saveTab(t))) return // 保存失败或取消另存为：停止关闭
+      }
+    }
+    if (quit) confirmQuit()
+    else for (const t of list) await dropTab(t)
+  }
+
+  function moveTab(from: number, to: number) {
+    const [t] = tabs.splice(from, 1)
+    tabs.splice(to, 0, t)
+  }
+
+  // ---------- 保存 ----------
+
+  async function saveTab(t: Tab, as = false): Promise<boolean> {
+    let path = t.path
+    if (as || !path) {
+      const p = await pickSavePath(t.name)
+      if (!p) return false
+      path = p
+    }
+    busy = true
+    try {
+      const t0 = performance.now()
+      const r = await engine.save(t.docId)
+      const res = await saveFile(path, r.bytes)
+      t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
+      t.path = path
+      t.name = baseName(path)
+      recent = await addRecent(path)
+      say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
+      return true
+    } catch (e) {
+      say("", (e as Error).message)
+      return false
+    } finally {
+      busy = false
+    }
+  }
+
+  // ---------- 编辑 ----------
+
+  function bump(t: Tab, page?: number) {
+    t.versions = t.versions.map((v, i) => (page === undefined || i === page ? v + 1 : v))
+  }
 
   async function applyEdit(text: string, mode: "check" | "compress" | "force" = "check") {
-    if (!doc || !editing) return
-    const t = editing
+    const t = tab
+    if (!t || !editing) return
+    const target = editing
     fitAsk = null
     busy = true
     try {
       const t0 = performance.now()
-      const r = await engine.edit(doc.id, t.page, t.para.id, text, mode)
+      const r = await engine.edit(t.docId, target.page, target.para.id, text, mode)
       if (!r.report.applied) {
-        // 没有写入：编辑框保持打开，让用户选择怎么处理
-        fitAsk = { text, lines: r.report.lines, oldLines: t.para.lines, extraLines: r.report.extraLines, compressScale: r.report.compressScale }
+        fitAsk = { text, lines: r.report.lines, oldLines: target.para.lines, extraLines: r.report.extraLines, compressScale: r.report.compressScale }
         return
       }
-      hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
+      t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
       editing = null
-      bump(t.page)
+      t.search = null // 内容变了，搜索结果作废
+      bump(t, target.page)
       const notes: string[] = []
       const rep = r.report
       if (rep.overflow) notes.push(`本页下方空间不够，文字与下方内容重叠`)
       if (rep.compressed < 1) notes.push(`本段字号和行距已缩小到 ${Math.round(rep.compressed * 100)}%`)
-      if (rep.shiftBlocked) notes.push(rep.shiftBlocked)
       if (rep.shrink < 1) notes.push(`单元格放不下，字号已缩小到 ${Math.round(rep.shrink * 100)}%`)
       if (rep.missingChars) notes.push(`系统字体中找不到「${rep.missingChars}」，已省略`)
       const fb = rep.fonts.filter((f) => f.fallbackChars).map((f) => `「${f.fallbackChars}」`)
@@ -125,119 +268,466 @@
   }
 
   async function history(kind: "undo" | "redo") {
-    if (!doc || busy) return
+    const t = tab
+    if (!t || busy) return
+    if (kind === "undo" ? !t.hist.canUndo : !t.hist.canRedo) return
     editing = null
-    const r = kind === "undo" ? await engine.undo(doc.id) : await engine.redo(doc.id)
-    hist = r
-    bump()
+    t.hist = kind === "undo" ? await engine.undo(t.docId) : await engine.redo(t.docId)
+    t.search = null
+    bump(t)
     say(kind === "undo" ? "已撤销" : "已重做")
   }
 
-  async function save(as = false) {
-    if (!doc || busy) return
-    let path = doc.path
-    if (as) {
-      const p = await pickSavePath(doc.name)
-      if (!p) return
-      path = p
+  // ---------- 浏览 ----------
+
+  const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
+  function setZoom(z: number) {
+    if (!tab) return
+    z = Math.min(6, Math.max(0.1, Math.round(z * 100) / 100))
+    tab.fit = null
+    viewer?.setZoomKeepingPosition(z)
+  }
+  function stepZoom(dir: 1 | -1) {
+    if (!tab) return
+    const step = settings.zoomStep || 0.25
+    setZoom(dir > 0 ? tab.zoom + step : tab.zoom - step)
+  }
+  function setFit(f: Fit) {
+    if (tab) tab.fit = f
+  }
+  function rotateView() {
+    if (!tab) return
+    editing = null
+    selection = null
+    tab.rotate = (tab.rotate + 90) % 360
+    if (tab.rotate) say("已旋转视图（只影响显示，不修改文件）", editMode ? "旋转视图下不能编辑文字，转回 0° 后可以编辑" : "")
+  }
+  function toggleSingle() {
+    if (!tab) return
+    const p = tab.page
+    tab.single = !tab.single
+    tick().then(() => viewer?.scrollToPage(p))
+  }
+  function goPage(n: number) {
+    if (!tab || Number.isNaN(n)) return
+    viewer?.scrollToPage(n)
+  }
+
+  // ---------- 搜索 ----------
+
+  let searchToken = 0
+  async function runSearch(q: string) {
+    const t = tab
+    if (!t) return
+    const token = ++searchToken
+    t.search = { query: q, hits: [], current: -1, running: !!q }
+    if (!q) return
+    // 从当前页开始往后搜，再绕回开头，这样第一个结果离当前位置最近
+    const n = t.bounds.length
+    const order = Array.from({ length: n }, (_, k) => (t.page + k) % n)
+    const found: { page: number; rects: import("./lib/types").Rect4[] }[] = []
+    for (let k = 0; k < n; k++) {
+      if (token !== searchToken || t.search?.query !== q) return
+      const hits = await engine.search(t.docId, order[k], q)
+      for (const rects of hits) found.push({ page: order[k], rects })
+      if (hits.length || k === n - 1 || k % 20 === 0) {
+        // 结果按页码排序显示
+        const sorted = [...found].sort((a, b) => a.page - b.page || a.rects[0][1] - b.rects[0][1] || a.rects[0][0] - b.rects[0][0])
+        // 按"页码 + 位置"对应当前结果（放进 $state 后对象会被代理，不能按对象查找）
+        const keyOf = (h: { page: number; rects: number[][] }) => `${h.page}:${h.rects[0].join(",")}`
+        const cur = t.search.current >= 0 ? keyOf(t.search.hits[t.search.current]) : null
+        t.search.hits = sorted
+        if (cur) t.search.current = sorted.findIndex((h) => keyOf(h) === cur)
+        else if (sorted.length) {
+          t.search.current = sorted.findIndex((h) => h.page >= t.page)
+          if (t.search.current < 0) t.search.current = 0
+          jumpToHit()
+        }
+      }
     }
-    busy = true
+    if (t.search && t.search.query === q) {
+      t.search.running = false
+      say(t.search.hits.length ? `找到 ${t.search.hits.length} 处「${q}」` : `没有找到「${q}」`)
+    }
+  }
+  function stepSearch(dir: 1 | -1) {
+    const s = tab?.search
+    if (!s || !s.hits.length) return
+    s.current = (s.current + dir + s.hits.length) % s.hits.length
+    jumpToHit()
+  }
+  function jumpToHit() {
+    const s = tab?.search
+    if (!s || s.current < 0) return
+    const h = s.hits[s.current]
+    viewer?.scrollToPage(h.page, h.rects[0])
+  }
+  function openSearch() {
+    if (!tab) return
+    if (searchOpen) searchBar?.focus()
+    searchOpen = true
+  }
+  function closeSearch() {
+    searchOpen = false
+    searchToken++
+    if (tab) tab.search = null
+  }
+
+  // ---------- 复制 ----------
+
+  async function copySelection() {
+    if (!selection?.text) return
+    await copyText(selection.text)
+    say(`已复制 ${[...selection.text.replace(/\s/g, "")].length} 个字`)
+  }
+
+  // ---------- 打印 ----------
+
+  let printOpen = $state(false)
+  let printOpts = $state({
+    range: "all" as "all" | "current" | "custom",
+    custom: "",
+    dpi: 200,
+  })
+  let printError = $state("")
+  let printing: { done: number; total: number; cancel: boolean } | null = $state(null)
+
+  function openPrint() {
+    if (!tab) return
+    printError = ""
+    printOpen = true
+  }
+
+  async function doPrint() {
+    const t = tab
+    if (!t) return
+    const n = t.bounds.length
+    const pages =
+      printOpts.range === "all" ? Array.from({ length: n }, (_, i) => i) : printOpts.range === "current" ? [t.page] : parseRange(printOpts.custom, n)
+    if (!pages || !pages.length) {
+      printError = `页码范围写得不对，例如：1-3, 5, 8-（共 ${n} 页）`
+      return
+    }
+    printOpen = false
+    printing = { done: 0, total: pages.length, cancel: false }
     try {
-      const t0 = performance.now()
-      const r = await engine.save(doc.id)
-      const res = await saveFile(path, r.bytes)
-      hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
-      doc.path = path
-      doc.name = baseName(path)
-      say(`已保存（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
+      const ok = await browserPrint(
+        engine,
+        t.docId,
+        t.bounds,
+        pages,
+        printOpts.dpi,
+        (done) => printing && (printing.done = done),
+        () => !!printing?.cancel,
+      )
+      say(ok ? `已打开打印预览（${pages.length} 页）` : "已取消打印")
+    } catch (e) {
+      say("", "打印失败：" + (e as Error).message)
+    } finally {
+      printing = null
+    }
+  }
+
+  // ---------- 设置 ----------
+
+  function openSettings() {
+    settingsDraft = { ...settings }
+    settingsOpen = true
+  }
+  async function applySettings() {
+    if (!settingsDraft) return
+    try {
+      settings = await saveSettings({ ...settingsDraft, backupDays: Math.max(0, Math.round(Number(settingsDraft.backupDays) || 0)) })
+      settingsOpen = false
+      say("设置已保存")
     } catch (e) {
       say("", (e as Error).message)
-    } finally {
-      busy = false
     }
   }
 
-  function setZoom(z: number) {
-    zoom = Math.min(4, Math.max(0.25, Math.round(z * 100) / 100))
-  }
+  // ---------- 快捷键 ----------
 
   function onkey(e: KeyboardEvent) {
+    const target = e.target as HTMLElement
+    const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
-    if (!mod) return
     const k = e.key.toLowerCase()
-    if (k === "o") open()
-    else if (k === "s") save(e.shiftKey)
-    else if (k === "z" && !e.shiftKey) history("undo")
-    else if (k === "y" || (k === "z" && e.shiftKey)) history("redo")
-    else if (k === "=" || k === "+") setZoom(zoom + 0.25)
-    else if (k === "-") setZoom(zoom - 0.25)
-    else return
+    if (mod && k === "f") {
+      openSearch()
+    } else if (mod && k === "p") {
+      openPrint()
+    } else if (mod && k === "o") {
+      openPaths()
+    } else if (mod && k === "s") {
+      if (tab) saveTab(tab, e.shiftKey)
+    } else if (mod && k === "w") {
+      if (tab) closeTab(tab.key)
+    } else if (mod && k === "tab") {
+      if (tabs.length > 1 && tab) {
+        const i = tabs.indexOf(tab)
+        activate(tabs[(i + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length].key)
+      }
+    } else if (typing) {
+      return
+    } else if (mod && k === "z" && !e.shiftKey) {
+      history("undo")
+    } else if (mod && (k === "y" || (k === "z" && e.shiftKey))) {
+      history("redo")
+    } else if (mod && (k === "=" || k === "+")) {
+      stepZoom(1)
+    } else if (mod && k === "-") {
+      stepZoom(-1)
+    } else if (mod && k === "0") {
+      setFit("width")
+    } else if (mod && k === "c") {
+      if (!selection) return
+      copySelection()
+    } else if (k === "f3") {
+      stepSearch(e.shiftKey ? -1 : 1)
+    } else if (tab && (k === "pagedown" || k === "pageup") && tab.single) {
+      goPage(tab.page + (k === "pagedown" ? 1 : -1))
+    } else if (tab && (k === "home" || k === "end") && !mod) {
+      goPage(k === "home" ? 0 : tab.bounds.length - 1)
+    } else if (k === "escape") {
+      if (selection) selection = null
+      else return
+    } else return
     e.preventDefault()
   }
 
+  function onwheel(e: WheelEvent) {
+    if (!(e.ctrlKey || e.metaKey) || !tab) return
+    e.preventDefault()
+    stepZoom(e.deltaY < 0 ? 1 : -1)
+  }
+
+  // 拖文件进窗口：
+  // - Windows 版由 Wails 把文件的完整路径通过 files-dropped 事件发过来，按路径打开（能记入最近文件、能直接保存）
+  // - 浏览器开发模式拿不到路径，只能按内容打开
+  // Windows 版里如果 1 秒内没等到路径，也退回按内容打开，并提示保存时需要选位置
+  let lastPathDrop = 0
+  let waitPathDrop: ((got: boolean) => void) | null = null
+  async function ondrop(e: DragEvent) {
+    const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.name.toLowerCase().endsWith(".pdf"))
+    if (!files.length) return
+    e.preventDefault()
+    if (inWails()) {
+      if (Date.now() - lastPathDrop < 1500) return
+      const got = await new Promise<boolean>((resolve) => {
+        waitPathDrop = resolve
+        setTimeout(() => resolve(false), 1000)
+      })
+      waitPathDrop = null
+      if (got) return
+    }
+    for (const f of files) {
+      if (await openBytes(await f.arrayBuffer(), f.name, "") && inWails()) say(`已打开「${f.name}」`, "没能获得拖入文件的路径，保存时需要选择位置")
+    }
+  }
+
+  async function forgetRecent(path?: string) {
+    recent = await removeRecent(path)
+    if (!path) recentOpen = false
+  }
+
   onMount(() => {
-    const q = new URLSearchParams(location.search).get("open")
-    ;(q ? Promise.resolve([q]) : startupFiles()).then((files) => {
-      if (files.length) open(files[0])
+    getSettings()
+      .then((s) => {
+        settings = s
+        editMode = s.editMode
+        showSidebar = s.sidebar
+      })
+      .catch(() => {})
+      .finally(async () => {
+        recent = await recentFiles()
+        const q = new URLSearchParams(location.search).getAll("open")
+        openPaths(q.length ? q : await startupFiles())
+      })
+    const offDrop = onEvent("files-dropped", (paths) => {
+      lastPathDrop = Date.now()
+      waitPathDrop?.(true)
+      openPaths(paths as string[])
+    })
+    const offClose = onEvent("close-requested", () => {
+      const dirty = tabs.filter((t) => t.hist.dirty)
+      if (dirty.length) closeAsk = { tabs: dirty, quit: true }
+      else confirmQuit()
     })
     const before = (e: BeforeUnloadEvent) => {
-      if (hist.dirty) e.preventDefault()
+      if (anyDirty) e.preventDefault()
     }
     window.addEventListener("beforeunload", before)
-    return () => window.removeEventListener("beforeunload", before)
+    return () => {
+      offDrop()
+      offClose()
+      window.removeEventListener("beforeunload", before)
+    }
   })
 </script>
 
 <svelte:window onkeydown={onkey} />
 
-<div class="app">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="app" style="--wails-drop-target: drop" ondragover={(e) => e.preventDefault()} {ondrop}>
   <header class="toolbar">
     <div class="brand">PDFTool</div>
-    <button onclick={() => open()} disabled={busy} title="打开 (Ctrl+O)">打开</button>
-    <button onclick={() => save()} disabled={!doc || busy || !hist.dirty} title="保存 (Ctrl+S)" data-testid="save">保存</button>
-    <button onclick={() => save(true)} disabled={!doc || busy} title="另存为 (Ctrl+Shift+S)">另存为</button>
-    <span class="sep"></span>
-    <button onclick={() => history("undo")} disabled={!hist.canUndo || busy} title="撤销 (Ctrl+Z)" data-testid="undo">撤销</button>
-    <button onclick={() => history("redo")} disabled={!hist.canRedo || busy} title="重做 (Ctrl+Y)" data-testid="redo">重做</button>
-    <span class="sep"></span>
-    <button onclick={() => setZoom(zoom - 0.25)} disabled={!doc} title="缩小 (Ctrl+-)">−</button>
-    <span class="zoom">{Math.round(zoom * 100)}%</span>
-    <button onclick={() => setZoom(zoom + 0.25)} disabled={!doc} title="放大 (Ctrl+=)">+</button>
-    <span class="sep"></span>
-    <label class="toggle" title="开启后，点击页面上的文字段落即可修改">
-      <input type="checkbox" bind:checked={editMode} onchange={() => (editing = null)} />
-      编辑文字
-    </label>
-    {#if doc}<span class="docname">{hist.dirty ? "● " : ""}{doc.name}</span>{/if}
-  </header>
-
-  <main class="viewer">
-    {#if doc}
-      {#each doc.bounds as b, i (i)}
-        <div class="page-wrap">
-          <Page {engine} docId={doc.id} index={i} bounds={b} {zoom} version={versions[i]} {editMode} {editing} onpick={(t) => (editing = t)} />
-          {#if editing && editing.page === i}
-            <div class="overlay" style="width:{(b[2] - b[0]) * zoom}px">
-              {#key editing.para.id}
-                <ParaEditor target={editing} bounds={b} {zoom} {busy} onapply={applyEdit} oncancel={() => (editing = null)} />
-              {/key}
-            </div>
+    <button onclick={() => openPaths()} disabled={busy} title="打开 (Ctrl+O)">打开</button>
+    <div class="menu-wrap">
+      <button onclick={() => (recentOpen = !recentOpen)} title="最近打开的文件" data-testid="recent-btn">最近 ▾</button>
+      {#if recentOpen}
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+        <div class="menu-bg" onclick={() => (recentOpen = false)}></div>
+        <div class="menu" data-testid="recent-menu">
+          {#if recent.length}
+            {#each recent as p (p)}
+              <div class="ritem">
+                <button
+                  class="ropen"
+                  onclick={() => {
+                    recentOpen = false
+                    openPath(p)
+                  }}
+                  title={p}><b>{baseName(p)}</b><span>{p}</span></button
+                >
+                <button class="rx" title="从列表中删除" aria-label="从列表中删除" onclick={() => forgetRecent(p)}>×</button>
+              </div>
+            {/each}
+            <button class="rclear" onclick={() => forgetRecent()} data-testid="recent-clear">清除最近打开</button>
+          {:else}
+            <p class="none">还没有最近打开的文件</p>
           {/if}
         </div>
-      {/each}
+      {/if}
+    </div>
+    <button onclick={() => tab && saveTab(tab)} disabled={!tab || busy || !tab.hist.dirty} title="保存 (Ctrl+S)" data-testid="save">保存</button>
+    <button onclick={() => tab && saveTab(tab, true)} disabled={!tab || busy} title="另存为 (Ctrl+Shift+S)">另存为</button>
+    <button onclick={openPrint} disabled={!tab || busy || !!printing} title="打印 (Ctrl+P)" data-testid="print-btn">打印</button>
+    <span class="sep"></span>
+    <button onclick={() => history("undo")} disabled={!tab?.hist.canUndo || busy} title="撤销 (Ctrl+Z)" data-testid="undo">撤销</button>
+    <button onclick={() => history("redo")} disabled={!tab?.hist.canRedo || busy} title="重做 (Ctrl+Y)" data-testid="redo">重做</button>
+    <span class="sep"></span>
+    <button class:on={showSidebar} onclick={() => (showSidebar = !showSidebar)} disabled={!tab} title="显示 / 隐藏左侧面板" data-testid="sidebar-btn">侧栏</button>
+    <button onclick={() => stepZoom(-1)} disabled={!tab} title="缩小 (Ctrl+-)">−</button>
+    <select
+      class="zoom"
+      disabled={!tab}
+      value={tab ? (tab.fit ? "fit-" + tab.fit : String(tab.zoom)) : ""}
+      onchange={(e) => {
+        const v = (e.currentTarget as HTMLSelectElement).value
+        if (v === "fit-width") setFit("width")
+        else if (v === "fit-page") setFit("page")
+        else setZoom(Number(v))
+      }}
+      data-testid="zoom"
+      title="缩放"
+    >
+      <option value="fit-width">适合宽度</option>
+      <option value="fit-page">适合页面</option>
+      {#if tab && !tab.fit && !ZOOMS.includes(tab.zoom)}<option value={String(tab.zoom)}>{Math.round(tab.zoom * 100)}%</option>{/if}
+      {#each ZOOMS as z (z)}<option value={String(z)}>{z * 100}%</option>{/each}
+    </select>
+    <button onclick={() => stepZoom(1)} disabled={!tab} title="放大 (Ctrl+=)">+</button>
+    <button class:on={tab?.single} onclick={toggleSingle} disabled={!tab} title="单页 / 连续滚动" data-testid="single-btn">{tab?.single ? "单页" : "连续"}</button>
+    <button onclick={rotateView} disabled={!tab} title="旋转视图（不修改文件）" data-testid="rotate-btn">旋转{tab?.rotate ? ` ${tab.rotate}°` : ""}</button>
+    {#if tab}
+      <span class="pager">
+        <button onclick={() => goPage(tab.page - 1)} disabled={tab.page <= 0} title="上一页">‹</button>
+        <input
+          type="text"
+          inputmode="numeric"
+          value={tab.page + 1}
+          onkeydown={(e) => {
+            if (e.key === "Enter") {
+              goPage(Number((e.currentTarget as HTMLInputElement).value) - 1)
+              ;(e.currentTarget as HTMLInputElement).blur()
+            }
+          }}
+          data-testid="page-input"
+          title="输入页码后回车跳转"
+        />
+        <span>/ {tab.bounds.length}</span>
+        <button onclick={() => goPage(tab.page + 1)} disabled={tab.page >= tab.bounds.length - 1} title="下一页">›</button>
+      </span>
+    {/if}
+    <span class="sep"></span>
+    <label class="toggle" title="开启后，点击页面上的文字段落即可修改；关闭时拖动鼠标可以选取并复制文字">
+      <input
+        type="checkbox"
+        bind:checked={editMode}
+        onchange={() => {
+          editing = null
+          selection = null
+        }}
+        data-testid="edit-toggle"
+      />
+      编辑文字
+    </label>
+    <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
+    <span class="grow"></span>
+    <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
+  </header>
+
+  {#if tabs.length}
+    <TabBar {tabs} active={activeKey} onselect={activate} onclose={closeTab} onmove={moveTab} />
+  {/if}
+
+  <div class="body">
+    {#if tab}
+      {#if showSidebar}
+        {#key tab.key}
+          <Sidebar {engine} {tab} onjump={(p) => viewer?.scrollToPage(p)} />
+        {/key}
+      {/if}
+      <main class="main" {onwheel}>
+        {#key tab.key}
+          <Viewer
+            bind:this={viewer}
+            {engine}
+            {tab}
+            {editMode}
+            {editing}
+            {busy}
+            {selection}
+            onpick={(t) => (editing = t)}
+            onapply={applyEdit}
+            oncancel={() => {
+              editing = null
+              fitAsk = null
+            }}
+            onselect={(s) => (selection = s)}
+          />
+        {/key}
+        {#if searchOpen}
+          <SearchBar bind:this={searchBar} search={tab.search} onsearch={runSearch} onstep={stepSearch} onclose={closeSearch} />
+        {/if}
+      </main>
     {:else}
       <div class="empty">
         <h1>PDFTool</h1>
-        <p>打开一个 PDF，开启"编辑文字"后点击段落即可直接修改。</p>
-        <button class="primary" onclick={() => open()}>打开 PDF</button>
-        <p class="keys">Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+Z 撤销 · Ctrl+Y 重做</p>
+        <p>打开 PDF，或者把文件拖到这个窗口里。</p>
+        <button class="primary" onclick={() => openPaths()}>打开 PDF</button>
+        {#if recent.length}
+          <div class="recent">
+            <h4>最近打开</h4>
+            {#each recent.slice(0, 10) as p (p)}
+              <div class="ritem">
+                <button class="ropen" onclick={() => openPath(p)} title={p}><b>{baseName(p)}</b><span>{p}</span></button>
+                <button class="rx" title="从列表中删除" aria-label="从列表中删除" onclick={() => forgetRecent(p)}>×</button>
+              </div>
+            {/each}
+            <button class="rclear" onclick={() => forgetRecent()}>清除最近打开</button>
+          </div>
+        {/if}
+        <p class="keys">Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+W 关闭标签</p>
       </div>
     {/if}
-  </main>
+  </div>
 
   <footer class="statusbar" data-testid="status" data-seq={statusSeq}>
     {#if warn}<span class="warn" data-testid="warn">⚠ {warn}</span>{/if}
-    <span>{status}</span>
+    <span class="msg" data-testid="status-msg">{status}</span>
+    {#if selection}<button class="copy" onclick={copySelection} data-testid="copy-btn">复制选中文字 (Ctrl+C)</button>{/if}
+    {#if tab}<span class="pos">第 {tab.page + 1} / {tab.bounds.length} 页 · {Math.round(tab.zoom * 100)}%</span>{/if}
   </footer>
 </div>
 
@@ -283,6 +773,135 @@
   </div>
 {/if}
 
+{#if closeAsk}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="close-title" data-testid="close-dialog">
+      <h3 id="close-title">{closeAsk.quit ? "退出前要保存修改吗？" : "关闭前要保存修改吗？"}</h3>
+      <p>
+        {#if closeAsk.tabs.length === 1}
+          「{closeAsk.tabs[0].name}」有未保存的修改。
+        {:else}
+          以下 {closeAsk.tabs.length} 个文件有未保存的修改：{closeAsk.tabs.map((t) => `「${t.name}」`).join("、")}
+        {/if}
+      </p>
+      <div class="row">
+        <button class="ghost" onclick={() => (closeAsk = null)} data-testid="close-cancel">取消</button>
+        <button class="ghost" onclick={() => resolveClose(false)} data-testid="close-discard">不保存</button>
+        <!-- svelte-ignore a11y_autofocus -->
+        <button class="primary" autofocus onclick={() => resolveClose(true)} data-testid="close-save">{closeAsk.tabs.length > 1 ? "全部保存" : "保存"}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if printOpen}
+  <div class="modal-bg">
+    <form
+      class="modal wide"
+      data-testid="print-dialog"
+      onsubmit={(e) => {
+        e.preventDefault()
+        doPrint()
+      }}
+    >
+      <h3>打印「{tab?.name}」</h3>
+        <div class="field">
+          <span class="lbl">页码范围</span>
+          <div class="radios">
+            <label><input type="radio" bind:group={printOpts.range} value="all" /> 全部（{tab?.bounds.length} 页）</label>
+            <label><input type="radio" bind:group={printOpts.range} value="current" /> 当前页（第 {(tab?.page ?? 0) + 1} 页）</label>
+            <label class="inline">
+              <input type="radio" bind:group={printOpts.range} value="custom" /> 指定页码
+              <input
+                class="range"
+                placeholder="例如 1-3, 5"
+                bind:value={printOpts.custom}
+                onfocus={() => (printOpts.range = "custom")}
+                data-testid="print-range"
+              />
+            </label>
+          </div>
+        </div>
+        <div class="field">
+          <label for="p-dpi">清晰度</label>
+          <select id="p-dpi" bind:value={printOpts.dpi}>
+            <option value={150}>标准（150 DPI，页数多时更快）</option>
+            <option value={200}>较高（200 DPI）</option>
+            <option value={300}>高（300 DPI）</option>
+          </select>
+        </div>
+        {#if printError}<p class="err">{printError}</p>{/if}
+        <p>下一步会打开打印预览，在里面选择打印机、份数、方向等。</p>
+      <div class="row">
+        <button type="button" class="ghost" onclick={() => (printOpen = false)}>取消</button>
+        <!-- svelte-ignore a11y_autofocus -->
+        <button type="submit" class="primary" autofocus data-testid="print-go">打印预览…</button>
+      </div>
+    </form>
+  </div>
+{/if}
+
+{#if printing}
+  <div class="modal-bg">
+    <div class="modal" data-testid="print-progress">
+      <h3>正在准备打印…</h3>
+      <p>已准备 {printing.done} / {printing.total} 页</p>
+      <div class="bar"><div style="width:{(printing.done / printing.total) * 100}%"></div></div>
+      <div class="row">
+        <button class="ghost" disabled={printing.cancel} onclick={() => printing && (printing.cancel = true)}>{printing.cancel ? "正在取消…" : "取消"}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if settingsOpen && settingsDraft}
+  <div class="modal-bg">
+    <form
+      class="modal wide"
+      data-testid="settings-dialog"
+      onsubmit={(e) => {
+        e.preventDefault()
+        applySettings()
+      }}
+    >
+      <h3>设置</h3>
+      <div class="field">
+        <label for="s-backup">备份保留天数</label>
+        <div>
+          <input id="s-backup" type="number" min="0" max="3650" bind:value={settingsDraft.backupDays} data-testid="set-backup" />
+          <small>每个文件第一次覆盖保存前会备份到 data\backup，超过这个天数的备份在启动时自动删除；填 0 表示不自动删除。</small>
+        </div>
+      </div>
+      <div class="field">
+        <label for="s-zoom">打开文件时的缩放</label>
+        <select id="s-zoom" bind:value={settingsDraft.defaultZoom} data-testid="set-zoom">
+          <option value="fit-width">适合宽度</option>
+          <option value="fit-page">适合页面</option>
+          {#each ZOOMS as z (z)}<option value={String(z)}>{z * 100}%</option>{/each}
+        </select>
+      </div>
+      <div class="field">
+        <label for="s-step">每次放大 / 缩小</label>
+        <select id="s-step" bind:value={settingsDraft.zoomStep}>
+          <option value={0.1}>10%</option>
+          <option value={0.25}>25%</option>
+          <option value={0.5}>50%</option>
+        </select>
+      </div>
+      <div class="field check">
+        <label><input type="checkbox" bind:checked={settingsDraft.editMode} /> 启动时开启"编辑文字"</label>
+      </div>
+      <div class="field check">
+        <label><input type="checkbox" bind:checked={settingsDraft.sidebar} /> 启动时显示左侧面板</label>
+      </div>
+      <div class="row">
+        <button type="button" class="ghost" onclick={() => (settingsOpen = false)}>取消</button>
+        <button type="submit" class="primary" data-testid="set-save">保存</button>
+      </div>
+    </form>
+  </div>
+{/if}
+
 {#if pw}
   <div class="modal-bg">
     <form
@@ -293,9 +912,9 @@
         pw = null
       }}
     >
-      <h3>这个文件有密码保护</h3>
+      <h3>「{pw.name}」有密码保护</h3>
       <!-- svelte-ignore a11y_autofocus -->
-      <input type="password" bind:value={pwValue} placeholder="请输入打开密码" autofocus data-testid="password" />
+      <input class="pw" type="password" bind:value={pwValue} placeholder="请输入打开密码" autofocus data-testid="password" />
       {#if pw.error}<p class="err">{pw.error}</p>{/if}
       <div class="row">
         <button
@@ -314,35 +933,68 @@
 
 <style>
   .app {
-    display: grid;
-    grid-template-rows: auto 1fr auto;
+    display: flex;
+    flex-direction: column;
     height: 100vh;
   }
   .toolbar {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 6px 10px;
+    gap: 2px;
+    padding: 5px 8px;
     background: var(--panel);
     border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
   }
   .brand {
     font-weight: 700;
     color: var(--brand);
-    margin-right: 10px;
+    margin-right: 8px;
     letter-spacing: 0.5px;
   }
   .sep {
     width: 1px;
     height: 20px;
     background: var(--line);
-    margin: 0 6px;
+    margin: 0 5px;
+    flex: none;
+  }
+  .grow {
+    flex: 1;
+  }
+  button.on {
+    background: rgba(31, 111, 235, 0.1);
+    color: var(--accent);
   }
   .zoom {
-    min-width: 46px;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
+    font: inherit;
     font-size: 13px;
+    padding: 2px 2px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--bg);
+  }
+  .pager {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-size: 13px;
+    color: var(--muted);
+    margin-left: 4px;
+  }
+  .pager input {
+    width: 40px;
+    text-align: center;
+    font: inherit;
+    font-size: 13px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  .pager button {
+    padding: 2px 7px;
   }
   .toggle {
     display: flex;
@@ -351,57 +1003,140 @@
     font-size: 13px;
     cursor: pointer;
     user-select: none;
+    padding: 0 6px;
   }
-  .docname {
-    margin-left: auto;
+  .menu-wrap {
+    position: relative;
+  }
+  .menu-bg {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+  }
+  .menu {
+    position: fixed;
+    margin-top: 4px;
+    z-index: 41;
+    width: 380px;
+    max-height: 60vh;
+    overflow: auto;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+    padding: 4px;
+  }
+  .ritem {
+    display: flex;
+    align-items: center;
+  }
+  .ropen {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    padding: 5px 8px;
+  }
+  .rx {
+    padding: 2px 8px;
     color: var(--muted);
-    font-size: 13px;
+    visibility: hidden;
+  }
+  .ritem:hover .rx {
+    visibility: visible;
+  }
+  .rclear {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 6px 8px;
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 4px 4px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .menu span,
+  .recent span {
+    font-size: 11px;
+    color: var(--muted);
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
   }
-  .viewer {
-    overflow: auto;
-    background: var(--canvas);
-    padding: 20px 16px;
+  .none {
+    margin: 10px;
+    color: var(--muted);
+    font-size: 13px;
   }
-  .page-wrap {
+  .body {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
+  .main {
     position: relative;
-    width: fit-content;
-    margin: 0 auto;
-  }
-  .overlay {
-    position: absolute;
-    top: 0;
-    left: 0;
-    height: 0;
+    flex: 1;
+    min-width: 0;
   }
   .empty {
+    flex: 1;
     text-align: center;
-    margin-top: 18vh;
+    padding-top: 14vh;
     color: var(--muted);
+    background: var(--canvas);
+    overflow: auto;
   }
   .empty h1 {
     color: var(--brand);
     margin-bottom: 4px;
   }
+  .recent {
+    width: 440px;
+    margin: 26px auto 0;
+    text-align: left;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px;
+  }
+  .recent h4 {
+    margin: 2px 8px 6px;
+    font-size: 13px;
+    color: var(--text);
+  }
   .keys {
     font-size: 12px;
-    margin-top: 18px;
+    margin-top: 22px;
   }
   .statusbar {
     display: flex;
     gap: 14px;
     align-items: center;
-    padding: 4px 12px;
+    padding: 3px 12px;
     font-size: 12px;
     min-height: 26px;
     background: var(--panel);
     border-top: 1px solid var(--line);
     color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .statusbar .msg {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .statusbar .pos {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
+  .statusbar .copy {
+    padding: 0 8px;
+    font-size: 12px;
+    color: var(--accent);
   }
   .warn {
     color: var(--warn);
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .modal-bg {
     position: fixed;
@@ -418,26 +1153,26 @@
     width: 320px;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
   }
+  .modal.wide {
+    width: 460px;
+  }
   .modal h3 {
     margin: 0 0 12px;
     font-size: 15px;
-  }
-  .modal input {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 6px 8px;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    font-size: 14px;
-  }
-  .modal.wide {
-    width: 440px;
   }
   .modal p {
     margin: 0 0 14px;
     font-size: 13px;
     line-height: 1.7;
     color: var(--muted);
+  }
+  .pw {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    font-size: 14px;
   }
   .choices {
     display: grid;
@@ -457,6 +1192,68 @@
   }
   .choice:disabled span {
     color: #a3a8b0;
+  }
+  .field {
+    display: grid;
+    grid-template-columns: 130px 1fr;
+    gap: 10px;
+    align-items: start;
+    margin-bottom: 12px;
+    font-size: 13px;
+  }
+  .field > label {
+    padding-top: 4px;
+  }
+  .field input[type="number"],
+  .field select {
+    font: inherit;
+    font-size: 13px;
+    padding: 3px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    min-width: 120px;
+    justify-self: start;
+  }
+  .field small {
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+    margin-top: 4px;
+    line-height: 1.6;
+  }
+  .field.check {
+    grid-template-columns: 1fr;
+  }
+  .lbl {
+    padding-top: 2px;
+  }
+  .radios {
+    display: grid;
+    gap: 6px;
+  }
+  .radios .inline {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .range {
+    width: 120px;
+    font: inherit;
+    font-size: 13px;
+    padding: 2px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  .bar {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--line);
+    overflow: hidden;
+  }
+  .bar div {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.2s;
   }
   .err {
     color: var(--warn);

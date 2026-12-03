@@ -128,9 +128,9 @@
 <header>
   <h1><span>PDFTool</span> 需求文档</h1>
   <div class="meta">
-    <div>版本：<b>v0.6</b></div>
+    <div>版本：<b>v0.9</b></div>
     <div>日期：<b>2026-11-25</b></div>
-    <div>状态：<b>阶段 0 已完成（Windows 10 实测通过）</b></div>
+    <div>状态：<b>阶段 1 已完成（Windows 10 实测通过）</b></div>
     <div>使用范围：<b>个人自用</b></div>
   </div>
 </header>
@@ -226,7 +226,7 @@
   <tr><td class="nowrap">文件传输</td><td>Wails AssetServer 自定义 Handler</td><td>Wails 绑定调用会把 <code>[]byte</code> 转成 base64 JSON 传递，大文件又慢又占内存。PDF、字体等二进制数据一律走 AssetServer 的自定义 Handler：前端用 <code>fetch</code> 直接取得 ArrayBuffer，保存时以 POST 回传。绑定调用只传路径、参数等小数据</td></tr>
   <tr><td class="nowrap">OCR</td><td>PaddleOCR（PP-OCR）模型 + ONNX Runtime</td><td>中文识别准确率明显好于 Tesseract。推理位置两种方案待阶段 6 前实测决定：<br>① <b>Go 端</b>：速度快；但常见的 Go 绑定（如 onnxruntime_go）依赖 cgo，需要 MinGW 工具链，构建变复杂（Wails v2 在 Windows 上本身不需要 cgo）；<br>② <b>前端</b>：用 onnxruntime-web（WASM）在 Worker 中推理，免 cgo，发布更简单，不需要 <code>onnxruntime.dll</code>，但速度较慢</td></tr>
   <tr><td class="nowrap">Office 转 PDF</td><td>COM 自动化</td><td>调用本机已安装的 Microsoft Office 或 WPS 导出 PDF；本机没装时该功能不可用</td></tr>
-  <tr><td class="nowrap">打印</td><td>Worker 渲染 + Go 调用系统打印</td><td>不使用 WebView2 打印 canvas（效果和可控性较差）。由 Worker 按打印机分辨率（如 300 / 600 DPI）把页面渲染成位图，交给 Go 后端通过 Windows 打印接口（打印对话框 + GDI）输出。阶段 1 验证打印质量与速度</td></tr>
+  <tr><td class="nowrap">打印</td><td>WebView2 打印预览</td><td>页面由 Worker 渲染成图片（150–300 DPI），按每页实际尺寸排好后调用 WebView2 的打印（与 Edge 相同的打印流程，适配各种打印机驱动），在打印预览里选择打印机、页码、份数、方向、缩放。曾尝试由 Go 直接调用 Windows GDI 输出位图，实测在部分打印机驱动上会丢失内容，已放弃</td></tr>
 </table>
 
 <h3>3.2 架构示意</h3>
@@ -420,6 +420,7 @@
     <h4>阅读器底座</h4>
     <p>多标签、缩略图、书签目录、缩放、搜索、选择复制；打开、覆盖保存、自动备份、另存为；撤销 / 重做框架（journal）；设置存储；便携性检查（目录可写检测）；打印。</p>
     <p class="acc">验收：可以作为日常 PDF 阅读器使用，保存与备份可靠。</p>
+    <p>进度：已完成并通过 Windows 10 实测（另加关闭窗口 / 标签时的未保存提醒、拖文件打开、最近文件、快捷键）；书签目前只能查看，编辑书签放到阶段 3 和页面操作一起做。</p>
   </div>
 </div>
 <div class="phase key">
@@ -540,10 +541,26 @@
       <li>跨页续排记为 P2，暂不做（4.3、6 节）</li>
     </ul>
   </td></tr>
+  <tr><td class="nowrap">v0.7</td><td class="nowrap">2026-11-29</td><td>
+    <ul>
+      <li>阶段 1 开发完成：多标签、缩略图、书签目录、缩放档位、单页 / 连续、旋转视图、跳页、搜索、选取复制、设置、打印、关闭提醒、拖放打开、最近文件（7 节）</li>
+      <li>编辑书签调整到阶段 3（与页面操作一起做）</li>
+    </ul>
+  </td></tr>
+  <tr><td class="nowrap">v0.8</td><td class="nowrap">2026-12-02</td><td>
+    <ul>
+      <li>打印改为以 WebView2 打印预览为主（3.1 节）：实测中直接用 GDI 向打印机输出位图在部分驱动上失败；GDI 方式保留为实验选项</li>
+    </ul>
+  </td></tr>
+  <tr><td class="nowrap">v0.9</td><td class="nowrap">2026-12-03</td><td>
+    <ul>
+      <li>阶段 1 实测通过；打印只保留 WebView2 打印预览，去掉 GDI 方式（实测纸质打印会丢失内容）（3.1、7 节）</li>
+    </ul>
+  </td></tr>
 </table>
 
 <footer>
-  PDFTool 需求文档 v0.6 · 2026-11-29
+  PDFTool 需求文档 v0.9 · 2026-12-03
 </footer>
 
 </div>

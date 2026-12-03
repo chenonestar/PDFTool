@@ -239,6 +239,38 @@ def large(pages=600):
         c.rect(60, 60, 475, 740)
         c.showPage()
     c.save()
+    add_outline(os.path.join(OUT, "07-大文件-%d页.pdf" % pages), pages)
+
+
+def landscape():
+    """横向和纵向混排的页面，用来检查打印时的自动旋转"""
+    from reportlab.lib.pagesizes import A4, landscape as land
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+    pdfmetrics.registerFont(TTFont("ZenHei2", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", subfontIndex=0))
+    c = canvas.Canvas(os.path.join(OUT, "08-横向纵向混排.pdf"))
+    for size, label in [(land(A4), "第 1 页：横向"), (A4, "第 2 页：纵向")]:
+        c.setPageSize(size)
+        c.setFont("ZenHei2", 28)
+        c.drawString(60, size[1] - 90, label)
+        c.setStrokeColorRGB(0.8, 0.1, 0.1)
+        c.setLineWidth(4)
+        c.rect(30, 30, size[0] - 60, size[1] - 60)
+        c.showPage()
+    c.save()
+
+
+def add_outline(path, pages):
+    """给大文件加两级书签：每 100 页一章，每 20 页一节"""
+    from pypdf import PdfReader, PdfWriter
+    w = PdfWriter(clone_from=PdfReader(path))
+    for ch in range(0, pages, 100):
+        parent = w.add_outline_item("第 %d 章（第 %d–%d 页）" % (ch // 100 + 1, ch + 1, min(ch + 100, pages)), ch)
+        for sec in range(ch, min(ch + 100, pages), 20):
+            w.add_outline_item("第 %d 节" % (sec // 20 + 1), sec, parent=parent)
+    with open(path, "wb") as fp:
+        w.write(fp)
 
 
 def main():
@@ -248,7 +280,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         steps = [("01 混合字体", lambda: doc_report(tmp)), ("02 表格", lambda: doc_table(tmp)),
                  ("03 双栏", lambda: doc_columns(tmp)), ("04 扫描件", lambda: scan(tmp)),
-                 ("05 表单", form), ("06 加密", encrypted), ("07 大文件", large)]
+                 ("05 表单", form), ("06 加密", encrypted), ("07 大文件", large),
+                 ("08 横向纵向混排", landscape)]
         for name, fn in steps:
             fn()
             print("ok", name)

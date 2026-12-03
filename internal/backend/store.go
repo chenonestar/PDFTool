@@ -20,6 +20,7 @@ type Store struct {
 
 	mu       sync.Mutex
 	backedUp map[string]bool // 本次运行中已备份过的文件（绝对路径，小写）
+	prefsMu  sync.Mutex      // 设置、最近文件的读写顺序进行
 }
 
 // NewStore 创建 data/ 及子目录，并检查是否可写。

@@ -1,14 +1,28 @@
-// Go 后端访问：二进制数据走 /api/（AssetServer Handler），对话框走 Wails 绑定。
-// 在普通浏览器（开发服务器）里没有 Wails 绑定时退回到简单的输入框。
+// Go 后端访问：二进制数据走 /api/（AssetServer Handler），对话框、窗口控制走 Wails 绑定。
+// 在普通浏览器（开发服务器）里没有 Wails 绑定时退回到简单的替代方式。
 
 interface WailsApp {
   OpenPDFDialog(): Promise<string[] | null>
   SaveAsDialog(name: string): Promise<string>
   SetTitle(t: string): Promise<void>
+  SetDirty(d: boolean): Promise<void>
+  ConfirmQuit(): Promise<void>
+}
+interface WailsRuntime {
+  EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
 }
 const wails = (): WailsApp | undefined => (window as unknown as { go?: { main?: { App?: WailsApp } } }).go?.main?.App
+const runtime = (): WailsRuntime | undefined => (window as unknown as { runtime?: WailsRuntime }).runtime
 
 export const inWails = () => !!wails()
+
+export interface Settings {
+  backupDays: number
+  defaultZoom: string // "fit-width" | "fit-page" | 数字字符串
+  editMode: boolean
+  sidebar: boolean
+  zoomStep: number
+}
 
 export async function readFile(path: string): Promise<ArrayBuffer> {
   const r = await fetch("/api/file?path=" + encodeURIComponent(path))
@@ -27,13 +41,37 @@ export async function startupFiles(): Promise<string[]> {
   return r.ok ? r.json() : []
 }
 
-export async function pickPDF(): Promise<string | null> {
+export async function getSettings(): Promise<Settings> {
+  return (await fetch("/api/settings")).json()
+}
+
+export async function saveSettings(s: Settings): Promise<Settings> {
+  const r = await fetch("/api/settings", { method: "POST", body: JSON.stringify(s) })
+  if (!r.ok) throw new Error(`保存设置失败：${await r.text()}`)
+  return r.json()
+}
+
+export async function recentFiles(): Promise<string[]> {
+  const r = await fetch("/api/recent")
+  return r.ok ? r.json() : []
+}
+
+export async function addRecent(path: string): Promise<string[]> {
+  const r = await fetch("/api/recent?path=" + encodeURIComponent(path), { method: "POST" })
+  return r.ok ? r.json() : []
+}
+
+/** 从最近列表删除一个文件；不给 path 时清空整个列表 */
+export async function removeRecent(path?: string): Promise<string[]> {
+  const r = await fetch("/api/recent" + (path ? "?path=" + encodeURIComponent(path) : ""), { method: "DELETE" })
+  return r.ok ? r.json() : []
+}
+
+export async function pickPDFs(): Promise<string[]> {
   const w = wails()
-  if (w) {
-    const files = await w.OpenPDFDialog()
-    return files?.[0] ?? null
-  }
-  return prompt("输入 PDF 文件的完整路径（开发模式）")
+  if (w) return (await w.OpenPDFDialog()) ?? []
+  const p = prompt("输入 PDF 文件的完整路径（开发模式）")
+  return p ? [p] : []
 }
 
 export async function pickSavePath(defaultName: string): Promise<string | null> {
@@ -45,4 +83,34 @@ export async function pickSavePath(defaultName: string): Promise<string | null> 
 export function setTitle(t: string) {
   document.title = t
   wails()?.SetTitle(t)
+}
+
+/** 告诉 Go 端是否有未保存的文档（关闭窗口时用） */
+export function setDirty(d: boolean) {
+  wails()?.SetDirty(d)
+}
+
+/** 用户确认后退出程序 */
+export function confirmQuit() {
+  const w = wails()
+  if (w) w.ConfirmQuit()
+  else window.close()
+}
+
+/** 订阅 Go 端事件（close-requested、files-dropped）。浏览器模式下没有这些事件。 */
+export function onEvent(name: string, cb: (...data: unknown[]) => void): () => void {
+  return runtime()?.EventsOn(name, cb) ?? (() => {})
+}
+
+export async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    const ta = document.createElement("textarea")
+    ta.value = text
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand("copy")
+    ta.remove()
+  }
 }

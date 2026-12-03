@@ -9,7 +9,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `main.go`、`app.go`、`platform_*.go` | 程序入口：便携数据目录、WebView2 查找顺序、对话框绑定 |
-| `internal/backend/` | Go 后端：安全保存与备份、系统字体枚举（含 TTC）、`/api/` 接口 |
+| `internal/backend/` | Go 后端：安全保存与备份、系统字体枚举（含 TTC）、设置与最近文件、`/api/` 接口 |
 | `cmd/devserver/` | 开发服务器：在 Linux/普通浏览器里提供同样的 `/api/`，用于调试和自动化测试 |
 | `frontend/src/engine/` | PDF 引擎（Worker）：段落识别、断行、字体匹配、段落编辑、保存 |
 | `frontend/src/lib/`、`App.svelte` | 界面 |
@@ -40,6 +40,22 @@ npm run test:e2e    # 浏览器端到端（Playwright）
 ```
 
 `go test ./internal/...` 运行后端测试。
+
+打印使用 WebView2（Chromium）的打印预览：页面渲染成图片后调用 `window.print()`。
+浏览器端到端测试用 Playwright 的 `page.pdf()` 走同一套打印排版，检查页数、每页尺寸和内容。
+
+## 快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| Ctrl+O / Ctrl+S / Ctrl+Shift+S | 打开 / 保存 / 另存为 |
+| Ctrl+P | 打印 |
+| Ctrl+W / Ctrl+Tab | 关闭标签 / 切换标签 |
+| Ctrl+F，回车 / Shift+回车 / F3 | 搜索，下一个 / 上一个 |
+| Ctrl+Z / Ctrl+Y | 撤销 / 重做 |
+| Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+滚轮 | 放大 / 缩小 / 适合宽度 / 缩放 |
+| Home / End / PageUp / PageDown | 第一页 / 最后一页 / 翻页（单页模式） |
+| Ctrl+C | 复制选中的文字（关闭"编辑文字"后拖动鼠标选取） |
 
 ## 许可
 

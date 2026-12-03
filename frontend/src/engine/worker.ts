@@ -42,8 +42,11 @@ const methods = {
     for (let i = 0; i < d.pageCount; i++) bounds.push(d.pageBounds(i))
     return { pages: d.pageCount, bounds, ...state(d) }
   },
-  render(id: number, page: number, scale: number) {
-    return get(id).render(page, scale)
+  render(id: number, page: number, scale: number, rotate = 0) {
+    return get(id).render(page, scale, rotate)
+  },
+  renderImage(id: number, page: number, scale: number, format: "png" | "jpeg" = "png", rotate = 0, quality = 90) {
+    return { bytes: get(id).renderImage(page, scale, format, rotate, quality) }
   },
   paragraphs(id: number, page: number) {
     const { styles, paragraphs } = get(id).paragraphs(page)
@@ -84,6 +87,15 @@ const methods = {
     const d = get(id)
     const bytes = d.save()
     return { bytes, ...state(d) }
+  },
+  outline(id: number) {
+    return get(id).outline()
+  },
+  search(id: number, page: number, needle: string) {
+    return get(id).search(page, needle)
+  },
+  select(id: number, page: number, a: [number, number], b: [number, number]) {
+    return get(id).select(page, a, b)
   },
   close(id: number) {
     docs.get(id)?.doc.destroy()
