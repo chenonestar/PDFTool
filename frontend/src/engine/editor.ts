@@ -1,8 +1,8 @@
 // 文档编辑核心：在 Worker 中运行，也可以在 Node 中直接测试。
 import * as mupdf from "mupdf"
 import { FontResolver } from "./fonts.ts"
-import { justifySpacing, layoutParagraph, type LayoutChar } from "./layout.ts"
-import { extractLines, groupParagraphs, STEXT_OPTIONS } from "./paragraphs.ts"
+import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
+import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
@@ -15,6 +15,7 @@ interface RunStyle {
   face: FontFace
   font: mupdf.Font
   size: number
+  baseSize: number // 缩小（单元格放不下、压缩以适应）之前的字号
   color: [number, number, number]
   synthBold: boolean
 }
@@ -186,6 +187,7 @@ export class EditorDoc {
       pitch: size * 1.5,
       size,
       cell: false,
+      autospace: 0,
     }
     const r = await this.compose(pageIndex, para, this.paragraphs(pageIndex).styles, input, "force", true)
     if (r.lines * para.pitch + box.y > this.pageBounds(pageIndex)[3]) r.overflow = true
@@ -239,15 +241,27 @@ export class EditorDoc {
       let ri = runIndex.get(key)
       if (ri === undefined) {
         ri = runStyles.length
-        runStyles.push({ face, font, size: st.size, color: st.color, synthBold })
+        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold })
         runIndex.set(key, ri)
       }
       layoutChars.push({ ch, style: ri })
     }
 
+    // 原文中英文之间有额外间距时，重排后在交界处补上同样的间隔（占位符只占宽度、不输出字符）
+    if (para.autospace > 0) {
+      const cjk = (c: string) => /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(c)
+      const latin = (c: string) => /[A-Za-z0-9]/.test(c)
+      for (let i = layoutChars.length - 1; i > 0; i--) {
+        const a = layoutChars[i - 1].ch
+        const b = layoutChars[i].ch
+        if ((cjk(a) && latin(b)) || (latin(a) && cjk(b))) layoutChars.splice(i, 0, { ch: SPACER, style: layoutChars[i - 1].style })
+      }
+    }
+
     // 2. 排版
     const measure = (ch: string, ri: number) => {
       const rs = runStyles[ri]
+      if (ch === SPACER) return para.autospace * (rs.size / rs.baseSize)
       return rs.font.advanceGlyph(rs.font.encodeCharacter(ch.codePointAt(0)!)) * rs.size
     }
     const width = para.right - para.left
@@ -555,9 +569,13 @@ export class EditorDoc {
       // 按样式分组输出
       let k = 0
       while (k < line.chars.length) {
+        if (line.chars[k].ch === SPACER) {
+          k++
+          continue
+        }
         const ri = line.chars[k].style
         let e = k
-        while (e < line.chars.length && line.chars[e].style === ri) e++
+        while (e < line.chars.length && line.chars[e].style === ri && line.chars[e].ch !== SPACER) e++
         const rs = runStyles[ri]
         const x = x0 + line.chars[k].x + k * spacing
         const m = mupdf.Matrix.concat([1, 0, 0, -1, x, baseline], inv)
@@ -845,10 +863,59 @@ export class EditorDoc {
       .map((hit) => hit.map((q) => quadRect(q)))
   }
 
-  /** 拖动选取：从点 a 到点 b 之间的文字 */
+  /**
+   * 拖动选取：从点 a 到点 b 之间的文字。按版面的阅读顺序（而不是内容流的顺序）确定范围，
+   * 这样改过的段落（新文字写在内容流末尾）复制时也在正确的位置。
+   */
   select(i: number, a: [number, number], b: [number, number]): { rects: Rect4[]; text: string } {
-    const st = this.stext(i)
-    return { rects: st.highlight(a, b, 500).map((q) => quadRect(q)), text: st.copy(a, b) }
+    const order = readingOrder(this.paragraphs(i).paragraphs)
+    // 按阅读顺序展开成字，记下所在的行
+    const chars: { c: string; bbox: Rect4; line: number; para: number }[] = []
+    let lineNo = 0
+    order.forEach((p, pi) => {
+      for (const l of p.lines) {
+        for (const ch of l.chars) chars.push({ c: ch.c, bbox: ch.bbox, line: lineNo, para: pi })
+        lineNo++
+      }
+    })
+    if (!chars.length) return { rects: [], text: "" }
+    // 离点最近的字：先看点所在的行（纵向落在行内），再看左右距离
+    const nearest = (pt: [number, number]) => {
+      let best = 0
+      let bestD = Infinity
+      chars.forEach((c, k) => {
+        const dy = pt[1] < c.bbox[1] ? c.bbox[1] - pt[1] : pt[1] > c.bbox[3] ? pt[1] - c.bbox[3] : 0
+        const dx = pt[0] < c.bbox[0] ? c.bbox[0] - pt[0] : pt[0] > c.bbox[2] ? pt[0] - c.bbox[2] : 0
+        const d = dy * 4 + dx
+        if (d < bestD) {
+          bestD = d
+          best = k
+        }
+      })
+      // 点在字的右半边时，从下一个字算起（选取的是两字之间的位置）
+      const c = chars[best]
+      return pt[0] > (c.bbox[0] + c.bbox[2]) / 2 ? best + 1 : best
+    }
+    let s = nearest(a)
+    let e = nearest(b)
+    if (s > e) [s, e] = [e, s]
+    if (s === e) return { rects: [], text: "" }
+    const sel = chars.slice(s, e)
+    const rects: Rect4[] = []
+    let text = ""
+    sel.forEach((c, k) => {
+      const prev = sel[k - 1]
+      if (prev && prev.line !== c.line) text += "\n"
+      text += c.c
+      const r = rects[rects.length - 1]
+      if (prev && prev.line === c.line && r) {
+        r[0] = Math.min(r[0], c.bbox[0])
+        r[1] = Math.min(r[1], c.bbox[1])
+        r[2] = Math.max(r[2], c.bbox[2])
+        r[3] = Math.max(r[3], c.bbox[3])
+      } else rects.push([...c.bbox] as Rect4)
+    })
+    return { rects, text }
   }
 
   get dirty() {

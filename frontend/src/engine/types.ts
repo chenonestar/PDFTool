@@ -57,6 +57,7 @@ export interface Paragraph {
   pitch: number // 行距（基线间距）
   size: number // 主要字号
   cell: boolean // 是否位于表格单元格内（左右都有框线）
+  autospace: number // 原文中文与英文 / 数字之间额外的间距（磅），没有则为 0
 }
 
 export interface PageParagraphs {

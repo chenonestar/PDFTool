@@ -55,7 +55,10 @@ npm run test:e2e    # 浏览器端到端（Playwright）
 | Ctrl+Z / Ctrl+Y | 撤销 / 重做 |
 | Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+滚轮 | 放大 / 缩小 / 适合宽度 / 缩放 |
 | Home / End / PageUp / PageDown | 第一页 / 最后一页 / 翻页（单页模式） |
-| Ctrl+C | 复制选中的文字（关闭"编辑文字"后拖动鼠标选取） |
+| Ctrl+C | 复制选中的文字（"选择"模式下拖动鼠标选取） |
+| Ctrl+Enter / Esc | 编辑框：确定 / 取消（表格单元格里回车即确定） |
+| Ctrl+B | 编辑框：选中的文字加粗 / 取消加粗 |
+| Delete | "编辑图片"模式下删除选中的图片 |
 
 ## 许可
 
