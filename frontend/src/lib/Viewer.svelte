@@ -20,8 +20,9 @@
     onselect: (s: Selection | null) => void
     onadd: (page: number, box: NewBlock) => void
     imageOps: ImageOps
+    onmark: (page: number, r: Rect4 | null, remove?: number) => void
   }
-  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -66,6 +67,13 @@
   export async function setZoomKeepingPosition(z: number) {
     if (!scroller) {
       tab.zoom = z
+      return
+    }
+    // 停在最顶部时（例如刚打开文件），缩放后仍然停在顶部，而不是以窗口中间为准往下推
+    if (scroller.scrollTop <= 1) {
+      tab.zoom = z
+      await tick()
+      scroller.scrollTop = 0
       return
     }
     const ratio = z / tab.zoom
@@ -143,6 +151,8 @@
           {onselect}
           {onadd}
           {imageOps}
+          marks={tab.marks[i] ?? []}
+          {onmark}
           root={scroller}
         />
         {#if editing && editing.page === i && tab.rotate === 0}

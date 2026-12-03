@@ -21,9 +21,11 @@
     onselect: (s: Selection | null) => void
     onadd: (page: number, box: NewBlock) => void
     imageOps: ImageOps
+    marks: Rect4[]
+    onmark: (page: number, r: Rect4 | null, remove?: number) => void
     root?: HTMLElement | null // 懒加载用的滚动容器
   }
-  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, root = null }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, root = null }: Props = $props()
 
   let el: HTMLDivElement
   let inner: HTMLDivElement
@@ -45,6 +47,7 @@
   )
   const canEdit = $derived(tool === "edit" && rotate === 0)
   const canAdd = $derived(tool === "add" && rotate === 0)
+  const canRedact = $derived(tool === "redact" && rotate === 0)
 
   onMount(() => {
     const io = new IntersectionObserver((es) => (visible = es[0].isIntersecting), { root, rootMargin: "600px 0px" })
@@ -99,10 +102,11 @@
   let pending = false
   let last: [number, number] | null = null
   function down(e: MouseEvent) {
-    if (canEdit || tool === "image" || e.button !== 0 || (tool === "add" && !canAdd)) return
-    if ((e.target as HTMLElement).closest(".editor")) return
+    if (canEdit || tool === "image" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact)) return
+    if ((e.target as HTMLElement).closest(".editor,.mark")) return
     e.preventDefault()
-    if (canAdd) return startBox(e)
+    if (canAdd) return startBox(e, "add")
+    if (canRedact) return startBox(e, "redact")
     dragFrom = toPage(e)
     onselect(null)
     window.addEventListener("mousemove", move)
@@ -111,7 +115,7 @@
 
   // ---- 添加文字：点一下（宽度到右边距）或拖出一个框 ----
   let draft: Rect4 | null = $state(null)
-  function startBox(e: MouseEvent) {
+  function startBox(e: MouseEvent, kind: "add" | "redact") {
     const a = toPage(e)
     draft = [a[0], a[1], a[0], a[1]]
     const mv = (ev: MouseEvent) => {
@@ -125,6 +129,10 @@
         window.removeEventListener("mousemove", mv)
         const d = draft!
         draft = null
+        if (kind === "redact") {
+          if (d[2] - d[0] > 2 && d[3] - d[1] > 2) onmark(index, d)
+          return
+        }
         const right = bounds[2] - 54 // 默认到右边距（约 1.9 厘米）
         const w = d[2] - d[0] > 20 ? d[2] - d[0] : Math.max(100, right - d[0])
         onadd(index, { x: d[0], y: d[1], w: Math.min(w, bounds[2] - d[0] - 4) })
@@ -157,7 +165,7 @@
 
 <div class="page" bind:this={el} style="width:{outerW}px;height:{outerH}px" data-page={index}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="inner" bind:this={inner} style={innerStyle} class:selectable={tool === "select"} class:adding={canAdd} onmousedown={down}>
+  <div class="inner" bind:this={inner} style={innerStyle} class:selectable={tool === "select"} class:adding={canAdd} class:redacting={canRedact} onmousedown={down}>
     <canvas bind:this={canvas} style="width:{w}px;height:{h}px"></canvas>
     {#each hits as hit, hi (hi)}
       {#each hit as r, ri (ri)}
@@ -170,8 +178,19 @@
       {/each}
     {/if}
     {#if draft}
-      <div class="draft" style={box(draft)}></div>
+      <div class="draft" class:red={tool === "redact"} style={box(draft)}></div>
     {/if}
+    {#each marks as m, mi (mi)}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div
+        class="mark"
+        class:live={canRedact}
+        style={box(m)}
+        title={canRedact ? "点击取消这处标记" : "待涂黑"}
+        onclick={() => canRedact && onmark(index, null, mi)}
+        data-mark={mi}
+      ></div>
+    {/each}
     {#if tool === "image" && rotate === 0 && visible}
       <ImageLayer
         {engine}
@@ -221,8 +240,26 @@
   .inner.selectable {
     cursor: text;
   }
-  .inner.adding {
+  .inner.adding,
+  .inner.redacting {
     cursor: crosshair;
+  }
+  .draft.red {
+    border-color: #c0392b;
+    background: rgba(192, 57, 43, 0.12);
+  }
+  .mark {
+    position: absolute;
+    border: 1.5px solid #c0392b;
+    background: rgba(192, 57, 43, 0.22);
+    pointer-events: none;
+  }
+  .mark.live {
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  .mark.live:hover {
+    background: rgba(192, 57, 43, 0.4);
   }
   .draft {
     position: absolute;

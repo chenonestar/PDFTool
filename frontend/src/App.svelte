@@ -52,6 +52,7 @@
   let statusSeq = $state(0) // 每次更新状态栏都 +1，方便自动化测试等待
   let recent: string[] = $state([])
   let recentOpen = $state(false)
+  let viewOpen = $state(false)
   let searchOpen = $state(false)
   let viewer: Viewer | null = $state(null)
   let searchBar: SearchBar | null = $state(null)
@@ -148,6 +149,7 @@
       scrollLeft: 0,
       outline: null,
       search: null,
+      marks: info.bounds.map(() => []),
     }
     tabs.push(t)
     activate(t.key)
@@ -343,6 +345,61 @@
         say("", "导出失败：" + (e as Error).message)
       }
     },
+  }
+
+  // ---------- 涂黑 ----------
+
+  let redactWord = $state("")
+  let redactAsk = $state(false)
+  const markCount = $derived(tab ? tab.marks.reduce((n, m) => n + m.length, 0) : 0)
+
+  function onmark(page: number, r: Rect4 | null, remove?: number) {
+    const t = tab
+    if (!t) return
+    if (r) t.marks[page] = [...t.marks[page], r]
+    else if (remove !== undefined) t.marks[page] = t.marks[page].filter((_, i) => i !== remove)
+  }
+
+  async function markWord() {
+    const t = tab
+    const q = redactWord.trim()
+    if (!t || !q) return
+    busy = true
+    let n = 0
+    try {
+      for (let i = 0; i < t.bounds.length; i++) {
+        const hits = await engine.search(t.docId, i, q)
+        if (!hits.length) continue
+        const key = (r: Rect4) => r.map((v) => v.toFixed(1)).join(",")
+        const have = new Set(t.marks[i].map(key))
+        const add = hits.flat().filter((r) => !have.has(key(r)))
+        if (add.length) t.marks[i] = [...t.marks[i], ...add]
+        n += hits.length
+      }
+      say(n ? `已标记「${q}」${n} 处` : `没有找到「${q}」`)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function applyRedact() {
+    const t = tab
+    redactAsk = false
+    if (!t || !markCount) return
+    busy = true
+    try {
+      const areas = t.marks.map((rects, page) => ({ page, rects })).filter((a) => a.rects.length)
+      const r = await engine.redact(t.docId, areas)
+      t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
+      for (const a of areas) bump(t, a.page)
+      t.marks = t.bounds.map(() => [])
+      t.search = null
+      say(`已涂黑 ${r.count} 处：区域内的文字、图片和线条已删除（保存前可以撤销）`)
+    } catch (e) {
+      say("", "涂黑失败：" + (e as Error).message)
+    } finally {
+      busy = false
+    }
   }
 
   function setTool(t: Tool) {
@@ -697,7 +754,6 @@
     <button onclick={() => history("undo")} disabled={!tab?.hist.canUndo || busy} title="撤销 (Ctrl+Z)" data-testid="undo">撤销</button>
     <button onclick={() => history("redo")} disabled={!tab?.hist.canRedo || busy} title="重做 (Ctrl+Y)" data-testid="redo">重做</button>
     <span class="sep"></span>
-    <button class:on={showSidebar} onclick={() => (showSidebar = !showSidebar)} disabled={!tab} title="显示 / 隐藏左侧面板" data-testid="sidebar-btn">侧栏</button>
     <button onclick={() => stepZoom(-1)} disabled={!tab} title="缩小 (Ctrl+-)">−</button>
     <select
       class="zoom"
@@ -718,8 +774,18 @@
       {#each ZOOMS as z (z)}<option value={String(z)}>{z * 100}%</option>{/each}
     </select>
     <button onclick={() => stepZoom(1)} disabled={!tab} title="放大 (Ctrl+=)">+</button>
-    <button class:on={tab?.single} onclick={toggleSingle} disabled={!tab} title="单页 / 连续滚动" data-testid="single-btn">{tab?.single ? "单页" : "连续"}</button>
-    <button onclick={rotateView} disabled={!tab} title="旋转视图（不修改文件）" data-testid="rotate-btn">旋转{tab?.rotate ? ` ${tab.rotate}°` : ""}</button>
+    <div class="menu-wrap">
+      <button onclick={() => (viewOpen = !viewOpen)} disabled={!tab} title="侧栏、单页 / 连续、旋转视图" data-testid="view-btn">视图 ▾</button>
+      {#if viewOpen && tab}
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+        <div class="menu-bg" onclick={() => (viewOpen = false)}></div>
+        <div class="menu small" data-testid="view-menu">
+          <button class="mi" onclick={() => (showSidebar = !showSidebar)} data-testid="sidebar-btn"><span class="ck">{showSidebar ? "✓" : ""}</span>左侧面板</button>
+          <button class="mi" onclick={toggleSingle} data-testid="single-btn"><span class="ck">{tab.single ? "✓" : ""}</span>单页显示（不勾选为连续滚动）</button>
+          <button class="mi" onclick={rotateView} data-testid="rotate-btn"><span class="ck"></span>旋转视图 90°{tab.rotate ? `（当前 ${tab.rotate}°）` : ""}</button>
+        </div>
+      {/if}
+    </div>
     {#if tab}
       <span class="pager">
         <button onclick={() => goPage(tab.page - 1)} disabled={tab.page <= 0} title="上一页">‹</button>
@@ -746,6 +812,7 @@
       <button class:on={tool === "edit"} onclick={() => setTool("edit")} title="编辑文字：点击段落修改文字和格式" data-testid="tool-edit">编辑文字</button>
       <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
       <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
+      <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
     <span class="grow"></span>
@@ -777,6 +844,7 @@
             {defaultFace}
             onadd={addAt}
             {imageOps}
+            {onmark}
             onpick={(t) => (editing = t)}
             onapply={applyEdit}
             oncancel={() => {
@@ -786,6 +854,17 @@
             onselect={(s) => (selection = s)}
           />
         {/key}
+        {#if tool === "redact"}
+          <div class="redact-bar" data-testid="redact-bar">
+            <span class="rb-hint">在页面上拖出要涂黑的区域，点标记可取消</span>
+            <input placeholder="按关键词标记" bind:value={redactWord} onkeydown={(e) => e.key === "Enter" && markWord()} data-testid="redact-word" />
+            <button onclick={markWord} disabled={busy || !redactWord.trim()} data-testid="redact-mark">标记全部</button>
+            <span class="sep"></span>
+            <span class="rb-count" data-testid="redact-count">已标记 {markCount} 处</span>
+            <button onclick={() => tab && (tab.marks = tab.bounds.map(() => []))} disabled={!markCount}>清除标记</button>
+            <button class="primary" onclick={() => (redactAsk = true)} disabled={busy || !markCount} data-testid="redact-apply">应用涂黑</button>
+          </div>
+        {/if}
         {#if searchOpen}
           <SearchBar bind:this={searchBar} search={tab.search} onsearch={runSearch} onstep={stepSearch} onclose={closeSearch} />
         {/if}
@@ -857,6 +936,22 @@
         <button class="choice" onclick={() => applyEdit(fitAsk!.rich, "force")} data-testid="fit-force">
           <b>仍然修改</b><span>照样写入，文字会与下方内容重叠</span>
         </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if redactAsk}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="redact-title" data-testid="redact-dialog">
+      <h3 id="redact-title">确定涂黑 {markCount} 处？</h3>
+      <p>
+        涂黑会<b>真正删除</b>这些区域里的文字、图片内容和线条，并盖上黑框，不是只遮住。保存前可以用"撤销"恢复；<b>保存后无法恢复</b>，建议先"另存为"一份。
+      </p>
+      <div class="row">
+        <button class="ghost" onclick={() => (redactAsk = false)}>取消</button>
+        <!-- svelte-ignore a11y_autofocus -->
+        <button class="primary danger-bg" autofocus onclick={applyRedact} data-testid="redact-confirm">涂黑</button>
       </div>
     </div>
   </div>
@@ -1200,6 +1295,45 @@
   .keys {
     font-size: 12px;
     margin-top: 22px;
+  }
+  .redact-bar {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 21;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--bg);
+    border: 1px solid #e8b4ad;
+    border-radius: 6px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .redact-bar input {
+    width: 130px;
+    font: inherit;
+    font-size: 13px;
+    padding: 2px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  .rb-hint {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .rb-count {
+    color: #b42318;
+    font-variant-numeric: tabular-nums;
+  }
+  .danger-bg {
+    background: #b42318;
+  }
+  .danger-bg:hover:not(:disabled) {
+    background: #8f1c13;
   }
   .statusbar {
     display: flex;

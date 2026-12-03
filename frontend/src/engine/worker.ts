@@ -119,6 +119,11 @@ const methods = {
     d.replaceImage(page, imageId, new Uint8Array(bytes))
     return state(d)
   },
+  redact(id: number, areas: { page: number; rects: Rect4[] }[]) {
+    const d = get(id)
+    const n = d.redact(areas)
+    return { count: n, ...state(d) }
+  },
   outline(id: number) {
     return get(id).outline()
   },

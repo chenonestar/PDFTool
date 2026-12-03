@@ -755,6 +755,38 @@ export class EditorDoc {
     })
   }
 
+  // ---- 涂黑（真正删除内容） ----
+
+  /**
+   * 涂黑：删除区域内的文字、图片像素和线条，并盖上黑框。所有页面作为一步操作，可撤销。
+   * 返回涂黑的区域数。
+   */
+  redact(areas: { page: number; rects: Rect4[] }[]): number {
+    let n = 0
+    this.doc.beginOperation("涂黑")
+    try {
+      for (const a of areas) {
+        if (!a.rects.length) continue
+        const page = this.doc.loadPage(a.page)
+        for (const r of a.rects) {
+          const annot = page.createAnnotation("Redact")
+          annot.setRect(r as unknown as mupdf.Rect)
+          n++
+        }
+        // 线条只删完全落在框里的（碰到就删会把整条表格线甚至整个表格框删掉），其余部分被黑框盖住
+        page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+        this.paraCache.delete(a.page)
+        this.imageCache.delete(a.page)
+        this.dropText(a.page)
+      }
+      this.doc.endOperation()
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    }
+    return n
+  }
+
   // ---- 阅读功能：书签、搜索、选取文字 ----
 
   private textCache = new Map<number, mupdf.StructuredText>()

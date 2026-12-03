@@ -34,7 +34,7 @@ export interface FontChoice {
   cjk: boolean
 }
 
-export type Tool = "select" | "edit" | "add" | "image"
+export type Tool = "select" | "edit" | "add" | "image" | "redact"
 
 export interface ImageView {
   id: number
@@ -81,6 +81,7 @@ export interface Tab {
   scrollLeft: number
   outline: OutlineEntry[] | null
   search: SearchState | null
+  marks: Rect4[][] // 待涂黑的区域（按页）
 }
 
 /** 图片编辑的操作（由 App 实现，经 Viewer、Page 传给图片层） */
