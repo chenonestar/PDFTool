@@ -201,7 +201,7 @@
         {version}
         selected={imageOps.selected?.page === index ? imageOps.selected.id : null}
         busy={imageOps.busy}
-        onselect={(id) => imageOps.select(index, id)}
+        onselect={(id, info) => imageOps.select(index, id, info)}
         onmove={(id, to) => imageOps.move(index, id, to)}
         onreplace={(id) => imageOps.replace(index, id)}
         onexport={(id) => imageOps.exportImage(index, id)}

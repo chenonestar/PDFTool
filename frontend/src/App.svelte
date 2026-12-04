@@ -286,7 +286,13 @@
 
   // ---------- 图片编辑 ----------
 
-  let imageSel: { page: number; id: number } | null = $state(null)
+  let imageSel: { page: number; id: number; signed: boolean } | null = $state(null)
+  // 对电子签章（已签名的签名域）做修改前的确认
+  let sigAsk: { label: string; go: () => void } | null = $state(null)
+  function guardSigned(label: string, go: () => void) {
+    if (imageSel?.signed) sigAsk = { label, go }
+    else go()
+  }
 
   async function imageAction(label: string, page: number, run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean } | null>) {
     const t = tab
@@ -315,22 +321,22 @@
     get busy() {
       return busy
     },
-    select(page, id) {
-      imageSel = id === null ? null : { page, id }
+    select(page, id, info) {
+      imageSel = id === null ? null : { page, id, signed: !!info?.signed }
     },
     move(page, id, to: Rect4) {
-      imageAction("已移动图片", page, (t) => engine.moveImage(t.docId, page, id, to))
+      guardSigned("移动或缩放", () => imageAction("已移动图片", page, (t) => engine.moveImage(t.docId, page, id, to)))
     },
     remove(page, id) {
-      imageAction("已删除图片", page, (t) => engine.deleteImage(t.docId, page, id))
+      guardSigned("删除", () => imageAction("已删除图片", page, (t) => engine.deleteImage(t.docId, page, id)))
     },
     replace(page, id) {
-      imageAction("已替换图片", page, async (t) => {
+      guardSigned("替换", () => imageAction("已替换图片", page, async (t) => {
         const p = await pickImage()
         if (!p) return null
         const bytes = await readFile(p)
         return engine.replaceImage(t.docId, page, id, bytes)
-      })
+      }))
     },
     async exportImage(page, id) {
       const t = tab
@@ -936,6 +942,29 @@
         <button class="choice" onclick={() => applyEdit(fitAsk!.rich, "force")} data-testid="fit-force">
           <b>仍然修改</b><span>照样写入，文字会与下方内容重叠</span>
         </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if sigAsk}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="sig-title" data-testid="sig-dialog">
+      <h3 id="sig-title">这是电子签章，确定要{sigAsk.label}吗？</h3>
+      <p>
+        这个红章是带数字签名的电子签章。{sigAsk.label}后，文件的<b>数字签名会失效</b>，用验章软件检查时会显示文件已被修改。如果只是看着不方便，可以不改它。
+      </p>
+      <div class="row">
+        <button class="ghost" onclick={() => (sigAsk = null)} data-testid="sig-cancel">取消</button>
+        <button
+          class="primary danger-bg"
+          onclick={() => {
+            const go = sigAsk!.go
+            sigAsk = null
+            go()
+          }}
+          data-testid="sig-confirm">仍然{sigAsk.label}</button
+        >
       </div>
     </div>
   </div>

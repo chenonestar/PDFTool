@@ -626,46 +626,99 @@ export class EditorDoc {
 
   private imageCache = new Map<number, ImageInfo[]>()
 
-  /** 遍历页面上的图片（按绘制顺序编号）；fn 在回调里直接使用图片，避免回调结束后图片对象失效 */
-  private eachImage(pageIndex: number, fn: (id: number, image: mupdf.Image, ctm: mupdf.Matrix) => boolean | void) {
-    let n = 0
+  /** 运行一个绘制过程，按顺序回调其中的图片；fn 返回 true 时停止 */
+  private runImages(run: (dev: mupdf.Device) => void, fn: (k: number, image: mupdf.Image, ctm: mupdf.Matrix) => boolean | void) {
+    let k = 0
     let stop = false
     const dev = new mupdf.Device({
       fillImage(image, ctm) {
         if (stop) return
-        if (fn(n++, image, ctm) === true) stop = true
+        if (fn(k++, image, ctm) === true) stop = true
       },
     })
     try {
-      this.doc.loadPage(pageIndex).run(dev, mupdf.Matrix.identity)
+      run(dev)
     } finally {
       dev.close()
       dev.destroy()
     }
   }
 
+  /** 页面上的批注和表单控件（签名域等），按 kind 取 */
+  private annotList(page: mupdf.PDFPage, kind: "annot" | "widget"): mupdf.PDFAnnotation[] {
+    return kind === "annot" ? page.getAnnotations() : page.getWidgets()
+  }
+
+  /**
+   * 页面上的图片：正文里的、批注（如图章批注）外观里的、表单控件（如电子签章的签名域）外观里的。
+   * 公文的红章常常是批注或签名域，不在正文里，编辑时要改批注本身。
+   */
   images(pageIndex: number): ImageInfo[] {
     let list = this.imageCache.get(pageIndex)
-    if (!list) {
-      list = []
-      const out = list
-      this.eachImage(pageIndex, (id, image, ctm) => {
-        out.push({ id, bbox: transformRect([0, 0, 1, 1], ctm), w: image.getWidth(), h: image.getHeight() })
-      })
-      this.imageCache.set(pageIndex, list)
+    if (list) return list
+    const out: ImageInfo[] = []
+    const page = this.doc.loadPage(pageIndex)
+    const add = (kind: ImageInfo["kind"], ref: number, signed: boolean) => (k: number, image: mupdf.Image, ctm: mupdf.Matrix) => {
+      out.push({ id: out.length, kind, ref, local: k, signed, bbox: transformRect([0, 0, 1, 1], ctm), w: image.getWidth(), h: image.getHeight() })
     }
-    return list
+    this.runImages((dev) => page.runPageContents(dev, mupdf.Matrix.identity), add("content", -1, false))
+    page.getAnnotations().forEach((a, ai) => this.runImages((dev) => a.run(dev, mupdf.Matrix.identity), add("annot", ai, false)))
+    page.getWidgets().forEach((w, wi) => {
+      const o = w.getObject()
+      const signed = w.getFieldType() === "signature" && !o.get("V").isNull()
+      this.runImages((dev) => w.run(dev, mupdf.Matrix.identity), add("widget", wi, signed))
+    })
+    this.imageCache.set(pageIndex, out)
+    return out
+  }
+
+  private imageInfo(pageIndex: number, id: number): ImageInfo {
+    const info = this.images(pageIndex).find((x) => x.id === id)
+    if (!info) throw new Error("图片不存在（页面可能已经改变）")
+    return info
   }
 
   private withImage<T>(pageIndex: number, id: number, fn: (image: mupdf.Image, ctm: mupdf.Matrix) => T): T {
+    const info = this.imageInfo(pageIndex, id)
+    const page = this.doc.loadPage(pageIndex)
+    const run =
+      info.kind === "content"
+        ? (dev: mupdf.Device) => page.runPageContents(dev, mupdf.Matrix.identity)
+        : (dev: mupdf.Device) => this.annotList(page, info.kind as "annot" | "widget")[info.ref].run(dev, mupdf.Matrix.identity)
     let result: { v: T } | null = null
-    this.eachImage(pageIndex, (n, image, ctm) => {
-      if (n !== id) return
+    this.runImages(run, (k, image, ctm) => {
+      if (k !== info.local) return
       result = { v: fn(image, ctm) }
       return true
     })
     if (!result) throw new Error("图片不存在（页面可能已经改变）")
     return (result as { v: T }).v
+  }
+
+  /** 删除图片所在的批注；签名域还要从表单字段列表里去掉 */
+  private deleteAnnotOf(pageIndex: number, info: ImageInfo) {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    if (info.kind === "widget") {
+      const num = annot.getObject().asIndirect()
+      const fields = this.doc.getTrailer().get("Root").get("AcroForm").get("Fields")
+      if (fields.isArray()) {
+        for (let i = fields.length - 1; i >= 0; i--) if (fields.get(i).asIndirect() === num) fields.delete(i)
+      }
+    }
+    page.deleteAnnotation(annot)
+  }
+
+  /** 移动 / 缩放批注：直接改它在页面上的矩形，外观会跟着缩放（不重新生成外观） */
+  private moveAnnotOf(pageIndex: number, info: ImageInfo, to: Rect4) {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    const b = info.bbox
+    const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
+    const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
+    const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
+    const r = transformRect(transformRect(annot.getRect(), t), mupdf.Matrix.invert(page.getTransform()))
+    annot.getObject().put("Rect", r.map((v) => Math.round(v * 1000) / 1000))
   }
 
   /** 导出图片为 PNG */
@@ -728,17 +781,19 @@ export class EditorDoc {
   }
 
   deleteImage(pageIndex: number, id: number) {
-    const info = this.images(pageIndex).find((x) => x.id === id)
-    if (!info) throw new Error("图片不存在")
-    this.imageOp(pageIndex, "删除图片", () => this.redactImage(pageIndex, info.bbox))
+    const info = this.imageInfo(pageIndex, id)
+    this.imageOp(pageIndex, "删除图片", () => {
+      if (info.kind === "content") this.redactImage(pageIndex, info.bbox)
+      else this.deleteAnnotOf(pageIndex, info)
+    })
   }
 
-  /** 移动 / 缩放：保持原图片的方向，把原位置映射到新位置 */
+  /** 移动 / 缩放：正文图片保持原方向重画到新位置；批注里的图片直接移动批注 */
   moveImage(pageIndex: number, id: number, to: Rect4) {
-    const info = this.images(pageIndex).find((x) => x.id === id)
-    if (!info) throw new Error("图片不存在")
+    const info = this.imageInfo(pageIndex, id)
     const b = info.bbox
     this.imageOp(pageIndex, "移动图片", () => {
+      if (info.kind !== "content") return this.moveAnnotOf(pageIndex, info, to)
       const { ref, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ ref: this.doc.addImage(image), ctm }))
       this.redactImage(pageIndex, b)
       const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
@@ -748,10 +803,9 @@ export class EditorDoc {
     })
   }
 
-  /** 替换：新图片按原位置等比缩放、居中放入 */
+  /** 替换：新图片按原位置等比缩放、居中放入正文（原来是批注的，删掉批注） */
   replaceImage(pageIndex: number, id: number, bytes: Uint8Array) {
-    const info = this.images(pageIndex).find((x) => x.id === id)
-    if (!info) throw new Error("图片不存在")
+    const info = this.imageInfo(pageIndex, id)
     let img: mupdf.Image
     try {
       img = new mupdf.Image(bytes)
@@ -761,15 +815,14 @@ export class EditorDoc {
     const b = info.bbox
     this.imageOp(pageIndex, "替换图片", () => {
       const ref = this.doc.addImage(img)
-      this.redactImage(pageIndex, b)
+      if (info.kind === "content") this.redactImage(pageIndex, b)
+      else this.deleteAnnotOf(pageIndex, info)
       const bw = b[2] - b[0]
       const bh = b[3] - b[1]
       const k = Math.min(bw / img.getWidth(), bh / img.getHeight())
       const w = img.getWidth() * k
       const h = img.getHeight() * k
-      const x0 = b[0] + (bw - w) / 2
-      const y0 = b[1] + (bh - h) / 2
-      this.drawImage(pageIndex, ref, [w, 0, 0, h, x0, y0])
+      this.drawImage(pageIndex, ref, [w, 0, 0, h, b[0] + (bw - w) / 2, b[1] + (bh - h) / 2])
     })
   }
 
@@ -940,6 +993,10 @@ export type EditMode = "check" | "compress" | "force"
 
 export interface ImageInfo {
   id: number
+  kind: "content" | "annot" | "widget" // 正文 / 批注外观 / 表单控件外观（如签名域）
+  ref: number // 批注或控件在页面上的序号（正文为 -1）
+  local: number // 在所属绘制过程里的图片序号
+  signed: boolean // 已签名的签名域（电子签章），改动会让数字签名失效
   bbox: Rect4
   w: number // 原图像素宽
   h: number

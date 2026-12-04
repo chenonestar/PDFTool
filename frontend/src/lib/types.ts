@@ -38,6 +38,8 @@ export type Tool = "select" | "edit" | "add" | "image" | "redact"
 
 export interface ImageView {
   id: number
+  kind: "content" | "annot" | "widget"
+  signed: boolean
   bbox: Rect4
   w: number
   h: number
@@ -88,7 +90,7 @@ export interface Tab {
 export interface ImageOps {
   selected: { page: number; id: number } | null
   busy: boolean
-  select(page: number, id: number | null): void
+  select(page: number, id: number | null, info?: ImageView): void
   move(page: number, id: number, to: Rect4): void
   replace(page: number, id: number): void
   exportImage(page: number, id: number): void
