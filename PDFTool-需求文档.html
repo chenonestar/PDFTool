@@ -363,7 +363,7 @@
   <tr><td>自动备份</td><td>每个文件第一次覆盖保存前，把原文件备份到 <code>data/backup/</code>，命名为 <code>原文件名_yyyyMMdd-HHmmss.pdf</code>；备份保留天数可设置，默认 30 天</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>安全写入</td><td>先写临时文件，成功后再替换原文件，保存失败不会损坏原文件</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>另存为</td><td>保存为新文件</td><td><span class="tag p0">P0</span></td></tr>
-  <tr><td>撤销 / 重做</td><td>多步撤销和重做，覆盖所有编辑操作。基于 MuPDF journal 实现：每个用户操作包成一次 journal 操作，不自己记录逆操作</td><td><span class="tag p0">P0</span></td></tr>
+  <tr><td>撤销 / 重做</td><td>多步撤销和重做，覆盖所有编辑操作。基于 MuPDF journal 实现：每个用户操作包成一次 journal 操作，不自己记录逆操作。保存后撤销记录清空（MuPDF 保存后无法再撤销保存前的修改），之后的修改照常可撤销</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>未保存提醒</td><td>标签上标记未保存状态；关闭标签或退出程序时提醒</td><td><span class="tag p0">P0</span></td></tr>
 </table>
 

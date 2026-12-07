@@ -111,8 +111,8 @@ const methods = {
   },
   moveImage(id: number, page: number, imageId: number, to: Rect4) {
     const d = get(id)
-    d.moveImage(page, imageId, to)
-    return state(d)
+    const flattened = d.moveImage(page, imageId, to)
+    return { flattened, ...state(d) }
   },
   replaceImage(id: number, page: number, imageId: number, bytes: ArrayBuffer) {
     const d = get(id)

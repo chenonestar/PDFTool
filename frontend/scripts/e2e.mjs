@@ -145,6 +145,7 @@ check(!before.equals(after), "原文件已被覆盖")
 const backup = msg.match(/备份到 (.+)$/)?.[1]
 check(!!backup && fs.readFileSync(backup).equals(before), "备份文件与原文件一致")
 check(!(await page.title()).startsWith("●"), "保存后未保存标记消失")
+check(await page.getByTestId("undo").isDisabled(), "保存后撤销记录清空（撤销按钮变灰）")
 await page.getByTestId("save").isDisabled()
 // 再次修改并保存：本次运行中不应重复备份
 await page.locator('[data-page="0"] .para[aria-label*="这是新加的一行文字"]').click()

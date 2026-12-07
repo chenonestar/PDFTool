@@ -224,7 +224,7 @@
       t.path = path
       t.name = baseName(path)
       recent = await addRecent(path)
-      say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
+      say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB；保存前的修改不能再撤销）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
       return true
     } catch (e) {
       say("", (e as Error).message)
@@ -294,18 +294,22 @@
     else go()
   }
 
-  async function imageAction(label: string, page: number, run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean } | null>) {
+  async function imageAction(
+    label: string,
+    page: number,
+    run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean; flattened?: boolean } | null>,
+  ) {
     const t = tab
     if (!t || busy) return
     busy = true
     try {
       const h = await run(t)
       if (h) {
-        t.hist = h
+        t.hist = { canUndo: h.canUndo, canRedo: h.canRedo, dirty: h.dirty }
         t.search = null
         imageSel = null
         bump(t, page)
-        say(label)
+        say(label, h.flattened ? "这个批注本身移动不了，已把它连同外观画进页面内容（不再是批注）" : "")
       }
     } catch (e) {
       say("", (e as Error).message)

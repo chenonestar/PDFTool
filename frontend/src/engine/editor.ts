@@ -37,7 +37,7 @@ export function mapStyles(oldText: string, oldStyles: number[], newText: string)
 }
 
 export class EditorDoc {
-  readonly doc: mupdf.PDFDocument
+  doc: mupdf.PDFDocument
   private password = ""
   private paraCache = new Map<number, PageParagraphs>()
   private fontRefs = new Map<string, mupdf.PDFObject>()
@@ -608,10 +608,12 @@ export class EditorDoc {
     return this.doc.canRedo()
   }
   undo() {
+    if (!this.doc.canUndo()) return
     this.doc.undo()
     this.afterHistoryChange()
   }
   redo() {
+    if (!this.doc.canRedo()) return
     this.doc.redo()
     this.afterHistoryChange()
   }
@@ -709,16 +711,89 @@ export class EditorDoc {
     page.deleteAnnotation(annot)
   }
 
-  /** 移动 / 缩放批注：直接改它在页面上的矩形，外观会跟着缩放（不重新生成外观） */
-  private moveAnnotOf(pageIndex: number, info: ImageInfo, to: Rect4) {
+  /**
+   * 移动 / 缩放批注：先直接改它在页面上的矩形（外观随之缩放，不重新生成外观），
+   * 再重新绘制检查图片是否真的到了新位置。有些批注改 /Rect 不起作用（例如外观由阅读器
+   * 按其他属性重新生成），这时把批注的整个外观按新位置画进正文，并删掉原批注。
+   */
+  private moveAnnotOf(pageIndex: number, info: ImageInfo, to: Rect4, forceFlatten = false): boolean {
     const page = this.doc.loadPage(pageIndex)
     const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
     const b = info.bbox
     const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
     const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
     const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
-    const r = transformRect(transformRect(annot.getRect(), t), mupdf.Matrix.invert(page.getTransform()))
-    annot.getObject().put("Rect", r.map((v) => Math.round(v * 1000) / 1000))
+    const inv = mupdf.Matrix.invert(page.getTransform())
+    const newRect = transformRect(transformRect(annot.getRect(), t), inv)
+    const obj = annot.getObject()
+    const oldRect = obj.get("Rect")
+    const oldRectCopy = [0, 1, 2, 3].map((i) => oldRect.get(i).asNumber())
+    if (!forceFlatten) {
+      obj.put("Rect", newRect.map((v) => Math.round(v * 1000) / 1000))
+      if (this.annotImageAt(pageIndex, info, to)) return false
+      // 改 /Rect 没有效果：恢复原值，改用"画进正文"
+      obj.put("Rect", oldRectCopy)
+    }
+    this.flattenAnnotTo(pageIndex, info, newRect)
+    return true
+  }
+
+  /** 重新绘制批注，看它里面的图片是否在目标位置（容差 1.5 磅） */
+  private annotImageAt(pageIndex: number, info: ImageInfo, to: Rect4): boolean {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    let ok = false
+    this.runImages(
+      (dev) => annot.run(dev, mupdf.Matrix.identity),
+      (k, _img, ctm) => {
+        if (k !== info.local) return
+        const r = transformRect([0, 0, 1, 1], ctm)
+        ok = r.every((v, i) => Math.abs(v - to[i]) < 1.5)
+        return true
+      },
+    )
+    return ok
+  }
+
+  /**
+   * 把批注的外观（/AP /N 的 Form）按新位置画进页面正文，然后删掉批注。
+   * 放置方式与阅读器绘制批注相同：外观 BBox 经过其 /Matrix 后，映射到新的矩形 rectPdf（PDF 坐标）。
+   */
+  private flattenAnnotTo(pageIndex: number, info: ImageInfo, rectPdf: Rect4) {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    const obj = annot.getObject()
+    let ap = obj.get("AP").get("N")
+    if (!ap.isNull() && !ap.isStream()) ap = ap.get(obj.get("AS")) // 有多种状态的外观，取当前状态
+    if (ap.isNull() || !ap.isStream()) throw new Error("这个批注没有可用的外观，无法移动")
+    const bb = ap.get("BBox")
+    const box = [0, 1, 2, 3].map((i) => bb.get(i).asNumber())
+    const mm = ap.get("Matrix")
+    const m = mm.isArray() ? ([0, 1, 2, 3, 4, 5].map((i) => mm.get(i).asNumber()) as mupdf.Matrix) : mupdf.Matrix.identity
+    const tb = transformRect(box, m)
+    const sx = (rectPdf[2] - rectPdf[0]) / Math.max(tb[2] - tb[0], 1e-6)
+    const sy = (rectPdf[3] - rectPdf[1]) / Math.max(tb[3] - tb[1], 1e-6)
+    const cm: mupdf.Matrix = [sx, 0, 0, sy, rectPdf[0] - tb[0] * sx, rectPdf[1] - tb[1] * sy]
+    const pageObj = page.getObject()
+    const res = ownResources(this.doc, pageObj)
+    let xo = res.get("XObject")
+    if (xo.isNull()) {
+      xo = this.doc.newDictionary()
+      res.put("XObject", xo)
+    }
+    let i = 1
+    while (!xo.get("PTA" + i).isNull()) i++
+    xo.put("PTA" + i, ap)
+    const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(4).replace(/\.?0+$/, ""))
+    appendContent(this.doc, pageObj, `q ${cm.map(f).join(" ")} cm /PTA${i} Do Q\n`)
+    this.deleteAnnotOf(pageIndex, info)
+  }
+
+  /** 测试用：强制走"画进正文"的移动方式 */
+  moveImageFlatten(pageIndex: number, id: number, to: Rect4) {
+    const info = this.imageInfo(pageIndex, id)
+    if (info.kind === "content") throw new Error("只用于批注")
+    this.imageOp(pageIndex, "移动图片", () => this.moveAnnotOf(pageIndex, info, to, true))
   }
 
   /** 导出图片为 PNG */
@@ -788,11 +863,14 @@ export class EditorDoc {
     })
   }
 
-  /** 移动 / 缩放：正文图片保持原方向重画到新位置；批注里的图片直接移动批注 */
-  moveImage(pageIndex: number, id: number, to: Rect4) {
+  /**
+   * 移动 / 缩放：正文图片保持原方向重画到新位置；批注里的图片直接移动批注。
+   * 返回 true 表示批注改为画进了正文（批注本身移动不了时）。
+   */
+  moveImage(pageIndex: number, id: number, to: Rect4): boolean {
     const info = this.imageInfo(pageIndex, id)
     const b = info.bbox
-    this.imageOp(pageIndex, "移动图片", () => {
+    return this.imageOp(pageIndex, "移动图片", () => {
       if (info.kind !== "content") return this.moveAnnotOf(pageIndex, info, to)
       const { ref, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ ref: this.doc.addImage(image), ctm }))
       this.redactImage(pageIndex, b)
@@ -800,6 +878,7 @@ export class EditorDoc {
       const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
       const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
       this.drawImage(pageIndex, ref, mupdf.Matrix.concat(ctm, t))
+      return false
     })
   }
 
@@ -984,7 +1063,18 @@ export class EditorDoc {
     const out = copy.saveToBuffer("garbage,compress").asUint8Array().slice()
     copy.destroy()
     tmp.destroy()
+    // 保存会让 MuPDF 的撤销记录失效（撤销保存前的修改不再起作用），所以用保存结果重新载入，
+    // 撤销记录从这里重新开始；之后的修改照常可以撤销
+    const fresh = new mupdf.PDFDocument(out)
+    if (fresh.needsPassword()) fresh.authenticatePassword(this.password)
+    fresh.enableJournal()
+    this.doc.destroy()
+    this.doc = fresh
     this.savedPosition = this.doc.getJournal().position
+    this.paraCache.clear()
+    this.imageCache.clear()
+    this.dropText()
+    this.fontRefs.clear()
     return out
   }
 }
