@@ -1,5 +1,5 @@
 // PDF 引擎 Worker：所有 mupdf 操作都在这里执行，界面线程不卡。
-import { EditorDoc, type EditMode } from "./editor.ts"
+import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
@@ -163,6 +163,11 @@ const methods = {
   },
   extractPages(id: number, pages: number[]) {
     return { bytes: get(id).extractPages(pages) }
+  },
+  setOutline(id: number, items: OutlineEntry[]) {
+    const d = get(id)
+    d.setOutline(items)
+    return state(d)
   },
   outline(id: number) {
     return get(id).outline()

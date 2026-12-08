@@ -444,6 +444,7 @@
     const same = info.bounds.length === t.bounds.length && info.bounds.every((b, i) => b.every((v, k) => v === t.bounds[i][k]))
     t.hist = { canUndo: info.canUndo, canRedo: info.canRedo, dirty: info.dirty }
     t.search = null
+    t.outline = null // 书签可能也变了（撤销书签编辑、删除页面等），切到书签时重新读取
     if (same) {
       bump(t)
       return
@@ -542,6 +543,22 @@
         await engine.insertImages(t.docId, at, files)
         return [`已插入 ${files.length} 张图片页`, range(at, files.length)]
       }),
+    setOutline: async (items, label) => {
+      const t = tab
+      if (!t || busy) return false
+      busy = true
+      try {
+        t.hist = await engine.setOutline(t.docId, items)
+        t.outline = await engine.outline(t.docId)
+        say(label)
+        return true
+      } catch (e) {
+        say("", (e as Error).message)
+        return false
+      } finally {
+        busy = false
+      }
+    },
     extract: async (pages) => {
       const t = tab
       if (!t || busy) return null

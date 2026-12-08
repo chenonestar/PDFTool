@@ -241,5 +241,39 @@ console.log("== 页面操作")
   check(d2.pageCount === n0 - 1 && d2.doc.loadPage(0).getObject().getInheritable("Rotate").asNumber() === 180, "删除、旋转后保存，重新打开后一致")
 }
 
+console.log("== 书签编辑")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+  d.ready()
+  const o0 = d.outline()
+  check(o0.length > 0 && o0.every((o) => o.ref > 0), `读到 ${o0.length} 个书签，都有对象编号`)
+  // 改名、删除第 2 章（连同子书签）、新增一个指向第 50 页的子书签、把最后一章缩进
+  const ch2 = o0.findIndex((o) => o.title.startsWith("第 2 章"))
+  const ch3 = o0.findIndex((o) => o.title.startsWith("第 3 章"))
+  const list = o0.map((o) => ({ ...o }))
+  list[0].title = "第一章（改名）"
+  const added = { title: "新书签", page: 49, depth: 1, hasChildren: false, ref: 0, open: true }
+  const edited = [...list.slice(0, ch2), added, ...list.slice(ch3)]
+  d.setOutline(edited)
+  const o1 = d.outline()
+  check(o1.length === edited.length && o1[0].title === "第一章（改名）" && o1[0].page === 0, `改名后仍指向第 1 页（${o1.length} 个书签）`)
+  check(!o1.some((o) => o.title.startsWith("第 2 章")), "删除第 2 章及其子书签")
+  const a = o1.find((o) => o.title === "新书签")
+  check(a?.page === 49 && a.depth === 1, `新增的子书签指向第 ${(a?.page ?? -2) + 1} 页，层级 ${a?.depth}`)
+  check(o1.find((o) => o.title.startsWith("第 3 章"))?.page === 200, "其他书签的目标页不变")
+  d.undo()
+  check(d.outline().length === o0.length && d.outline()[0].title === o0[0].title, "撤销书签编辑")
+  d.redo()
+  // 全部删除，再给没有书签的文件新建
+  d.setOutline([])
+  check(d.outline().length === 0, "删除全部书签")
+  d.setOutline([{ title: "从头建的书签", page: 9, depth: 0, hasChildren: false, ref: 0, open: true }])
+  const saved = d.save()
+  const d2 = new EditorDoc(saved, fonts)
+  d2.ready()
+  const o2 = d2.outline()
+  check(o2.length === 1 && o2[0].title === "从头建的书签" && o2[0].page === 9, "新建书签保存后重新打开一致")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

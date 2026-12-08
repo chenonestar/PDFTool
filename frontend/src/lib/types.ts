@@ -111,4 +111,6 @@ export interface PageOps {
   insertPDF(at: number): Promise<number[] | null>
   insertImages(at: number): Promise<number[] | null>
   extract(pages: number[]): Promise<number[] | null>
+  /** 用编辑后的书签列表重写书签目录；成功返回 true */
+  setOutline(items: OutlineEntry[], label: string): Promise<boolean>
 }

@@ -585,6 +585,46 @@ console.log("== 页面操作（缩略图面板）")
   await page.screenshot({ path: path.join(OUT, "10-页面操作.png") })
 }
 
+console.log("== 书签编辑")
+{
+  await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/07-大文件-600页.pdf"))}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("side-outline").click()
+  await page.waitForSelector("[data-outline]")
+  const n0 = await page.locator("[data-outline]").count()
+  const titleAt = (i) => page.locator(`[data-outline="${i}"]`).innerText()
+  // 选中第一个书签，按 F2 改名
+  await page.locator('[data-outline="0"]').click()
+  await page.keyboard.press("F2")
+  await page.getByTestId("ol-input").fill("改过名的第一章")
+  await act(() => page.getByTestId("ol-input").press("Enter"), /已改名/)
+  check((await titleAt(0)) === "改过名的第一章", "F2 改名")
+  // 新增：出现在选中书签（连同子书签）之后，直接进入改名
+  await act(() => page.getByTestId("ol-add").click(), /已新增书签/)
+  await page.getByTestId("ol-input").fill("测试书签")
+  await act(() => page.getByTestId("ol-input").press("Enter"), /已改名/)
+  const titles = await page.locator("[data-outline]").allInnerTexts()
+  const k = titles.indexOf("测试书签")
+  check(k > 0 && titles.length === n0 + 1 && titles[k + 1].startsWith("第 2 章"), `新增书签排在第一章的子书签之后（第 ${k + 1} 个）`)
+  // 降级为第一章的子书签
+  await act(() => page.getByTestId("ol-indent").click(), /已降级/)
+  const pad = async (i) => parseFloat(await page.locator(`[data-outline="${i}"]`).locator("..").evaluate((e) => e.style.paddingLeft))
+  check((await pad(k)) > (await pad(0)), "降级后缩进")
+  // 上移
+  await act(() => page.getByTestId("ol-up").click(), /已上移/)
+  check((await titleAt(k - 1)) === "测试书签", "上移一位")
+  // 删除第 2 章（连同子书签）
+  const c2 = (await page.locator("[data-outline]").allInnerTexts()).findIndex((t) => t.startsWith("第 2 章"))
+  await page.locator(`[data-outline="${c2}"]`).click()
+  await act(() => page.keyboard.press("Delete"), /已删除书签"第 2 章/)
+  check(!(await page.locator("[data-outline]").allInnerTexts()).some((t) => t.startsWith("第 2 章")), "Delete 键删除第 2 章及其子书签")
+  // 全部撤销
+  while (!(await page.getByTestId("undo").isDisabled())) await act(() => page.keyboard.press("Control+z"), /已撤销/)
+  await page.waitForFunction((n) => document.querySelectorAll("[data-outline]").length === n, n0)
+  check((await titleAt(0)) !== "改过名的第一章", "全部撤销后书签恢复原样")
+  await page.screenshot({ path: path.join(OUT, "11-书签编辑.png") })
+}
+
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

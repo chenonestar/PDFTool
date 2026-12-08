@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { Engine } from "./engine"
   import Thumb from "./Thumb.svelte"
-  import type { PageOps, Tab } from "./types"
+  import { tick } from "svelte"
+  import type { OutlineEntry, PageOps, Tab } from "./types"
 
   interface Props {
     engine: Engine
@@ -93,6 +94,7 @@
   }
 
   function onListKey(e: KeyboardEvent) {
+    if (mode === "outline") return onOutlineKey(e)
     if (mode !== "thumbs") return
     const mod = e.ctrlKey || e.metaKey
     if (e.key === "Delete") doRemove()
@@ -151,6 +153,123 @@
     dropAt = null
   }
 
+  // ---------- 书签编辑 ----------
+
+  let osel = $state(-1) // 选中的书签（在 tab.outline 里的序号）
+  let renaming = $state(-1)
+  let renameValue = $state("")
+  let olKey = ""
+  $effect(() => {
+    const k = `${tab.key}`
+    if (k !== olKey) {
+      olKey = k
+      osel = -1
+      renaming = -1
+    }
+  })
+  const items = $derived(tab.outline ?? [])
+  /** 书签 i 连同它的子书签占的范围 [i, end) */
+  function blockEnd(list: OutlineEntry[], i: number) {
+    let j = i + 1
+    while (j < list.length && list[j].depth > list[i].depth) j++
+    return j
+  }
+  /** 前一个同级书签的位置，没有时为 -1 */
+  function prevSibling(list: OutlineEntry[], i: number) {
+    for (let k = i - 1; k >= 0; k--) {
+      if (list[k].depth === list[i].depth) return k
+      if (list[k].depth < list[i].depth) return -1
+    }
+    return -1
+  }
+  const copy = () => items.map((o) => ({ ...o }))
+
+  async function commit(list: OutlineEntry[], label: string, select: number) {
+    renaming = -1
+    if (!(await pageOps.setOutline(list, label))) return
+    collapsed = new Set()
+    osel = Math.min(select, items.length - 1)
+  }
+  async function olAdd() {
+    const list = copy()
+    const at = osel >= 0 ? blockEnd(list, osel) : list.length
+    const depth = osel >= 0 ? list[osel].depth : 0
+    list.splice(at, 0, { title: "新书签", page: tab.page, depth, hasChildren: false, ref: 0, open: true })
+    await commit(list, `已新增书签（指向第 ${tab.page + 1} 页）`, at)
+    startRename(at)
+  }
+  function olRemove() {
+    if (osel < 0) return
+    const list = copy()
+    const n = blockEnd(list, osel) - osel
+    const title = list[osel].title
+    list.splice(osel, n)
+    commit(list, n > 1 ? `已删除书签"${title}"及其下 ${n - 1} 个子书签` : `已删除书签"${title}"`, Math.max(0, osel - 1))
+  }
+  function olMove(dir: -1 | 1) {
+    if (osel < 0) return
+    const list = copy()
+    const end = blockEnd(list, osel)
+    const block = list.slice(osel, end)
+    if (dir < 0) {
+      const p = prevSibling(list, osel)
+      if (p < 0) return
+      list.splice(osel, block.length)
+      list.splice(p, 0, ...block)
+      commit(list, "已上移书签", p)
+    } else {
+      if (end >= list.length || list[end].depth !== list[osel].depth) return
+      const nextEnd = blockEnd(list, end)
+      const next = list.slice(end, nextEnd)
+      list.splice(osel, block.length + next.length, ...next, ...block)
+      commit(list, "已下移书签", osel + next.length)
+    }
+  }
+  function olIndent(dir: -1 | 1) {
+    if (osel < 0) return
+    const list = copy()
+    if (dir > 0 && prevSibling(list, osel) < 0) return
+    if (dir < 0 && list[osel].depth === 0) return
+    const end = blockEnd(list, osel)
+    for (let k = osel; k < end; k++) list[k].depth += dir
+    commit(list, dir > 0 ? "已降级为子书签" : "已升级书签", osel)
+  }
+  function olRetarget() {
+    if (osel < 0) return
+    const list = copy()
+    list[osel].page = tab.page
+    list[osel].ref = 0 // 不再沿用原来的跳转位置
+    commit(list, `书签"${list[osel].title}"已改为指向第 ${tab.page + 1} 页`, osel)
+  }
+  async function startRename(i: number) {
+    if (i < 0 || i >= items.length) return
+    osel = i
+    renaming = i
+    renameValue = items[i].title
+    await tick()
+    const el = list?.querySelector<HTMLInputElement>("input.rename")
+    el?.focus()
+    el?.select()
+  }
+  function finishRename(ok: boolean) {
+    const i = renaming
+    if (i < 0) return
+    renaming = -1
+    const v = renameValue.trim()
+    if (!ok || !v || v === items[i]?.title) return
+    const list = copy()
+    list[i].title = v
+    commit(list, `已改名为"${v}"`, i)
+  }
+  function onOutlineKey(e: KeyboardEvent) {
+    if (renaming >= 0) return
+    if (e.key === "Delete") olRemove()
+    else if (e.key === "F2") startRename(osel)
+    else return
+    e.preventDefault()
+    e.stopPropagation()
+  }
+
   // 折叠的书签下面的子项不显示
   const visibleOutline = $derived.by(() => {
     const out: { item: NonNullable<Tab["outline"]>[number]; index: number }[] = []
@@ -180,8 +299,8 @@
   </div>
   {#if mode === "thumbs"}
     <div class="pagebar">
-      <button onclick={() => doRotate(-90)} disabled={pageOps.busy} title="向左旋转 90°" data-testid="pg-rotl">↺</button>
-      <button onclick={() => doRotate(90)} disabled={pageOps.busy} title="向右旋转 90°" data-testid="pg-rotr">↻</button>
+      <button class="ico" onclick={() => doRotate(-90)} disabled={pageOps.busy} title="向左旋转 90°" data-testid="pg-rotl">↺</button>
+      <button class="ico" onclick={() => doRotate(90)} disabled={pageOps.busy} title="向右旋转 90°" data-testid="pg-rotr">↻</button>
       <button onclick={doRemove} disabled={pageOps.busy || targets.length >= tab.bounds.length} title="删除页面 (Delete)" data-testid="pg-delete">删除</button>
       <div class="ins">
         <button onclick={() => (insertOpen = !insertOpen)} disabled={pageOps.busy} title="在后面插入页面" data-testid="pg-insert">插入▾</button>
@@ -197,6 +316,19 @@
     </div>
     <div class="hint" data-testid="pg-sel" title="点缩略图选中；Ctrl 点选多页，Shift 连选；拖动调整顺序；右键更多操作">
       {sel.length > 1 ? `已选 ${sel.length} 页` : `第 ${targets[0] + 1} 页`} · 拖动可排序
+    </div>
+  {:else if tab.outline !== null}
+    <div class="pagebar">
+      <button onclick={olAdd} disabled={pageOps.busy} title="在选中的书签后新增一个，指向当前页" data-testid="ol-add">新增</button>
+      <button onclick={() => startRename(osel)} disabled={pageOps.busy || osel < 0} title="改名 (F2，或双击书签)" data-testid="ol-rename">改名</button>
+      <button onclick={olRemove} disabled={pageOps.busy || osel < 0} title="删除书签及其子书签 (Delete)" data-testid="ol-delete">删除</button>
+    </div>
+    <div class="pagebar sub">
+      <button class="ico" onclick={() => olMove(-1)} disabled={pageOps.busy || osel < 0} title="上移" data-testid="ol-up">↑</button>
+      <button class="ico" onclick={() => olMove(1)} disabled={pageOps.busy || osel < 0} title="下移" data-testid="ol-down">↓</button>
+      <button class="ico" onclick={() => olIndent(-1)} disabled={pageOps.busy || osel < 0} title="升级（减少缩进）" data-testid="ol-outdent">←</button>
+      <button class="ico" onclick={() => olIndent(1)} disabled={pageOps.busy || osel < 0} title="降级为上一个书签的子书签" data-testid="ol-indent">→</button>
+      <button onclick={olRetarget} disabled={pageOps.busy || osel < 0} title="改为指向当前页（第 {tab.page + 1} 页）" data-testid="ol-retarget">指向本页</button>
     </div>
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -225,16 +357,41 @@
     {:else if tab.outline === null}
       <p class="empty">正在读取…</p>
     {:else if tab.outline.length === 0}
-      <p class="empty">这个文件没有书签</p>
+      <p class="empty">这个文件没有书签<br />点"新增"为当前页加一个</p>
     {:else}
       {#each visibleOutline as { item, index } (index)}
-        <div class="ol" style="padding-left:{8 + item.depth * 14}px">
+        <div class="ol" class:sel={osel === index} style="padding-left:{8 + item.depth * 14}px">
           {#if item.hasChildren}
             <button class="caret" onclick={() => toggle(index)} aria-label={collapsed.has(index) ? "展开" : "折叠"}>{collapsed.has(index) ? "▸" : "▾"}</button>
           {:else}
             <span class="caret"></span>
           {/if}
-          <button class="title" disabled={item.page < 0} onclick={() => onjump(item.page)} title={item.title} data-outline={index}>{item.title}</button>
+          {#if renaming === index}
+            <input
+              class="rename"
+              bind:value={renameValue}
+              onkeydown={(e) => {
+                if (e.key === "Enter") finishRename(true)
+                else if (e.key === "Escape") finishRename(false)
+                else return
+                e.preventDefault()
+                e.stopPropagation()
+              }}
+              onblur={() => finishRename(true)}
+              data-testid="ol-input"
+            />
+          {:else}
+            <button
+              class="title"
+              onclick={() => {
+                osel = index
+                if (item.page >= 0) onjump(item.page)
+              }}
+              ondblclick={() => startRename(index)}
+              title={item.title + (item.page >= 0 ? `（第 ${item.page + 1} 页）` : "（没有目标页）")}
+              data-outline={index}>{item.title}</button
+            >
+          {/if}
           {#if item.page >= 0}<span class="pg">{item.page + 1}</span>{/if}
         </div>
       {/each}
@@ -305,7 +462,7 @@
     font-size: 12px;
     white-space: nowrap;
   }
-  .pagebar > button:nth-child(-n + 2) {
+  .pagebar > button.ico {
     font-size: 14px;
     line-height: 1;
     padding: 3px 5px;
@@ -402,5 +559,19 @@
   .pg {
     font-size: 11px;
     color: var(--muted);
+  }
+  .ol.sel {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  .rename {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    padding: 2px 4px;
+  }
+  .pagebar.sub {
+    padding-top: 2px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--line);
   }
 </style>

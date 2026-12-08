@@ -1273,12 +1273,101 @@ export class EditorDoc {
             page = undefined
           }
         }
-        out.push({ title: (it.title ?? "").trim() || "（无标题）", page: page ?? -1, depth, hasChildren: !!it.down?.length })
+        out.push({ title: (it.title ?? "").trim() || "（无标题）", page: page ?? -1, depth, hasChildren: !!it.down?.length, ref: 0, open: it.open })
         walk(it.down, depth + 1)
       }
     }
     walk(this.doc.loadOutline(), 0)
+    // 对应的书签对象（按同样的顺序遍历 /Outlines），编辑时用来沿用原来的跳转位置
+    const refs: number[] = []
+    const seen = new Set<number>()
+    const walkObj = (first: mupdf.PDFObject) => {
+      for (let it = first; it.isDictionary() && refs.length <= out.length; it = it.get("Next")) {
+        const num = it.asIndirect()
+        if (!num || seen.has(num)) break // 损坏的书签链（循环引用）
+        seen.add(num)
+        refs.push(num)
+        walkObj(it.get("First"))
+      }
+    }
+    const outlines = this.doc.getTrailer().get("Root").get("Outlines")
+    if (outlines.isDictionary()) walkObj(outlines.get("First"))
+    if (refs.length === out.length) out.forEach((o, i) => (o.ref = refs[i]))
     return out
+  }
+
+  /**
+   * 按编辑后的书签列表（带层级）重写整个书签目录。ref 不为 0 的书签沿用原对象的跳转位置
+   * （/Dest 或 /A）和颜色、样式；其余的跳到 page 页顶部。记入撤销记录。
+   */
+  setOutline(items: OutlineEntry[]) {
+    this.pageOp("编辑书签", () => {
+      const doc = this.doc
+      const root = doc.getTrailer().get("Root")
+      if (!items.length) {
+        root.delete("Outlines")
+        return
+      }
+      // 按层级建树
+      type Node = { e: OutlineEntry; kids: Node[]; obj?: mupdf.PDFObject }
+      const top: Node[] = []
+      const stack: Node[] = []
+      for (const e of items) {
+        const n: Node = { e, kids: [] }
+        const depth = Math.min(Math.max(0, e.depth), stack.length)
+        stack.length = depth
+        ;(depth ? stack[depth - 1].kids : top).push(n)
+        stack.push(n)
+      }
+      const pages = this.pageCount
+      const write = (list: Node[], parent: mupdf.PDFObject): number => {
+        let visible = 0
+        list.forEach((n) => {
+          const o = doc.addObject(doc.newDictionary())
+          n.obj = o
+          o.put("Title", doc.newString(n.e.title))
+          o.put("Parent", parent)
+          const old = n.e.ref > 0 ? doc.newIndirect(n.e.ref) : null
+          const oldDict = old?.resolve()
+          if (oldDict?.isDictionary() && (!oldDict.get("Dest").isNull() || !oldDict.get("A").isNull())) {
+            for (const k of ["Dest", "A", "C", "F", "SE"]) if (!oldDict.get(k).isNull()) o.put(k, oldDict.get(k))
+          } else if (n.e.page >= 0 && n.e.page < pages) {
+            const dest = doc.newArray()
+            dest.push(doc.findPage(n.e.page))
+            dest.push(doc.newName("XYZ"))
+            dest.push(doc.newNull())
+            dest.push(doc.newNull())
+            dest.push(doc.newNull())
+            o.put("Dest", dest)
+          }
+        })
+        list.forEach((n, i) => {
+          const o = n.obj!
+          if (i > 0) o.put("Prev", list[i - 1].obj!)
+          if (i < list.length - 1) o.put("Next", list[i + 1].obj!)
+          if (n.kids.length) {
+            const below = write(n.kids, o)
+            o.put("First", n.kids[0].obj!)
+            o.put("Last", n.kids[n.kids.length - 1].obj!)
+            // Count：展开时为可见的子孙数，折叠时为负数
+            o.put("Count", n.e.open ? below : -below)
+            if (n.e.open) visible += below
+          }
+          visible++
+        })
+        return visible
+      }
+      let outlines = root.get("Outlines")
+      if (!outlines.isDictionary()) {
+        outlines = doc.addObject(doc.newDictionary())
+        outlines.put("Type", doc.newName("Outlines"))
+        root.put("Outlines", outlines)
+      }
+      const count = write(top, outlines)
+      outlines.put("First", top[0].obj!)
+      outlines.put("Last", top[top.length - 1].obj!)
+      outlines.put("Count", count)
+    })
   }
 
   /** 在一页中搜索，返回每处结果的矩形（一处可能跨行，有多个矩形） */
@@ -1392,6 +1481,8 @@ export interface OutlineEntry {
   page: number // -1 表示没有对应页面（例如外部链接）
   depth: number
   hasChildren: boolean
+  ref: number // 书签对象的编号（新建或改了目标页的书签为 0）；保存时沿用原书签的跳转位置
+  open: boolean // 在阅读器里默认展开
 }
 
 function quadRect(q: number[]): Rect4 {
