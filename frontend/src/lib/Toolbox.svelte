@@ -1,0 +1,717 @@
+<script lang="ts">
+  // 工具箱：对磁盘上的 PDF 文件做批量处理（合并、拆分…），结果写成新文件，不改原文件。
+  // 文件列表在各个功能之间共用；组件关闭后保持挂载，列表和选项都还在。
+  import { dirName, fileName, joinPath, pickFolder, pickPDFs, readFile, revealInFolder, writeNewFile, inWails } from "./backend"
+  import type { Engine } from "./engine"
+
+  interface Props {
+    engine: Engine
+    askPassword: (name: string, error?: string) => Promise<string | null>
+    /** 打开结果文件（在标签页里） */
+    onopen: (path: string) => void
+    onclose: () => void
+    /** 当前打开的标签页里有路径的文件，可以一键加入 */
+    openFiles: string[]
+  }
+  let { engine, askPassword, onopen, onclose, openFiles }: Props = $props()
+
+  type ToolId = "merge" | "split"
+  interface Row {
+    key: number
+    path: string // 拖入但拿不到路径时为空
+    name: string
+    fid: number
+    pages: number
+    bookmarks: number
+    parts?: number | string // 拆分预览：份数，或错误提示
+  }
+  const TOOLS: { id: ToolId | string; name: string; hint: string; ready: boolean }[] = [
+    { id: "merge", name: "合并", hint: "把多个 PDF 按顺序合成一个", ready: true },
+    { id: "split", name: "拆分", hint: "按页码范围、每 N 页或书签拆成多个文件", ready: true },
+    { id: "watermark", name: "水印", hint: "即将推出", ready: false },
+    { id: "pagenum", name: "页码 / 页眉页脚", hint: "即将推出", ready: false },
+    { id: "compress", name: "压缩", hint: "即将推出", ready: false },
+    { id: "encrypt", name: "加密 / 解密", hint: "即将推出", ready: false },
+  ]
+
+  let tool: ToolId = $state("merge")
+  let rows: Row[] = $state([])
+  let nextKey = 1
+  let selKey = $state(-1)
+  let busy = $state(false)
+  let progress = $state("")
+  let error = $state("")
+  let results: { path: string; pages: number }[] = $state([])
+
+  // 合并选项
+  let fileBookmarks = $state(true)
+  let mergeName = $state("")
+  let mergeNameTouched = $state(false)
+  let mergeDir = $state("")
+  let mergeDirTouched = $state(false)
+  // 拆分选项
+  let splitMode: "ranges" | "every" | "bookmarks" = $state("ranges")
+  let splitRanges = $state("")
+  let splitEvery = $state(10)
+  let splitDir = $state("") // 空 = 和原文件同一个文件夹
+
+  const stem = (n: string) => n.replace(/\.pdf$/i, "")
+  // 文件名里不能有的字符换成下划线，书签标题太长时截短
+  const safe = (s: string) => s.replace(/[\\/:*?"<>|\r\n\t]/g, "_").replace(/\s+/g, " ").trim().slice(0, 60) || "无标题"
+
+  // 第一个文件变了，合并结果的默认名称和位置跟着变（用户改过就不动）
+  $effect(() => {
+    const first = rows[0]
+    if (!mergeNameTouched) mergeName = first ? `${stem(first.name)}_合并.pdf` : ""
+    if (!mergeDirTouched) mergeDir = rows.find((r) => r.path) ? dirName(rows.find((r) => r.path)!.path) : ""
+  })
+
+  // ---------- 文件列表 ----------
+
+  /** 加入文件（按路径）。不是 PDF 的忽略。 */
+  export async function addPaths(paths: string[]) {
+    for (const p of paths.filter((x) => /\.pdf$/i.test(x))) {
+      try {
+        await addBytes(await readFile(p), fileName(p), p)
+      } catch (e) {
+        error = (e as Error).message
+      }
+    }
+  }
+
+  /** 加入文件（按内容；浏览器拖入拿不到路径时用） */
+  export async function addBytes(bytes: ArrayBuffer, name: string, path = "") {
+    error = ""
+    let info = await engine.tbOpen(bytes)
+    if (info.needsPassword) {
+      let err = ""
+      for (;;) {
+        const pw = await askPassword(name, err)
+        if (pw === null) {
+          await engine.tbClose(info.fid)
+          error = `没有加入「${name}」（需要密码）`
+          return
+        }
+        const r = await engine.tbAuth(info.fid, pw)
+        if (r) {
+          info = r
+          break
+        }
+        err = "密码不正确，请重试"
+      }
+    }
+    const row: Row = { key: nextKey++, path, name, fid: info.fid, pages: info.pages, bookmarks: info.bookmarks }
+    rows.push(row)
+    results = []
+  }
+
+  async function addDialog() {
+    await addPaths(await pickPDFs())
+  }
+
+  async function remove(key: number) {
+    const i = rows.findIndex((r) => r.key === key)
+    if (i < 0) return
+    const [r] = rows.splice(i, 1)
+    if (selKey === key) selKey = rows[Math.min(i, rows.length - 1)]?.key ?? -1
+    await engine.tbClose(r.fid)
+  }
+
+  async function clearAll() {
+    const old = rows
+    rows = []
+    selKey = -1
+    results = []
+    error = ""
+    for (const r of old) await engine.tbClose(r.fid)
+  }
+
+  function move(key: number, delta: number) {
+    const i = rows.findIndex((r) => r.key === key)
+    const j = i + delta
+    if (i < 0 || j < 0 || j >= rows.length) return
+    const [r] = rows.splice(i, 1)
+    rows.splice(j, 0, r)
+  }
+
+  // 拖动排序
+  let dragKey = $state(-1)
+  let dropAt = $state(-1) // 放到第几个之前
+  function ondragover(e: DragEvent, i: number) {
+    if (dragKey < 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const el = e.currentTarget as HTMLElement
+    const r = el.getBoundingClientRect()
+    dropAt = e.clientY < r.top + r.height / 2 ? i : i + 1
+  }
+  function ondrop(e: DragEvent) {
+    if (dragKey < 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const i = rows.findIndex((r) => r.key === dragKey)
+    if (i >= 0 && dropAt >= 0) {
+      const [r] = rows.splice(i, 1)
+      rows.splice(dropAt > i ? dropAt - 1 : dropAt, 0, r)
+    }
+    dragKey = -1
+    dropAt = -1
+  }
+
+  // ---------- 拆分 ----------
+
+  // 拆分范围：逗号分隔，每段一个文件；"末" 或省略表示最后一页
+  function rangeGroups(text: string, total: number): number[][] | string {
+    const items = text.replace(/[，；;、\s]+/g, ",").split(",").filter(Boolean)
+    if (!items.length) return "请输入页码范围"
+    const groups: number[][] = []
+    for (const it of items) {
+      const m = it.match(/^(\d*)[-－~～](\d*|末)$/) ?? it.match(/^(\d+)$/)
+      if (!m) return `看不懂「${it}」`
+      const a = m[1] ? Number(m[1]) : 1
+      const b = m.length > 2 ? (m[2] && m[2] !== "末" ? Number(m[2]) : total) : a
+      if (a < 1 || b < a) return `「${it}」不对`
+      if (a > total) continue // 这个文件没有这些页
+      groups.push(Array.from({ length: Math.min(b, total) - a + 1 }, (_, k) => a - 1 + k))
+    }
+    return groups.length ? groups : "这些页码超出了文件的页数"
+  }
+
+  type Plan = { mode: "ranges"; groups: number[][] } | { mode: "every"; n: number } | { mode: "bookmarks" }
+  function planFor(r: Row): Plan | string {
+    if (splitMode === "every") return splitEvery >= 1 ? { mode: "every", n: Math.floor(splitEvery) } : "每份页数至少是 1"
+    if (splitMode === "bookmarks") return r.bookmarks ? { mode: "bookmarks" } : "没有书签"
+    const g = rangeGroups(splitRanges, r.pages)
+    return typeof g === "string" ? g : { mode: "ranges", groups: g }
+  }
+
+  // 拆分预览：每个文件会拆成几份
+  let partsSeq = 0
+  async function refreshParts() {
+    if (tool !== "split") return
+    const seq = ++partsSeq
+    for (const r of rows) {
+      const plan = planFor(r)
+      let v: number | string
+      if (typeof plan === "string") v = plan
+      else {
+        try {
+          v = (await engine.tbParts(r.fid, plan)).length
+        } catch (e) {
+          v = (e as Error).message
+        }
+      }
+      if (seq !== partsSeq) return
+      r.parts = v
+    }
+  }
+  $effect(() => {
+    // 依赖：拆分方式和参数、文件个数
+    void [tool, splitMode, splitRanges, splitEvery, rows.length]
+    refreshParts()
+  })
+
+  // ---------- 执行 ----------
+
+  async function chooseMergeDir() {
+    const d = await pickFolder("合并结果保存到")
+    if (d) {
+      mergeDir = d
+      mergeDirTouched = true
+    }
+  }
+  async function chooseSplitDir() {
+    const d = await pickFolder("拆分结果保存到")
+    if (d) splitDir = d
+  }
+
+  async function runMerge() {
+    error = ""
+    results = []
+    let name = mergeName.trim()
+    if (!name) return (error = "请填写文件名")
+    if (!/\.pdf$/i.test(name)) name += ".pdf"
+    name = name.replace(/[\\/:*?"<>|]/g, "_")
+    if (!mergeDir) return (error = "请选择保存位置")
+    busy = true
+    progress = `正在合并 ${rows.length} 个文件…`
+    try {
+      const t0 = performance.now()
+      const r = await engine.tbMerge(
+        rows.map((x) => ({ fid: x.fid, name: x.name })),
+        fileBookmarks,
+      )
+      progress = "正在写入…"
+      const path = await writeNewFile(joinPath(mergeDir, name), r.bytes)
+      results = [{ path, pages: r.pages }]
+      progress = `合并完成：${r.pages} 页，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+    } catch (e) {
+      error = (e as Error).message
+      progress = ""
+    } finally {
+      busy = false
+    }
+  }
+
+  async function runSplit() {
+    error = ""
+    results = []
+    const todo = rows.map((r) => ({ r, plan: planFor(r) }))
+    const bad = todo.find((x) => typeof x.plan === "string")
+    if (bad) return (error = `「${bad.r.name}」：${bad.plan}`)
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    busy = true
+    const t0 = performance.now()
+    try {
+      for (const [k, { r, plan }] of todo.entries()) {
+        progress = rows.length > 1 ? `正在拆分第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在拆分「${r.name}」…`
+        const { parts } = await engine.tbSplit(r.fid, plan as Plan)
+        const dir = splitDir || dirName(r.path)
+        for (const p of parts) {
+          const path = await writeNewFile(joinPath(dir, `${stem(r.name)}_${safe(p.label)}.pdf`), p.bytes)
+          results.push({ path, pages: p.pages })
+        }
+      }
+      progress = `拆分完成：生成 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
+  const totalPages = $derived(rows.reduce((s, r) => s + r.pages, 0))
+  const canRun = $derived(!busy && (tool === "merge" ? rows.length >= 2 : rows.length >= 1))
+  const addable = $derived(openFiles.filter((p) => !rows.some((r) => r.path.toLowerCase() === p.toLowerCase())))
+</script>
+
+<div class="tb" data-testid="toolbox">
+  <nav class="tools">
+    <h3>工具箱</h3>
+    {#each TOOLS as t (t.id)}
+      <button
+        class="tool"
+        class:on={tool === t.id}
+        disabled={!t.ready || busy}
+        title={t.hint}
+        onclick={() => {
+          tool = t.id as ToolId
+          results = []
+          error = ""
+          progress = ""
+        }}
+        data-testid={"tb-" + t.id}
+      >
+        <b>{t.name}</b><span>{t.hint}</span>
+      </button>
+    {/each}
+    <span class="grow"></span>
+    <button class="ghost back" onclick={onclose} data-testid="tb-close">返回</button>
+  </nav>
+
+  <section class="work">
+    <div class="head">
+      <h2>{tool === "merge" ? "合并 PDF" : "拆分 PDF"}</h2>
+      <p class="muted">
+        {tool === "merge"
+          ? "按列表顺序把文件合成一个新文件。拖动或用 ↑↓ 调整顺序。"
+          : "列表里的每个文件都按下面的方式拆分，每份生成一个新文件。原文件不会改动。"}
+      </p>
+    </div>
+
+    <div class="files">
+      <div class="fbar">
+        <button class="ghost" onclick={addDialog} disabled={busy} data-testid="tb-add">添加文件…</button>
+        {#if addable.length}
+          <button class="ghost" onclick={() => addPaths(addable)} disabled={busy} title={addable.join("\n")} data-testid="tb-add-open"
+            >添加已打开的文件（{addable.length}）</button
+          >
+        {/if}
+        <span class="grow"></span>
+        {#if rows.length}
+          <span class="muted">{rows.length} 个文件，共 {totalPages} 页</span>
+          <button onclick={clearAll} disabled={busy} data-testid="tb-clear">清空</button>
+        {/if}
+      </div>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="list" ondragover={(e) => dragKey >= 0 && e.preventDefault()} ondrop={ondrop} data-testid="tb-list">
+        {#each rows as r, i (r.key)}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+          <div
+            class="row"
+            class:sel={selKey === r.key}
+            class:before={dropAt === i}
+            class:after={dropAt === i + 1 && i === rows.length - 1}
+            class:dragging={dragKey === r.key}
+            draggable={!busy}
+            ondragstart={(e) => {
+              dragKey = r.key
+              e.dataTransfer!.effectAllowed = "move"
+              e.dataTransfer!.setData("text/plain", r.name)
+            }}
+            ondragend={() => {
+              dragKey = -1
+              dropAt = -1
+            }}
+            ondragover={(e) => ondragover(e, i)}
+            onclick={() => (selKey = r.key)}
+            role="listitem"
+            data-testid="tb-row"
+          >
+            <span class="num">{i + 1}</span>
+            <span class="fname" title={r.path || r.name}><b>{r.name}</b><small>{r.path ? dirName(r.path) : "（拖入的文件，不知道原位置）"}</small></span>
+            <span class="meta">
+              {r.pages} 页{r.bookmarks ? ` · ${r.bookmarks} 个书签` : ""}
+              {#if tool === "split" && r.parts !== undefined}
+                <em class:bad={typeof r.parts === "string"} data-testid="tb-parts">{typeof r.parts === "string" ? r.parts : `→ ${r.parts} 份`}</em>
+              {/if}
+            </span>
+            <span class="acts">
+              <button onclick={(e) => (e.stopPropagation(), move(r.key, -1))} disabled={busy || i === 0} title="上移" aria-label="上移" data-testid="tb-up">↑</button>
+              <button onclick={(e) => (e.stopPropagation(), move(r.key, 1))} disabled={busy || i === rows.length - 1} title="下移" aria-label="下移" data-testid="tb-down"
+                >↓</button
+              >
+              <button onclick={(e) => (e.stopPropagation(), remove(r.key))} disabled={busy} title="从列表中移除（不删除文件）" aria-label="移除" data-testid="tb-remove"
+                >×</button
+              >
+            </span>
+          </div>
+        {:else}
+          <div class="drop-hint">
+            <p>把 PDF 文件拖到这里，或点「添加文件…」</p>
+            <p class="muted">可以一次加入多个文件</p>
+          </div>
+        {/each}
+      </div>
+    </div>
+
+    <div class="opts">
+      {#if tool === "merge"}
+        <label class="ck"><input type="checkbox" bind:checked={fileBookmarks} data-testid="tb-filebm" /> 为每个文件加一个书签（以文件名为标题，原有书签放在它下面）</label>
+        <div class="line">
+          <span class="lab">文件名</span>
+          <input class="name" bind:value={mergeName} oninput={() => (mergeNameTouched = true)} data-testid="tb-merge-name" />
+        </div>
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={mergeDir}>{mergeDir || "（请选择）"}</span>
+          <button class="ghost" onclick={chooseMergeDir} disabled={busy} data-testid="tb-merge-dir">更改…</button>
+        </div>
+      {:else}
+        <div class="line">
+          <span class="lab">拆分方式</span>
+          <label><input type="radio" bind:group={splitMode} value="ranges" data-testid="tb-mode-ranges" /> 按页码范围</label>
+          <label><input type="radio" bind:group={splitMode} value="every" data-testid="tb-mode-every" /> 每 N 页一份</label>
+          <label><input type="radio" bind:group={splitMode} value="bookmarks" data-testid="tb-mode-bookmarks" /> 按第一级书签</label>
+        </div>
+        <div class="line">
+          {#if splitMode === "ranges"}
+            <span class="lab"></span>
+            <input class="name" placeholder="如 1-3, 5, 10-末" bind:value={splitRanges} data-testid="tb-ranges" />
+            <span class="muted">逗号分隔，每段生成一个文件</span>
+          {:else if splitMode === "every"}
+            <span class="lab"></span>
+            每 <input class="n" type="number" min="1" bind:value={splitEvery} data-testid="tb-every" /> 页一个文件
+          {:else}
+            <span class="lab"></span>
+            <span class="muted">每个第一级书签生成一个文件，文件名用书签标题；第一个书签之前的页放在「开头」里</span>
+          {/if}
+        </div>
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={splitDir}>{splitDir || "和原文件同一个文件夹"}</span>
+          <button class="ghost" onclick={chooseSplitDir} disabled={busy} data-testid="tb-split-dir">更改…</button>
+          {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
+        </div>
+        <p class="muted small">文件名为「原文件名_第1-3页.pdf」这样的格式；已有同名文件时自动加编号，不会覆盖。</p>
+      {/if}
+      <div class="run">
+        <button class="primary" onclick={tool === "merge" ? runMerge : runSplit} disabled={!canRun} data-testid="tb-run">
+          {tool === "merge" ? "合并" : "拆分"}
+        </button>
+        {#if tool === "merge" && rows.length === 1}<span class="muted">再加一个文件才能合并</span>{/if}
+        {#if progress}<span class="progress" data-testid="tb-progress">{progress}</span>{/if}
+        {#if error}<span class="err" data-testid="tb-error">⚠ {error}</span>{/if}
+      </div>
+    </div>
+
+    {#if results.length}
+      <div class="results" data-testid="tb-results">
+        <h4>生成的文件</h4>
+        {#each results as r (r.path)}
+          <div class="res" data-testid="tb-result">
+            <span class="fname" title={r.path}><b>{fileName(r.path)}</b><small>{r.pages} 页 · {dirName(r.path)}</small></span>
+            <button class="ghost" onclick={() => onopen(r.path)} data-testid="tb-open">打开</button>
+            {#if inWails()}<button class="ghost" onclick={() => revealInFolder(r.path)}>在文件夹中显示</button>{/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+</div>
+
+<style>
+  .tb {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+    background: var(--canvas);
+  }
+  .tools {
+    width: 200px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 12px 8px;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
+  }
+  .tools h3 {
+    margin: 0 6px 8px;
+    font-size: 15px;
+  }
+  .tool {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    text-align: left;
+    padding: 7px 10px;
+    white-space: normal;
+  }
+  .tool span {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .tool:disabled span {
+    color: #a3a8b0;
+  }
+  .tool.on {
+    background: rgba(31, 111, 235, 0.1);
+  }
+  .tool.on b {
+    color: var(--accent);
+  }
+  .grow {
+    flex: 1;
+  }
+  .back {
+    align-self: stretch;
+  }
+  .work {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 16px 24px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-width: 900px;
+  }
+  .head h2 {
+    margin: 0 0 4px;
+    font-size: 18px;
+  }
+  .head p {
+    margin: 0;
+  }
+  .muted {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .small {
+    font-size: 12px;
+    margin: 0;
+  }
+  .files {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+  }
+  .fbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .list {
+    min-height: 120px;
+    max-height: 45vh;
+    overflow-y: auto;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px;
+    border-bottom: 1px solid #eceef1;
+    cursor: grab;
+    position: relative;
+  }
+  .row.sel {
+    background: rgba(31, 111, 235, 0.07);
+  }
+  .row.dragging {
+    opacity: 0.4;
+  }
+  .row.before::before,
+  .row.after::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: var(--accent);
+  }
+  .row.before::before {
+    top: -1px;
+  }
+  .row.after::after {
+    bottom: -1px;
+  }
+  .num {
+    width: 22px;
+    text-align: right;
+    color: var(--muted);
+    font-size: 12px;
+    flex: none;
+  }
+  .fname {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .fname b,
+  .fname small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fname b {
+    font-weight: 500;
+  }
+  .fname small {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .meta {
+    flex: none;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .meta em {
+    font-style: normal;
+    color: var(--accent);
+    margin-left: 6px;
+  }
+  .meta em.bad {
+    color: var(--warn);
+  }
+  .acts {
+    flex: none;
+    display: flex;
+  }
+  .acts button {
+    padding: 2px 7px;
+  }
+  .drop-hint {
+    padding: 28px 16px;
+    text-align: center;
+  }
+  .drop-hint p {
+    margin: 4px 0;
+  }
+  .opts {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .lab {
+    width: 64px;
+    flex: none;
+    color: var(--muted);
+  }
+  .line label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ck {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  input.name {
+    flex: 1;
+    min-width: 200px;
+    max-width: 420px;
+    font: inherit;
+    padding: 4px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  input.n {
+    width: 64px;
+    font: inherit;
+    padding: 3px 5px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  .dir {
+    flex: 1;
+    min-width: 0;
+    max-width: 480px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .run {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .run .primary {
+    padding: 6px 22px;
+    font-size: 14px;
+  }
+  .progress {
+    color: var(--muted);
+  }
+  .err {
+    color: var(--warn);
+  }
+  .results {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 12px;
+  }
+  .results h4 {
+    margin: 2px 0 6px;
+  }
+  .res {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+    border-top: 1px solid #eceef1;
+  }
+</style>

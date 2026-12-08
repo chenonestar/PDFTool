@@ -1316,23 +1316,7 @@ export class EditorDoc {
 
   /** 书签目录，展开成带层级的列表 */
   outline(): OutlineEntry[] {
-    const out: OutlineEntry[] = []
-    type Item = NonNullable<ReturnType<mupdf.PDFDocument["loadOutline"]>>[number]
-    const walk = (items: Item[] | null | undefined, depth: number) => {
-      for (const it of items ?? []) {
-        let page = it.page
-        if (page === undefined && it.uri) {
-          try {
-            page = this.doc.resolveLink(it.uri)
-          } catch {
-            page = undefined
-          }
-        }
-        out.push({ title: (it.title ?? "").trim() || "（无标题）", page: page ?? -1, depth, hasChildren: !!it.down?.length, ref: 0, open: it.open })
-        walk(it.down, depth + 1)
-      }
-    }
-    walk(this.doc.loadOutline(), 0)
+    const out: OutlineEntry[] = flatOutline(this.doc).map((o) => ({ ...o, ref: 0 }))
     // 对应的书签对象（按同样的顺序遍历 /Outlines），编辑时用来沿用原来的跳转位置
     const refs: number[] = []
     const seen = new Set<number>()
@@ -1356,73 +1340,12 @@ export class EditorDoc {
    * （/Dest 或 /A）和颜色、样式；其余的跳到 page 页顶部。记入撤销记录。
    */
   setOutline(items: OutlineEntry[]) {
-    this.pageOp("编辑书签", () => {
-      const doc = this.doc
-      const root = doc.getTrailer().get("Root")
-      if (!items.length) {
-        root.delete("Outlines")
-        return
-      }
-      // 按层级建树
-      type Node = { e: OutlineEntry; kids: Node[]; obj?: mupdf.PDFObject }
-      const top: Node[] = []
-      const stack: Node[] = []
-      for (const e of items) {
-        const n: Node = { e, kids: [] }
-        const depth = Math.min(Math.max(0, e.depth), stack.length)
-        stack.length = depth
-        ;(depth ? stack[depth - 1].kids : top).push(n)
-        stack.push(n)
-      }
-      const pages = this.pageCount
-      const write = (list: Node[], parent: mupdf.PDFObject): number => {
-        let visible = 0
-        list.forEach((n) => {
-          const o = doc.addObject(doc.newDictionary())
-          n.obj = o
-          o.put("Title", doc.newString(n.e.title))
-          o.put("Parent", parent)
-          const old = n.e.ref > 0 ? doc.newIndirect(n.e.ref) : null
-          const oldDict = old?.resolve()
-          if (oldDict?.isDictionary() && (!oldDict.get("Dest").isNull() || !oldDict.get("A").isNull())) {
-            for (const k of ["Dest", "A", "C", "F", "SE"]) if (!oldDict.get(k).isNull()) o.put(k, oldDict.get(k))
-          } else if (n.e.page >= 0 && n.e.page < pages) {
-            const dest = doc.newArray()
-            dest.push(doc.findPage(n.e.page))
-            dest.push(doc.newName("XYZ"))
-            dest.push(doc.newNull())
-            dest.push(doc.newNull())
-            dest.push(doc.newNull())
-            o.put("Dest", dest)
-          }
-        })
-        list.forEach((n, i) => {
-          const o = n.obj!
-          if (i > 0) o.put("Prev", list[i - 1].obj!)
-          if (i < list.length - 1) o.put("Next", list[i + 1].obj!)
-          if (n.kids.length) {
-            const below = write(n.kids, o)
-            o.put("First", n.kids[0].obj!)
-            o.put("Last", n.kids[n.kids.length - 1].obj!)
-            // Count：展开时为可见的子孙数，折叠时为负数
-            o.put("Count", n.e.open ? below : -below)
-            if (n.e.open) visible += below
-          }
-          visible++
-        })
-        return visible
-      }
-      let outlines = root.get("Outlines")
-      if (!outlines.isDictionary()) {
-        outlines = doc.addObject(doc.newDictionary())
-        outlines.put("Type", doc.newName("Outlines"))
-        root.put("Outlines", outlines)
-      }
-      const count = write(top, outlines)
-      outlines.put("First", top[0].obj!)
-      outlines.put("Last", top[top.length - 1].obj!)
-      outlines.put("Count", count)
-    })
+    this.pageOp("编辑书签", () =>
+      writeOutline(
+        this.doc,
+        items.map((e) => ({ ...e, src: e.ref > 0 ? this.doc.newIndirect(e.ref).resolve() : undefined })),
+      ),
+    )
   }
 
   /** 在一页中搜索，返回每处结果的矩形（一处可能跨行，有多个矩形） */
@@ -1575,6 +1498,110 @@ function emptyReport(): EditReport {
     applied: true, extraLines: 0, compressScale: null, compressed: 1, lines: 0, overflow: false, shrink: 1,
     moved: 0, movedBy: 0, shiftBlocked: "", fonts: [], synthBold: false, missingChars: "",
   }
+}
+
+/** 文档的书签，展开成带层级的列表（不含对象编号） */
+export function flatOutline(doc: mupdf.PDFDocument): Omit<OutlineEntry, "ref">[] {
+  const out: Omit<OutlineEntry, "ref">[] = []
+  type Item = NonNullable<ReturnType<mupdf.PDFDocument["loadOutline"]>>[number]
+  const walk = (items: Item[] | null | undefined, depth: number) => {
+    for (const it of items ?? []) {
+      let page = it.page
+      if (page === undefined && it.uri) {
+        try {
+          page = doc.resolveLink(it.uri)
+        } catch {
+          page = undefined
+        }
+      }
+      out.push({ title: (it.title ?? "").trim() || "（无标题）", page: page ?? -1, depth, hasChildren: !!it.down?.length, open: it.open })
+      walk(it.down, depth + 1)
+    }
+  }
+  let items: Item[] | null = null
+  try {
+    items = doc.loadOutline()
+  } catch {
+    items = null // 损坏的书签不影响其他功能
+  }
+  walk(items, 0)
+  return out
+}
+
+/** 要写入的书签：src 为原书签对象时沿用它的跳转位置（/Dest 或 /A）和颜色、样式 */
+export interface OutlineWrite {
+  title: string
+  page: number
+  depth: number
+  open: boolean
+  src?: mupdf.PDFObject
+}
+
+/** 按带层级的列表重写整个书签目录（空列表表示删除全部书签） */
+export function writeOutline(doc: mupdf.PDFDocument, items: OutlineWrite[]) {
+  const root = doc.getTrailer().get("Root")
+  if (!items.length) {
+    root.delete("Outlines")
+    return
+  }
+  // 按层级建树
+  type Node = { e: OutlineWrite; kids: Node[]; obj?: mupdf.PDFObject }
+  const top: Node[] = []
+  const stack: Node[] = []
+  for (const e of items) {
+    const n: Node = { e, kids: [] }
+    const depth = Math.min(Math.max(0, e.depth), stack.length)
+    stack.length = depth
+    ;(depth ? stack[depth - 1].kids : top).push(n)
+    stack.push(n)
+  }
+  const pages = doc.countPages()
+  const write = (list: Node[], parent: mupdf.PDFObject): number => {
+    let visible = 0
+    list.forEach((n) => {
+      const o = doc.addObject(doc.newDictionary())
+      n.obj = o
+      o.put("Title", doc.newString(n.e.title))
+      o.put("Parent", parent)
+      const old = n.e.src
+      if (old?.isDictionary() && (!old.get("Dest").isNull() || !old.get("A").isNull())) {
+        for (const k of ["Dest", "A", "C", "F", "SE"]) if (!old.get(k).isNull()) o.put(k, old.get(k))
+      } else if (n.e.page >= 0 && n.e.page < pages) {
+        const dest = doc.newArray()
+        dest.push(doc.findPage(n.e.page))
+        dest.push(doc.newName("XYZ"))
+        dest.push(doc.newNull())
+        dest.push(doc.newNull())
+        dest.push(doc.newNull())
+        o.put("Dest", dest)
+      }
+    })
+    list.forEach((n, i) => {
+      const o = n.obj!
+      if (i > 0) o.put("Prev", list[i - 1].obj!)
+      if (i < list.length - 1) o.put("Next", list[i + 1].obj!)
+      if (n.kids.length) {
+        const below = write(n.kids, o)
+        o.put("First", n.kids[0].obj!)
+        o.put("Last", n.kids[n.kids.length - 1].obj!)
+        // Count：展开时为可见的子孙数，折叠时为负数
+        o.put("Count", n.e.open ? below : -below)
+        if (n.e.open) visible += below
+      }
+      visible++
+    })
+    return visible
+  }
+  let outlines = root.get("Outlines")
+  if (!outlines.isDictionary()) {
+    outlines = doc.addObject(doc.newDictionary())
+    outlines.put("Type", doc.newName("Outlines"))
+    root.put("Outlines", outlines)
+  }
+  const count = write(top, outlines)
+  outlines.put("First", top[0].obj!)
+  outlines.put("Last", top[top.length - 1].obj!)
+  outlines.put("Count", count)
 }
 
 function transformRect(r: Rect4 | number[], m: mupdf.Matrix): Rect4 {

@@ -12,6 +12,8 @@ interface WailsApp {
   OpenImagesDialog(title: string): Promise<string[] | null>
   PickPDFDialog(title: string): Promise<string>
   SavePDFDialog(title: string, name: string): Promise<string>
+  PickFolderDialog(title: string): Promise<string>
+  RevealInFolder(path: string): Promise<void>
 }
 interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
@@ -155,3 +157,27 @@ export async function pickPDFSavePath(title: string, defaultName: string): Promi
   if (w) return (await w.SavePDFDialog(title, defaultName)) || null
   return prompt(`${title}：输入完整路径（开发模式）`, defaultName)
 }
+
+/** 写一个新文件（不覆盖已有文件，同名时自动加编号），返回实际写入的路径 */
+export async function writeNewFile(path: string, bytes: Uint8Array): Promise<string> {
+  const r = await fetch("/api/write?path=" + encodeURIComponent(path), { method: "POST", body: bytes as BodyInit })
+  if (!r.ok) throw new Error(`写入失败：${await r.text()}`)
+  return (await r.json()).path
+}
+
+/** 选择文件夹 */
+export async function pickFolder(title: string): Promise<string | null> {
+  const w = wails()
+  if (w) return (await w.PickFolderDialog(title)) || null
+  return prompt(`${title}：输入文件夹完整路径（开发模式）`)
+}
+
+/** 在资源管理器中显示文件 */
+export function revealInFolder(path: string) {
+  wails()?.RevealInFolder(path)
+}
+
+/** 路径的文件夹部分、文件名部分，以及拼接（Windows 用 \，其他用 /） */
+export const dirName = (p: string) => p.replace(/[\\/][^\\/]*$/, "")
+export const fileName = (p: string) => p.split(/[\\/]/).pop() || p
+export const joinPath = (dir: string, name: string) => dir + (dir.includes("\\") || /^[a-z]:/i.test(dir) ? "\\" : "/") + name

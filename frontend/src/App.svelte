@@ -29,6 +29,7 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
+  import Toolbox from "./lib/Toolbox.svelte"
   import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
@@ -66,6 +67,15 @@
   let fitAsk: { rich: RichChar[]; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
   let closeAsk: { tabs: Tab[]; quit: boolean } | null = $state(null)
   let settingsOpen = $state(false)
+  // 工具箱：打开过一次后一直挂载（隐藏时文件列表和选项都保留）
+  let toolboxOpen = $state(false)
+  let toolboxUsed = $state(false)
+  let toolbox: Toolbox | null = $state(null)
+  function openToolbox() {
+    toolboxOpen = toolboxUsed = true
+    editing = null
+    selection = null
+  }
   let settingsDraft: Settings | null = $state(null)
 
   const baseName = (p: string) => p.split(/[\\/]/).pop() || p
@@ -161,6 +171,7 @@
   }
 
   function activate(key: number) {
+    toolboxOpen = false
     if (key === activeKey) return
     editing = null
     cropDraft = null
@@ -453,6 +464,7 @@
   }
 
   function setTool(t: Tool) {
+    toolboxOpen = false
     tool = t
     cropDraft = null
     imageSel = null
@@ -853,6 +865,10 @@
     const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.name.toLowerCase().endsWith(".pdf"))
     if (!files.length) return
     e.preventDefault()
+    if (toolboxOpen && !inWails()) {
+      for (const f of files) await toolbox?.addBytes(await f.arrayBuffer(), f.name)
+      return
+    }
     if (inWails()) {
       if (Date.now() - lastPathDrop < 1500) return
       const got = await new Promise<boolean>((resolve) => {
@@ -889,7 +905,8 @@
     const offDrop = onEvent("files-dropped", (paths) => {
       lastPathDrop = Date.now()
       waitPathDrop?.(true)
-      openPaths(paths as string[])
+      if (toolboxOpen) toolbox?.addPaths(paths as string[])
+      else openPaths(paths as string[])
     })
     const offClose = onEvent("close-requested", () => {
       const dirty = tabs.filter((t) => t.hist.dirty)
@@ -1012,6 +1029,9 @@
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
     <span class="grow"></span>
+    <button class:on={toolboxOpen} onclick={() => (toolboxOpen ? (toolboxOpen = false) : openToolbox())} title="工具箱：合并、拆分等批量处理" data-testid="toolbox-btn"
+      >工具箱</button
+    >
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
   </header>
 
@@ -1020,7 +1040,24 @@
   {/if}
 
   <div class="body">
-    {#if tab}
+    {#if toolboxUsed}
+      <div class="tbwrap" class:hidden={!toolboxOpen}>
+        <Toolbox
+          bind:this={toolbox}
+          {engine}
+          {askPassword}
+          openFiles={tabs.filter((t) => t.path).map((t) => t.path)}
+          onopen={(p) => {
+            toolboxOpen = false
+            openPath(p)
+          }}
+          onclose={() => (toolboxOpen = false)}
+        />
+      </div>
+    {/if}
+    {#if toolboxOpen}
+      <!-- 工具箱占满主区域 -->
+    {:else if tab}
       {#if showSidebar}
         {#key tab.key}
           <Sidebar {engine} {tab} {pageOps} onjump={(p) => viewer?.scrollToPage(p)} />
@@ -1096,7 +1133,10 @@
       <div class="empty">
         <h1>PDFTool</h1>
         <p>打开 PDF，或者把文件拖到这个窗口里。</p>
-        <button class="primary" onclick={() => openPaths()}>打开 PDF</button>
+        <div class="empty-acts">
+          <button class="primary" onclick={() => openPaths()}>打开 PDF</button>
+          <button class="ghost" onclick={openToolbox} data-testid="empty-toolbox">工具箱（合并、拆分…）</button>
+        </div>
         {#if recent.length}
           <div class="recent">
             <h4>最近打开</h4>
@@ -1118,7 +1158,7 @@
     {#if warn}<span class="warn" data-testid="warn">⚠ {warn}</span>{/if}
     <span class="msg" data-testid="status-msg">{status}</span>
     {#if selection}<button class="copy" onclick={copySelection} data-testid="copy-btn">复制选中文字 (Ctrl+C)</button>{/if}
-    {#if tab}<span class="pos">第 {tab.page + 1} / {tab.bounds.length} 页 · {Math.round(tab.zoom * 100)}%</span>{/if}
+    {#if tab && !toolboxOpen}<span class="pos">第 {tab.page + 1} / {tab.bounds.length} 页 · {Math.round(tab.zoom * 100)}%</span>{/if}
   </footer>
 </div>
 
@@ -1520,6 +1560,18 @@
     color: var(--muted);
     background: var(--canvas);
     overflow: auto;
+  }
+  .empty-acts {
+    display: flex;
+    gap: 8px;
+  }
+  .tbwrap {
+    flex: 1;
+    display: flex;
+    min-width: 0;
+  }
+  .tbwrap.hidden {
+    display: none;
   }
   .empty h1 {
     color: var(--brand);

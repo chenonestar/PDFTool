@@ -93,6 +93,43 @@ func (s *Store) Save(path string, r io.Reader) (backup string, err error) {
 	return backup, nil
 }
 
+// WriteNew 写一个新文件，不覆盖已有文件：同名文件存在时依次改用"名称 (2).pdf"、"名称 (3).pdf"……
+// 返回实际写入的路径。用于工具箱、提取页面等生成新文件的场合。
+func (s *Store) WriteNew(path string, r io.Reader) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	ext := filepath.Ext(path)
+	stem := strings.TrimSuffix(path, ext)
+	for n := 1; n < 1000; n++ {
+		p := path
+		if n > 1 {
+			p = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+		}
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = io.Copy(f, r)
+		if err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			os.Remove(p)
+			return "", err
+		}
+		return p, nil
+	}
+	return "", fmt.Errorf("同名文件太多：%s", path)
+}
+
 func (s *Store) backup(path string) (string, error) {
 	base := filepath.Base(path)
 	ext := filepath.Ext(base)

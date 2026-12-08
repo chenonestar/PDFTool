@@ -96,6 +96,14 @@ func (a *App) SavePDFDialog(title, defaultName string) (string, error) {
 	return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{Title: title, DefaultFilename: defaultName, Filters: pdfFilter})
 }
 
+// PickFolderDialog 选择文件夹（工具箱的输出位置），返回空字符串表示取消。
+func (a *App) PickFolderDialog(title string) (string, error) {
+	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: title})
+}
+
+// RevealInFolder 在文件管理器中显示文件。
+func (a *App) RevealInFolder(path string) error { return revealInFolder(path) }
+
 // SaveImageDialog 导出图片的保存位置，返回空字符串表示取消。
 func (a *App) SaveImageDialog(defaultName string) (string, error) {
 	return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{

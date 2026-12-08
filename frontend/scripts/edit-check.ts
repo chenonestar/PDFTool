@@ -2,7 +2,8 @@
 import fs from "node:fs"
 import path from "node:path"
 import * as mupdf from "mupdf"
-import { EditorDoc } from "../src/engine/editor.ts"
+import { EditorDoc, flatOutline } from "../src/engine/editor.ts"
+import * as toolbox from "../src/engine/toolbox.ts"
 import { FontResolver, httpFontProvider } from "../src/engine/fonts.ts"
 
 const S = "../testdata/samples/"
@@ -316,6 +317,57 @@ console.log("== 裁剪页面")
   d2.ready()
   const b2 = d2.pageBounds(1)
   check(Math.round(b2[2] - b2[0]) === 180 && Math.round(b2[3] - b2[1]) === 180, "裁剪后保存，重新打开后一致")
+}
+
+console.log("== 工具箱：合并、拆分")
+{
+  const open = (name: string, pw = "") => {
+    const f = toolbox.openFile(fs.readFileSync(S + name))
+    return f.needsPassword ? toolbox.authFile(f.fid, pw)! : f
+  }
+  const a = open("01-通知-混合字体.pdf")
+  const b = open("07-大文件-600页.pdf")
+  const enc = toolbox.openFile(fs.readFileSync(S + "06-加密-密码1234.pdf"))
+  check(enc.needsPassword && toolbox.authFile(enc.fid, "错的") === null, "加密文件需要密码，错的密码不行")
+  const c = toolbox.authFile(enc.fid, "1234")!
+  check(c.pages >= 1 && b.bookmarks === 6, `输入密码后可用（${c.pages} 页）；600 页文件有 ${b.bookmarks} 个第一级书签`)
+  let t = Date.now()
+  const m = toolbox.merge(
+    [
+      { fid: a.fid, name: "01-通知.pdf" },
+      { fid: b.fid, name: "07-大文件.pdf" },
+      { fid: c.fid, name: "06-加密.pdf" },
+    ],
+    true,
+  )
+  const md = new mupdf.PDFDocument(m.bytes)
+  const mo = flatOutline(md)
+  const top = mo.filter((o) => o.depth === 0)
+  check(md.countPages() === a.pages + b.pages + c.pages && !md.needsPassword(), `合并 3 个文件：${md.countPages()} 页，${(m.bytes.length / 1024).toFixed(0)} KB，${Date.now() - t} ms；结果不加密`)
+  check(top.map((o) => o.title).join("|") === "01-通知|07-大文件|06-加密" && top[1].page === a.pages && top[2].page === a.pages + b.pages, `每个文件一个书签：${top.map((o) => `${o.title}→${o.page + 1}`).join("，")}`)
+  const ch2 = mo.find((o) => o.title.startsWith("第 2 章"))
+  check(ch2?.depth === 1 && ch2.page === a.pages + 100, `原书签放在文件书签下面，页码顺延（第 2 章 → 第 ${(ch2?.page ?? 0) + 1} 页）`)
+  const m2 = new mupdf.PDFDocument(toolbox.merge([{ fid: a.fid, name: "a" }, { fid: b.fid, name: "b" }], false).bytes)
+  check(flatOutline(m2).filter((o) => o.depth === 0).length === 6, "不加文件书签时保留原书签")
+  // 拆分
+  t = Date.now()
+  const r = toolbox.split(b.fid, { mode: "ranges", groups: [[0, 1, 2], [9], [99, 100, 101, 102], [590, 599, 650]] })
+  check(r.map((p) => `${p.label}:${p.pages}`).join(",") === "第1-3页:3,第10页:1,第100-103页:4,第591,600页:2", `按页码范围：${r.map((p) => p.label).join("、")}（超出的页忽略）`)
+  const p3 = new mupdf.PDFDocument(r[2].bytes)
+  const p3o = flatOutline(p3)
+  check(p3o.some((o) => o.title.startsWith("第 2 章") && o.page === 1 && o.depth === 0), "拆出的文件带上落在这些页上的书签")
+  const e = toolbox.split(b.fid, { mode: "every", n: 250 })
+  check(e.map((p) => p.pages).join(",") === "250,250,100" && e[2].label === "第501-600页", `每 250 页：${e.map((p) => p.label).join("、")}`)
+  const bm = toolbox.split(b.fid, { mode: "bookmarks" })
+  check(bm.length === 6 && bm[0].label.startsWith("第 1 章") && bm.every((p) => p.pages === 100), `按书签：${bm.length} 份，每份 100 页（${Date.now() - t} ms）`)
+  let err = ""
+  try {
+    toolbox.split(a.fid, { mode: "bookmarks" })
+  } catch (x) {
+    err = (x as Error).message
+  }
+  check(err.includes("没有书签"), "没有书签时提示")
+  for (const f of [a, b, c]) toolbox.closeFile(f.fid)
 }
 
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")

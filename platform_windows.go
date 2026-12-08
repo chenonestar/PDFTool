@@ -4,7 +4,9 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 
 	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
@@ -29,4 +31,12 @@ func fatal(title, msg string) {
 	t, _ := windows.UTF16PtrFromString(title)
 	m, _ := windows.UTF16PtrFromString(msg)
 	windows.MessageBox(0, m, t, windows.MB_OK|windows.MB_ICONERROR)
+}
+
+// revealInFolder 在资源管理器中打开文件所在文件夹并选中它。
+func revealInFolder(path string) error {
+	cmd := exec.Command("explorer.exe")
+	// explorer 的 /select 参数要求整体作为一个参数，路径里有空格时也要放在引号里
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `explorer.exe /select,"` + path + `"`}
+	return cmd.Start()
 }

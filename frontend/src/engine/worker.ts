@@ -1,6 +1,7 @@
 // PDF 引擎 Worker：所有 mupdf 操作都在这里执行，界面线程不卡。
 import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
+import * as toolbox from "./toolbox.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -183,6 +184,25 @@ const methods = {
   select(id: number, page: number, a: [number, number], b: [number, number]) {
     return get(id).select(page, a, b)
   },
+  // ---- 工具箱 ----
+  tbOpen(bytes: ArrayBuffer) {
+    return toolbox.openFile(new Uint8Array(bytes))
+  },
+  tbAuth(fid: number, password: string) {
+    return toolbox.authFile(fid, password)
+  },
+  tbClose(fid: number) {
+    toolbox.closeFile(fid)
+  },
+  tbParts(fid: number, plan: toolbox.SplitPlan) {
+    return toolbox.splitParts(fid, plan).map((p) => ({ label: p.label, pages: p.pages.length }))
+  },
+  tbMerge(list: { fid: number; name: string }[], fileBookmarks: boolean) {
+    return toolbox.merge(list, fileBookmarks)
+  },
+  tbSplit(fid: number, plan: toolbox.SplitPlan) {
+    return { parts: toolbox.split(fid, plan) }
+  },
   close(id: number) {
     docs.get(id)?.doc.destroy()
     docs.delete(id)
@@ -195,9 +215,10 @@ self.onmessage = async (e: MessageEvent) => {
   try {
     const result = await (methods[method] as (...a: unknown[]) => unknown)(...args)
     const transfer: Transferable[] = []
-    const r = result as { data?: Uint8ClampedArray; bytes?: Uint8Array } | undefined
+    const r = result as { data?: Uint8ClampedArray; bytes?: Uint8Array; parts?: { bytes: Uint8Array }[] } | undefined
     if (r?.data?.buffer) transfer.push(r.data.buffer as ArrayBuffer)
     if (r?.bytes?.buffer) transfer.push(r.bytes.buffer as ArrayBuffer)
+    for (const p of r?.parts ?? []) if (p.bytes?.buffer) transfer.push(p.bytes.buffer as ArrayBuffer)
     ;(self as unknown as Worker).postMessage({ seq, result }, transfer)
   } catch (err) {
     ;(self as unknown as Worker).postMessage({ seq, error: err instanceof Error ? err.message : String(err) })
