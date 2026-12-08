@@ -275,5 +275,48 @@ console.log("== 书签编辑")
   check(o2.length === 1 && o2[0].title === "从头建的书签" && o2[0].page === 9, "新建书签保存后重新打开一致")
 }
 
+console.log("== 裁剪页面")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "08-横向纵向混排.pdf"), fonts)
+  d.ready()
+  const sz = (i: number) => {
+    const b = d.pageBounds(i)
+    return [Math.round(b[2] - b[0]), Math.round(b[3] - b[1])]
+  }
+  const s0 = [sz(0), sz(1)]
+  // 第 1 页四周各留 50、60、70、80 磅的边距
+  const b = d.pageBounds(0)
+  d.cropPages([0], 0, [b[0] + 50, b[1] + 60, b[2] - 70, b[3] - 80])
+  check(sz(0)[0] === s0[0][0] - 120 && sz(0)[1] === s0[0][1] - 140 && sz(1).join() === s0[1].join(), `只裁本页：${s0[0].join("×")} → ${sz(0).join("×")}，第 2 页不变`)
+  // 裁剪后页面上的文字位置随之平移（左上角那行字离左边近了 50）
+  d.undo()
+  check(sz(0).join() === s0[0].join(), "撤销裁剪")
+  // 全部页面按同样的边距（第 2 页方向不同）
+  d.cropPages([0, 1], 0, [b[0] + 30, b[1] + 30, b[2] - 30, b[3] - 30])
+  check(sz(0)[0] === s0[0][0] - 60 && sz(1)[0] === s0[1][0] - 60 && sz(1)[1] === s0[1][1] - 60, `全部页面按同样边距：${sz(0).join("×")}、${sz(1).join("×")}`)
+  // 旋转过的页面也按显示方向裁
+  d.rotatePages([0], 90)
+  const r0 = sz(0)
+  const rb = d.pageBounds(0)
+  d.cropPages([0], 0, [rb[0] + 100, rb[1], rb[2], rb[3]])
+  check(sz(0)[0] === r0[0] - 100 && sz(0)[1] === r0[1], `旋转 90° 后裁掉左边 100：${r0.join("×")} → ${sz(0).join("×")}`)
+  // 恢复原始大小
+  d.cropPages([0, 1], 0, null)
+  check(sz(1).join() === s0[1].join(), "恢复原始大小")
+  // 太小的区域
+  let msg = ""
+  try {
+    d.cropPages([0], 0, [0, 0, 5, 5])
+  } catch (e) {
+    msg = (e as Error).message
+  }
+  check(msg.includes("太小"), "区域太小时提示")
+  d.cropPages([1], 1, [20, 20, 200, 200])
+  const d2 = new EditorDoc(d.save(), fonts)
+  d2.ready()
+  const b2 = d2.pageBounds(1)
+  check(Math.round(b2[2] - b2[0]) === 180 && Math.round(b2[3] - b2[1]) === 180, "裁剪后保存，重新打开后一致")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

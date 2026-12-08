@@ -1246,6 +1246,61 @@ export class EditorDoc {
     })
   }
 
+  /**
+   * 裁剪页面（设置 /CropBox，只改可见区域，不删除内容）。
+   * rect 为第 from 页上要保留的区域（页面显示坐标）；其他页按同样的上下左右页边距裁剪。
+   * rect 为 null 时恢复为原始大小（CropBox = MediaBox）。返回实际裁剪的页数和因页面太小跳过的页数。
+   */
+  cropPages(pages: number[], from: number, rect: Rect4 | null): { done: number; skipped: number } {
+    const list = this.pageList(pages)
+    let done = 0
+    let skipped = 0
+    const box = (o: mupdf.PDFObject): Rect4 | null => {
+      if (!o.isArray() || o.length < 4) return null
+      const v = [0, 1, 2, 3].map((i) => o.get(i).asNumber())
+      return [Math.min(v[0], v[2]), Math.min(v[1], v[3]), Math.max(v[0], v[2]), Math.max(v[1], v[3])]
+    }
+    const round = (r: Rect4) => r.map((v) => Math.round(v * 100) / 100)
+    let margins: number[] | null = null
+    if (rect) {
+      const b = this.pageBounds(from)
+      margins = [rect[0] - b[0], rect[1] - b[1], b[2] - rect[2], b[3] - rect[3]].map((v) => Math.max(0, v))
+    }
+    this.pageOp(rect ? "裁剪页面" : "恢复页面大小", () => {
+      for (const i of list) {
+        const page = this.doc.loadPage(i)
+        const obj = page.getObject()
+        const media = box(obj.getInheritable("MediaBox"))
+        if (!media) {
+          skipped++
+          continue
+        }
+        if (!margins) {
+          obj.put("CropBox", round(media))
+          done++
+          continue
+        }
+        const b = this.pageBounds(i)
+        const keep: Rect4 = [b[0] + margins[0], b[1] + margins[1], b[2] - margins[2], b[3] - margins[3]]
+        if (keep[2] - keep[0] < 10 || keep[3] - keep[1] < 10) {
+          skipped++
+          continue
+        }
+        // 显示坐标 → PDF 坐标，并限制在 MediaBox 内
+        const r = transformRect(keep, mupdf.Matrix.invert(page.getTransform()))
+        const c: Rect4 = [Math.max(r[0], media[0]), Math.max(r[1], media[1]), Math.min(r[2], media[2]), Math.min(r[3], media[3])]
+        if (c[2] - c[0] < 10 || c[3] - c[1] < 10) {
+          skipped++
+          continue
+        }
+        obj.put("CropBox", round(c))
+        done++
+      }
+      if (!done) throw new Error(rect ? "裁剪区域太小，或所选页面比这个区域小，没有页面被裁剪" : "没有可恢复的页面")
+    })
+    return { done, skipped }
+  }
+
   /** 把选中的页提取为一个新的 PDF 文件（不改当前文档） */
   extractPages(pages: number[]): Uint8Array {
     const list = this.pageList(pages)

@@ -21,8 +21,10 @@
     onadd: (page: number, box: NewBlock) => void
     imageOps: ImageOps
     onmark: (page: number, r: Rect4 | null, remove?: number) => void
+    crop?: { page: number; rect: Rect4 } | null
+    oncrop?: (page: number, r: Rect4) => void
   }
-  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -153,6 +155,8 @@
           {imageOps}
           marks={tab.marks[i] ?? []}
           {onmark}
+          crop={crop && crop.page === i ? crop.rect : null}
+          {oncrop}
           root={scroller}
         />
         {#if editing && editing.page === i && tab.rotate === 0}

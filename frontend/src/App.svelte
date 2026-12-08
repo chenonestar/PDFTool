@@ -163,6 +163,7 @@
   function activate(key: number) {
     if (key === activeKey) return
     editing = null
+    cropDraft = null
     selection = null
     fitAsk = null
     activeKey = key
@@ -415,8 +416,45 @@
     }
   }
 
+  // ---------- 裁剪 ----------
+
+  let cropDraft: { page: number; rect: Rect4 } | null = $state(null)
+  let cropScope: "page" | "all" | "range" = $state("page")
+  let cropRange = $state("")
+  const mmOf = (pt: number) => Math.round((pt / 72) * 25.4)
+
+  async function applyCrop(crop: boolean) {
+    const t = tab
+    if (!t || busy) return
+    const n = t.bounds.length
+    let pages: number[] | null
+    if (cropScope === "all") pages = t.bounds.map((_, i) => i)
+    else if (cropScope === "range") pages = parseRange(cropRange, n)
+    else pages = [cropDraft?.page ?? t.page]
+    if (!pages?.length) return say("", "页码范围写得不对，例如：1-3,5")
+    const from = cropDraft?.page ?? t.page
+    const rect = crop ? cropDraft?.rect ?? null : null
+    if (crop && !rect) return
+    busy = true
+    try {
+      const r = await engine.cropPages(t.docId, pages, from, rect)
+      await refreshDoc(t)
+      cropDraft = null
+      const what = pages.length === n && n > 1 ? "全部页面" : `第 ${rangeText(pages)} 页`
+      say(
+        crop ? `已裁剪${what}（共 ${r.done} 页）` : `已把${what}恢复为原始大小`,
+        r.skipped ? `${r.skipped} 页比裁剪区域小，没有裁剪` : "",
+      )
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
   function setTool(t: Tool) {
     tool = t
+    cropDraft = null
     imageSel = null
     editing = null
     selection = null
@@ -970,6 +1008,7 @@
       <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
       <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
       <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
+      <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
     <span class="grow"></span>
@@ -1002,6 +1041,11 @@
             onadd={addAt}
             {imageOps}
             {onmark}
+            crop={cropDraft}
+            oncrop={(page, rect) => {
+              cropDraft = { page, rect }
+              cropScope = cropScope === "range" ? "range" : "page"
+            }}
             onpick={(t) => (editing = t)}
             onapply={applyEdit}
             oncancel={() => {
@@ -1011,6 +1055,28 @@
             onselect={(s) => (selection = s)}
           />
         {/key}
+        {#if tool === "crop" && tab}
+          <div class="redact-bar cropbar" data-testid="crop-bar">
+            {#if cropDraft}
+              <span class="rb-count">保留 {mmOf(cropDraft.rect[2] - cropDraft.rect[0])} × {mmOf(cropDraft.rect[3] - cropDraft.rect[1])} 毫米（第 {cropDraft.page + 1} 页上拖出的区域）</span>
+            {:else}
+              <span class="rb-hint">在页面上拖出要保留的区域；其他页按同样的页边距裁剪</span>
+            {/if}
+            <span class="sep"></span>
+            <span>应用到</span>
+            <select bind:value={cropScope} data-testid="crop-scope">
+              <option value="page">{cropDraft ? `第 ${cropDraft.page + 1} 页` : "当前页"}</option>
+              <option value="all">全部页面</option>
+              <option value="range">指定页码</option>
+            </select>
+            {#if cropScope === "range"}
+              <input class="range" placeholder="如 1-3,5" bind:value={cropRange} data-testid="crop-range" />
+            {/if}
+            <button onclick={() => applyCrop(false)} disabled={busy} title="把所选页面恢复为原始大小（去掉裁剪）" data-testid="crop-reset">恢复原始大小</button>
+            <button onclick={() => (cropDraft = null)} disabled={!cropDraft}>清除框</button>
+            <button class="primary" onclick={() => applyCrop(true)} disabled={busy || !cropDraft} data-testid="crop-apply">裁剪</button>
+          </div>
+        {/if}
         {#if tool === "redact"}
           <div class="redact-bar" data-testid="redact-bar">
             <span class="rb-hint">在页面上拖出要涂黑的区域，点标记可取消</span>
@@ -1309,8 +1375,8 @@
     background: var(--panel);
     border-bottom: 1px solid var(--line);
     white-space: nowrap;
-    overflow-x: auto;
-    scrollbar-width: thin;
+    flex-wrap: wrap; /* 窗口窄时折成两行，按钮不被挤掉 */
+    row-gap: 4px;
   }
   .brand {
     font-weight: 700;
@@ -1361,6 +1427,7 @@
     padding: 2px 7px;
   }
   .seg {
+    flex: none;
     display: inline-flex;
     border: 1px solid var(--line);
     border-radius: 5px;
@@ -1500,6 +1567,12 @@
     padding: 2px 6px;
     border: 1px solid var(--line);
     border-radius: 4px;
+  }
+  .cropbar {
+    border-color: var(--line);
+  }
+  .redact-bar input.range {
+    width: 90px;
   }
   .rb-hint {
     color: var(--muted);

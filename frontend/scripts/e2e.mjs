@@ -625,6 +625,43 @@ console.log("== 书签编辑")
   await page.screenshot({ path: path.join(OUT, "11-书签编辑.png") })
 }
 
+console.log("== 裁剪页面")
+{
+  await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/08-横向纵向混排.pdf"))}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("tool-crop").click()
+  const p0 = await page.locator('[data-page="0"]').boundingBox()
+  const p1 = await page.locator('[data-page="1"]').boundingBox()
+  // 在第 1 页上拖出保留区域：四周各留出页面宽度的 10%
+  const m = p0.width * 0.1
+  await page.mouse.move(p0.x + m, p0.y + m)
+  await page.mouse.down()
+  await page.mouse.move(p0.x + p0.width - m, p0.y + p0.height - m, { steps: 6 })
+  await page.mouse.up()
+  await page.getByTestId("crop-box").waitFor()
+  check((await page.getByTestId("crop-bar").innerText()).includes("保留"), "拖出裁剪框后显示保留区域的大小")
+  await act(() => page.getByTestId("crop-apply").click(), /已裁剪第 1 页/)
+  await page.waitForTimeout(300)
+  const q0 = await page.locator('[data-page="0"]').boundingBox()
+  const q1 = await page.locator('[data-page="1"]').boundingBox()
+  // "适合宽度"会把裁小的页面放大，所以比较宽高比
+  const ratio = (b) => b.height / b.width
+  const want = (p0.height - 2 * m) / (p0.width - 2 * m)
+  check(Math.abs(ratio(q0) - want) < 0.02 && Math.abs(ratio(q1) - ratio(p1)) < 0.01, `只裁第 1 页：宽高比 ${ratio(p0).toFixed(3)} → ${ratio(q0).toFixed(3)}（应为 ${want.toFixed(3)}），第 2 页不变`)
+  // 全部页面恢复原始大小
+  await page.getByTestId("crop-scope").selectOption("all")
+  await act(() => page.getByTestId("crop-reset").click(), /已把全部页面恢复为原始大小/)
+  await page.waitForTimeout(300)
+  const r0 = await page.locator('[data-page="0"]').boundingBox()
+  check(Math.abs(ratio(r0) - ratio(p0)) < 0.01, "恢复原始大小")
+  await act(() => page.keyboard.press("Control+z"), /已撤销/)
+  await page.waitForTimeout(300)
+  const u0 = await page.locator('[data-page="0"]').boundingBox()
+  check(Math.abs(ratio(u0) - ratio(q0)) < 0.01, "撤销恢复操作，回到裁剪后的大小")
+  await page.screenshot({ path: path.join(OUT, "12-裁剪.png") })
+  await page.getByTestId("tool-select").click()
+}
+
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

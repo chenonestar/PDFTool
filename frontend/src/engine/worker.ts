@@ -161,6 +161,11 @@ const methods = {
     d.insertImages(at, files.map((b) => new Uint8Array(b)))
     return state(d)
   },
+  cropPages(id: number, pages: number[], from: number, rect: Rect4 | null) {
+    const d = get(id)
+    const r = d.cropPages(pages, from, rect)
+    return { ...r, ...state(d) }
+  },
   extractPages(id: number, pages: number[]) {
     return { bytes: get(id).extractPages(pages) }
   },
