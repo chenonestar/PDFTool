@@ -7,6 +7,8 @@
     getSettings,
     inWails,
     onEvent,
+    pickImage,
+    pickImageSavePath,
     pickPDFs,
     pickSavePath,
     readFile,
@@ -24,7 +26,7 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
-  import type { EditTarget, Fit, Selection, Tab } from "./lib/types"
+  import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -35,7 +37,12 @@
   let nextKey = 1
   const tab = $derived(tabs.find((t) => t.key === activeKey) ?? null)
 
-  let editMode = $state(false)
+  let tool: Tool = $state("select")
+  let fonts: FontChoice[] = $state([])
+  // 新增文字默认用宋体（没有时用第一个中文字体）
+  const defaultFace = $derived(
+    (fonts.find((f) => /^(宋体|SimSun)$/i.test(f.name) || /^SimSun$/i.test(f.family)) ?? fonts.find((f) => f.cjk) ?? fonts[0])?.id ?? "",
+  )
   let showSidebar = $state(true)
   let editing: EditTarget | null = $state(null)
   let selection: Selection | null = $state(null)
@@ -45,6 +52,7 @@
   let statusSeq = $state(0) // 每次更新状态栏都 +1，方便自动化测试等待
   let recent: string[] = $state([])
   let recentOpen = $state(false)
+  let viewOpen = $state(false)
   let searchOpen = $state(false)
   let viewer: Viewer | null = $state(null)
   let searchBar: SearchBar | null = $state(null)
@@ -52,7 +60,7 @@
   // 对话框
   let pw: { resolve: (v: string | null) => void; error: string; name: string } | null = $state(null)
   let pwValue = $state("")
-  let fitAsk: { text: string; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
+  let fitAsk: { rich: RichChar[]; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
   let closeAsk: { tabs: Tab[]; quit: boolean } | null = $state(null)
   let settingsOpen = $state(false)
   let settingsDraft: Settings | null = $state(null)
@@ -141,6 +149,7 @@
       scrollLeft: 0,
       outline: null,
       search: null,
+      marks: info.bounds.map(() => []),
     }
     tabs.push(t)
     activate(t.key)
@@ -215,7 +224,7 @@
       t.path = path
       t.name = baseName(path)
       recent = await addRecent(path)
-      say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
+      say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB；保存前的修改不能再撤销）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
       return true
     } catch (e) {
       say("", (e as Error).message)
@@ -231,7 +240,7 @@
     t.versions = t.versions.map((v, i) => (page === undefined || i === page ? v + 1 : v))
   }
 
-  async function applyEdit(text: string, mode: "check" | "compress" | "force" = "check") {
+  async function applyEdit(rich: RichChar[], mode: "check" | "compress" | "force" = "check") {
     const t = tab
     if (!t || !editing) return
     const target = editing
@@ -239,9 +248,11 @@
     busy = true
     try {
       const t0 = performance.now()
-      const r = await engine.edit(t.docId, target.page, target.para.id, text, mode)
+      const r = target.para
+        ? await engine.edit(t.docId, target.page, target.para.id, rich, mode)
+        : await engine.addText(t.docId, target.page, target.box!, rich)
       if (!r.report.applied) {
-        fitAsk = { text, lines: r.report.lines, oldLines: target.para.lines, extraLines: r.report.extraLines, compressScale: r.report.compressScale }
+        fitAsk = { rich, lines: r.report.lines, oldLines: target.para?.lines ?? 0, extraLines: r.report.extraLines, compressScale: r.report.compressScale }
         return
       }
       t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
@@ -250,7 +261,7 @@
       bump(t, target.page)
       const notes: string[] = []
       const rep = r.report
-      if (rep.overflow) notes.push(`本页下方空间不够，文字与下方内容重叠`)
+      if (rep.overflow) notes.push(target.para ? `本页下方空间不够，文字与下方内容重叠` : `新加的文字超出了页面底部`)
       if (rep.compressed < 1) notes.push(`本段字号和行距已缩小到 ${Math.round(rep.compressed * 100)}%`)
       if (rep.shrink < 1) notes.push(`单元格放不下，字号已缩小到 ${Math.round(rep.shrink * 100)}%`)
       if (rep.missingChars) notes.push(`系统字体中找不到「${rep.missingChars}」，已省略`)
@@ -259,12 +270,155 @@
       const sub = rep.fonts.filter((f) => f.substituted).map((f) => `${f.style.font} → ${f.face}`)
       if (sub.length) notes.push(`字体已替换：${sub.join("，")}`)
       const moved = rep.moved ? `，下方 ${rep.moved} 段内容已${rep.movedBy > 0 ? "下移" : "上移"}` : ""
-      say(`已修改（${Math.round(performance.now() - t0)} ms${moved}），字体：${[...new Set(rep.fonts.map((f) => f.face))].join("、")}`, notes.join("；"))
+      say(`${target.para ? (rich.length ? "已修改" : "已删除这段") : "已添加文字"}（${Math.round(performance.now() - t0)} ms${moved}）${rep.fonts.length ? "，字体：" : ""}${[...new Set(rep.fonts.map((f) => f.face))].join("、")}`, notes.join("；"))
     } catch (e) {
       say("", "修改失败：" + (e as Error).message)
     } finally {
       busy = false
     }
+  }
+
+  function addAt(page: number, box: NewBlock) {
+    if (!tab) return
+    selection = null
+    editing = { page, para: null, box, style: { font: "", size: 12, color: [0, 0, 0], bold: false, italic: false, serif: true }, styles: [] }
+  }
+
+  // ---------- 图片编辑 ----------
+
+  let imageSel: { page: number; id: number; signed: boolean } | null = $state(null)
+  // 对电子签章（已签名的签名域）做修改前的确认
+  let sigAsk: { label: string; go: () => void } | null = $state(null)
+  function guardSigned(label: string, go: () => void) {
+    if (imageSel?.signed) sigAsk = { label, go }
+    else go()
+  }
+
+  async function imageAction(
+    label: string,
+    page: number,
+    run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean; flattened?: boolean } | null>,
+  ) {
+    const t = tab
+    if (!t || busy) return
+    busy = true
+    try {
+      const h = await run(t)
+      if (h) {
+        t.hist = { canUndo: h.canUndo, canRedo: h.canRedo, dirty: h.dirty }
+        t.search = null
+        imageSel = null
+        bump(t, page)
+        say(label, h.flattened ? "这个批注本身移动不了，已把它连同外观画进页面内容（不再是批注）" : "")
+      }
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  const imageOps: ImageOps = {
+    get selected() {
+      return imageSel
+    },
+    get busy() {
+      return busy
+    },
+    select(page, id, info) {
+      imageSel = id === null ? null : { page, id, signed: !!info?.signed }
+    },
+    move(page, id, to: Rect4) {
+      guardSigned("移动或缩放", () => imageAction("已移动图片", page, (t) => engine.moveImage(t.docId, page, id, to)))
+    },
+    remove(page, id) {
+      guardSigned("删除", () => imageAction("已删除图片", page, (t) => engine.deleteImage(t.docId, page, id)))
+    },
+    replace(page, id) {
+      guardSigned("替换", () => imageAction("已替换图片", page, async (t) => {
+        const p = await pickImage()
+        if (!p) return null
+        const bytes = await readFile(p)
+        return engine.replaceImage(t.docId, page, id, bytes)
+      }))
+    },
+    async exportImage(page, id) {
+      const t = tab
+      if (!t) return
+      try {
+        const p = await pickImageSavePath(`${t.name.replace(/\.pdf$/i, "")}-第${page + 1}页-图片${id + 1}.png`)
+        if (!p) return
+        const r = await engine.exportImage(t.docId, page, id)
+        await saveFile(p, r.bytes)
+        say(`已导出图片到 ${p}`)
+      } catch (e) {
+        say("", "导出失败：" + (e as Error).message)
+      }
+    },
+  }
+
+  // ---------- 涂黑 ----------
+
+  let redactWord = $state("")
+  let redactAsk = $state(false)
+  const markCount = $derived(tab ? tab.marks.reduce((n, m) => n + m.length, 0) : 0)
+
+  function onmark(page: number, r: Rect4 | null, remove?: number) {
+    const t = tab
+    if (!t) return
+    if (r) t.marks[page] = [...t.marks[page], r]
+    else if (remove !== undefined) t.marks[page] = t.marks[page].filter((_, i) => i !== remove)
+  }
+
+  async function markWord() {
+    const t = tab
+    const q = redactWord.trim()
+    if (!t || !q) return
+    busy = true
+    let n = 0
+    try {
+      for (let i = 0; i < t.bounds.length; i++) {
+        const hits = await engine.search(t.docId, i, q)
+        if (!hits.length) continue
+        const key = (r: Rect4) => r.map((v) => v.toFixed(1)).join(",")
+        const have = new Set(t.marks[i].map(key))
+        const add = hits.flat().filter((r) => !have.has(key(r)))
+        if (add.length) t.marks[i] = [...t.marks[i], ...add]
+        n += hits.length
+      }
+      say(n ? `已标记「${q}」${n} 处` : `没有找到「${q}」`)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function applyRedact() {
+    const t = tab
+    redactAsk = false
+    if (!t || !markCount) return
+    busy = true
+    try {
+      const areas = t.marks.map((rects, page) => ({ page, rects })).filter((a) => a.rects.length)
+      const r = await engine.redact(t.docId, areas)
+      t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
+      for (const a of areas) bump(t, a.page)
+      t.marks = t.bounds.map(() => [])
+      t.search = null
+      say(`已涂黑 ${r.count} 处：区域内的文字、图片和线条已删除（保存前可以撤销）`)
+    } catch (e) {
+      say("", "涂黑失败：" + (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  function setTool(t: Tool) {
+    tool = t
+    imageSel = null
+    editing = null
+    selection = null
+    fitAsk = null
+    if (tab?.rotate && t !== "select") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
   }
 
   async function history(kind: "undo" | "redo") {
@@ -300,7 +454,7 @@
     editing = null
     selection = null
     tab.rotate = (tab.rotate + 90) % 360
-    if (tab.rotate) say("已旋转视图（只影响显示，不修改文件）", editMode ? "旋转视图下不能编辑文字，转回 0° 后可以编辑" : "")
+    if (tab.rotate) say("已旋转视图（只影响显示，不修改文件）", tool !== "select" ? "旋转视图下不能编辑，转回 0° 后可以编辑" : "")
   }
   function toggleSingle() {
     if (!tab) return
@@ -488,8 +642,11 @@
       goPage(tab.page + (k === "pagedown" ? 1 : -1))
     } else if (tab && (k === "home" || k === "end") && !mod) {
       goPage(k === "home" ? 0 : tab.bounds.length - 1)
+    } else if ((k === "delete" || k === "backspace") && imageSel && tool === "image") {
+      imageOps.remove(imageSel.page, imageSel.id)
     } else if (k === "escape") {
       if (selection) selection = null
+      else if (imageSel) imageSel = null
       else return
     } else return
     e.preventDefault()
@@ -534,12 +691,13 @@
     getSettings()
       .then((s) => {
         settings = s
-        editMode = s.editMode
+        tool = s.editMode ? "edit" : "select"
         showSidebar = s.sidebar
       })
       .catch(() => {})
       .finally(async () => {
         recent = await recentFiles()
+        engine.fontChoices().then((f) => (fonts = f))
         const q = new URLSearchParams(location.search).getAll("open")
         openPaths(q.length ? q : await startupFiles())
       })
@@ -606,7 +764,6 @@
     <button onclick={() => history("undo")} disabled={!tab?.hist.canUndo || busy} title="撤销 (Ctrl+Z)" data-testid="undo">撤销</button>
     <button onclick={() => history("redo")} disabled={!tab?.hist.canRedo || busy} title="重做 (Ctrl+Y)" data-testid="redo">重做</button>
     <span class="sep"></span>
-    <button class:on={showSidebar} onclick={() => (showSidebar = !showSidebar)} disabled={!tab} title="显示 / 隐藏左侧面板" data-testid="sidebar-btn">侧栏</button>
     <button onclick={() => stepZoom(-1)} disabled={!tab} title="缩小 (Ctrl+-)">−</button>
     <select
       class="zoom"
@@ -627,8 +784,18 @@
       {#each ZOOMS as z (z)}<option value={String(z)}>{z * 100}%</option>{/each}
     </select>
     <button onclick={() => stepZoom(1)} disabled={!tab} title="放大 (Ctrl+=)">+</button>
-    <button class:on={tab?.single} onclick={toggleSingle} disabled={!tab} title="单页 / 连续滚动" data-testid="single-btn">{tab?.single ? "单页" : "连续"}</button>
-    <button onclick={rotateView} disabled={!tab} title="旋转视图（不修改文件）" data-testid="rotate-btn">旋转{tab?.rotate ? ` ${tab.rotate}°` : ""}</button>
+    <div class="menu-wrap">
+      <button onclick={() => (viewOpen = !viewOpen)} disabled={!tab} title="侧栏、单页 / 连续、旋转视图" data-testid="view-btn">视图 ▾</button>
+      {#if viewOpen && tab}
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+        <div class="menu-bg" onclick={() => (viewOpen = false)}></div>
+        <div class="menu small" data-testid="view-menu">
+          <button class="mi" onclick={() => (showSidebar = !showSidebar)} data-testid="sidebar-btn"><span class="ck">{showSidebar ? "✓" : ""}</span>左侧面板</button>
+          <button class="mi" onclick={toggleSingle} data-testid="single-btn"><span class="ck">{tab.single ? "✓" : ""}</span>单页显示（不勾选为连续滚动）</button>
+          <button class="mi" onclick={rotateView} data-testid="rotate-btn"><span class="ck"></span>旋转视图 90°{tab.rotate ? `（当前 ${tab.rotate}°）` : ""}</button>
+        </div>
+      {/if}
+    </div>
     {#if tab}
       <span class="pager">
         <button onclick={() => goPage(tab.page - 1)} disabled={tab.page <= 0} title="上一页">‹</button>
@@ -650,18 +817,13 @@
       </span>
     {/if}
     <span class="sep"></span>
-    <label class="toggle" title="开启后，点击页面上的文字段落即可修改；关闭时拖动鼠标可以选取并复制文字">
-      <input
-        type="checkbox"
-        bind:checked={editMode}
-        onchange={() => {
-          editing = null
-          selection = null
-        }}
-        data-testid="edit-toggle"
-      />
-      编辑文字
-    </label>
+    <div class="seg" role="group" aria-label="模式">
+      <button class:on={tool === "select"} onclick={() => setTool("select")} title="选择：拖动鼠标选取文字，Ctrl+C 复制" data-testid="tool-select">选择</button>
+      <button class:on={tool === "edit"} onclick={() => setTool("edit")} title="编辑文字：点击段落修改文字和格式" data-testid="tool-edit">编辑文字</button>
+      <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
+      <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
+      <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
+    </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
     <span class="grow"></span>
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
@@ -684,10 +846,15 @@
             bind:this={viewer}
             {engine}
             {tab}
-            {editMode}
+            {tool}
             {editing}
             {busy}
             {selection}
+            {fonts}
+            {defaultFace}
+            onadd={addAt}
+            {imageOps}
+            {onmark}
             onpick={(t) => (editing = t)}
             onapply={applyEdit}
             oncancel={() => {
@@ -697,6 +864,17 @@
             onselect={(s) => (selection = s)}
           />
         {/key}
+        {#if tool === "redact"}
+          <div class="redact-bar" data-testid="redact-bar">
+            <span class="rb-hint">在页面上拖出要涂黑的区域，点标记可取消</span>
+            <input placeholder="按关键词标记" bind:value={redactWord} onkeydown={(e) => e.key === "Enter" && markWord()} data-testid="redact-word" />
+            <button onclick={markWord} disabled={busy || !redactWord.trim()} data-testid="redact-mark">标记全部</button>
+            <span class="sep"></span>
+            <span class="rb-count" data-testid="redact-count">已标记 {markCount} 处</span>
+            <button onclick={() => tab && (tab.marks = tab.bounds.map(() => []))} disabled={!markCount}>清除标记</button>
+            <button class="primary" onclick={() => (redactAsk = true)} disabled={busy || !markCount} data-testid="redact-apply">应用涂黑</button>
+          </div>
+        {/if}
         {#if searchOpen}
           <SearchBar bind:this={searchBar} search={tab.search} onsearch={runSearch} onstep={stepSearch} onclose={closeSearch} />
         {/if}
@@ -757,7 +935,7 @@
         <button class="choice" autofocus onclick={() => (fitAsk = null)} data-testid="fit-back">
           <b>返回修改</b><span>回到编辑框，删减一些文字</span>
         </button>
-        <button class="choice" disabled={!fitAsk.compressScale} onclick={() => applyEdit(fitAsk!.text, "compress")} data-testid="fit-compress">
+        <button class="choice" disabled={!fitAsk.compressScale} onclick={() => applyEdit(fitAsk!.rich, "compress")} data-testid="fit-compress">
           <b>压缩以适应</b>
           {#if fitAsk.compressScale}
             <span>本段字号和行距缩小到 {Math.round(fitAsk.compressScale * 100)}%，正好放下</span>
@@ -765,9 +943,48 @@
             <span>需要缩小到 85% 以下才放得下，效果太差，不提供</span>
           {/if}
         </button>
-        <button class="choice" onclick={() => applyEdit(fitAsk!.text, "force")} data-testid="fit-force">
+        <button class="choice" onclick={() => applyEdit(fitAsk!.rich, "force")} data-testid="fit-force">
           <b>仍然修改</b><span>照样写入，文字会与下方内容重叠</span>
         </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if sigAsk}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="sig-title" data-testid="sig-dialog">
+      <h3 id="sig-title">这是电子签章，确定要{sigAsk.label}吗？</h3>
+      <p>
+        这个红章是带数字签名的电子签章。{sigAsk.label}后，文件的<b>数字签名会失效</b>，用验章软件检查时会显示文件已被修改。如果只是看着不方便，可以不改它。
+      </p>
+      <div class="row">
+        <button class="ghost" onclick={() => (sigAsk = null)} data-testid="sig-cancel">取消</button>
+        <button
+          class="primary danger-bg"
+          onclick={() => {
+            const go = sigAsk!.go
+            sigAsk = null
+            go()
+          }}
+          data-testid="sig-confirm">仍然{sigAsk.label}</button
+        >
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if redactAsk}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="redact-title" data-testid="redact-dialog">
+      <h3 id="redact-title">确定涂黑 {markCount} 处？</h3>
+      <p>
+        涂黑会<b>真正删除</b>这些区域里的文字、图片内容和线条，并盖上黑框，不是只遮住。保存前可以用"撤销"恢复；<b>保存后无法恢复</b>，建议先"另存为"一份。
+      </p>
+      <div class="row">
+        <button class="ghost" onclick={() => (redactAsk = false)}>取消</button>
+        <!-- svelte-ignore a11y_autofocus -->
+        <button class="primary danger-bg" autofocus onclick={applyRedact} data-testid="redact-confirm">涂黑</button>
       </div>
     </div>
   </div>
@@ -889,7 +1106,7 @@
         </select>
       </div>
       <div class="field check">
-        <label><input type="checkbox" bind:checked={settingsDraft.editMode} /> 启动时开启"编辑文字"</label>
+        <label><input type="checkbox" bind:checked={settingsDraft.editMode} /> 启动时进入"编辑文字"模式（不勾选则是"选择"模式）</label>
       </div>
       <div class="field check">
         <label><input type="checkbox" bind:checked={settingsDraft.sidebar} /> 启动时显示左侧面板</label>
@@ -996,14 +1213,19 @@
   .pager button {
     padding: 2px 7px;
   }
-  .toggle {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 13px;
-    cursor: pointer;
-    user-select: none;
-    padding: 0 6px;
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    overflow: hidden;
+    margin: 0 4px;
+  }
+  .seg button {
+    border-radius: 0;
+    padding: 3px 10px;
+  }
+  .seg button + button {
+    border-left: 1px solid var(--line);
   }
   .menu-wrap {
     position: relative;
@@ -1106,6 +1328,45 @@
   .keys {
     font-size: 12px;
     margin-top: 22px;
+  }
+  .redact-bar {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 21;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--bg);
+    border: 1px solid #e8b4ad;
+    border-radius: 6px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .redact-bar input {
+    width: 130px;
+    font: inherit;
+    font-size: 13px;
+    padding: 2px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  .rb-hint {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .rb-count {
+    color: #b42318;
+    font-variant-numeric: tabular-nums;
+  }
+  .danger-bg {
+    background: #b42318;
+  }
+  .danger-bg:hover:not(:disabled) {
+    background: #8f1c13;
   }
   .statusbar {
     display: flex;

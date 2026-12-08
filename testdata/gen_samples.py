@@ -261,6 +261,75 @@ def landscape():
     c.save()
 
 
+def images():
+    """带图片的页面：一张 JPEG 照片风格的图、一张带透明背景的 PNG 图标，周围有文字"""
+    from PIL import Image, ImageDraw
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+    pdfmetrics.registerFont(TTFont("ZenHei3", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", subfontIndex=0))
+    photo = Image.new("RGB", (600, 400))
+    d = ImageDraw.Draw(photo)
+    for y in range(400):
+        d.line([(0, y), (600, y)], fill=(40 + y // 4, 120 + y // 8, 200 - y // 4))
+    d.ellipse((380, 60, 520, 200), fill=(250, 220, 80))
+    d.polygon([(0, 400), (200, 220), (420, 400)], fill=(40, 110, 60))
+    icon = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    d = ImageDraw.Draw(icon)
+    d.ellipse((10, 10, 190, 190), fill=(200, 40, 40, 255))
+    d.rectangle((85, 40, 115, 160), fill=(255, 255, 255, 255))
+    c = canvas.Canvas(os.path.join(OUT, "09-图片.pdf"), pagesize=A4)
+    c.setFont("ZenHei3", 18)
+    c.drawString(72, 780, "图片编辑测试")
+    c.setFont("ZenHei3", 11)
+    c.drawString(72, 750, "下面是一张风景图，右边是一个带透明背景的图标。")
+    c.drawImage(ImageReader(photo), 72, 480, width=300, height=200)
+    c.drawImage(ImageReader(icon), 420, 560, width=100, height=100, mask="auto")
+    c.drawString(72, 450, "图片下方的说明文字：移动、缩放、替换或删除图片时，这行字不应受影响。")
+    c.showPage()
+    c.save()
+
+
+def seals():
+    """红章样本：同一页上三种做法的红章，下面都压着日期——
+    ① 正文里带透明背景的图片 ② 图章批注 ③ 签名域外观（模拟电子签章）
+    ④ 屏幕批注（Screen，mupdf 不提供它的 getRect）。②③④ 由 gen_seal.mjs 加上。"""
+    from PIL import Image, ImageDraw, ImageFont
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+    n = 300
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    red = (220, 30, 30, 235)
+    d.ellipse((8, 8, n - 8, n - 8), outline=red, width=12)
+    star = [(150, 95), (163, 133), (203, 133), (171, 157), (183, 196), (150, 172), (117, 196), (129, 157), (97, 133), (137, 133)]
+    d.polygon(star, fill=red)
+    f = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 30)
+    d.text((150, 235), "测试专用章", font=f, fill=red, anchor="mm")
+    img.save(os.path.join(OUT, "seal.png"))
+    pdfmetrics.registerFont(TTFont("ZenHei4", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", subfontIndex=0))
+    c = canvas.Canvas(os.path.join(OUT, "10-红章.pdf"), pagesize=A4)
+    c.setFont("ZenHei4", 18)
+    c.drawString(72, 780, "关于红章测试的通知")
+    c.setFont("ZenHei4", 12)
+    c.drawString(72, 740, "本页有四个红章，分别用四种方式放进 PDF，①②③下面压着日期。")
+    for y, label in [(600, "① 正文图片"), (430, "② 图章批注"), (200, "③ 电子签章")]:
+        c.drawString(340, y + 20, "（盖章）")
+        c.drawString(340, y, "2026年12月4日")
+        c.drawString(72, y, label)
+    c.drawString(72, 330, "④ 屏幕批注")
+    c.drawImage(ImageReader(img), 330, 550, width=120, height=120, mask="auto")
+    c.showPage()
+    c.save()
+    import subprocess
+    subprocess.run(["node", os.path.join(HERE, "gen_seal.mjs"), OUT], check=True)
+
+
 def add_outline(path, pages):
     """给大文件加两级书签：每 100 页一章，每 20 页一节"""
     from pypdf import PdfReader, PdfWriter
@@ -281,7 +350,8 @@ def main():
         steps = [("01 混合字体", lambda: doc_report(tmp)), ("02 表格", lambda: doc_table(tmp)),
                  ("03 双栏", lambda: doc_columns(tmp)), ("04 扫描件", lambda: scan(tmp)),
                  ("05 表单", form), ("06 加密", encrypted), ("07 大文件", large),
-                 ("08 横向纵向混排", landscape)]
+                 ("08 横向纵向混排", landscape), ("09 图片", images),
+                 ("10 红章", seals)]
         for name, fn in steps:
             fn()
             print("ok", name)

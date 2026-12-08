@@ -7,6 +7,8 @@ interface WailsApp {
   SetTitle(t: string): Promise<void>
   SetDirty(d: boolean): Promise<void>
   ConfirmQuit(): Promise<void>
+  OpenImageDialog(): Promise<string>
+  SaveImageDialog(name: string): Promise<string>
 }
 interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
@@ -113,4 +115,18 @@ export async function copyText(text: string) {
     document.execCommand("copy")
     ta.remove()
   }
+}
+
+/** 选择一张图片文件（替换图片用） */
+export async function pickImage(): Promise<string | null> {
+  const w = wails()
+  if (w) return (await w.OpenImageDialog()) || null
+  return prompt("图片文件的完整路径（开发模式）")
+}
+
+/** 导出图片的保存位置 */
+export async function pickImageSavePath(defaultName: string): Promise<string | null> {
+  const w = wails()
+  if (w) return (await w.SaveImageDialog(defaultName)) || null
+  return prompt("导出到：输入完整路径（开发模式）", defaultName)
 }

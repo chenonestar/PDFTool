@@ -119,5 +119,42 @@ await run("06-加密-密码1234.pdf", [
   { id: 1, find: "现将有关事项通知如下", replace: "现将相关事项通知如下", note: "加密文件改字" },
 ], "1234")
 
+console.log("== 红章导出与屏幕批注移动")
+{
+  const file = S + "10-红章.pdf"
+  // 导出的 PNG 里，红章圆环上的像素应为红色、四角透明
+  const ringPixel = (bytes: Uint8Array) => {
+    const p = new mupdf.Image(bytes).toPixmap()
+    const n = p.getNumberOfComponents(), w = p.getWidth(), h = p.getHeight(), px = p.getPixels()
+    // 从左边往中间找第一个不透明像素（圆环外沿）
+    const y = h >> 1
+    for (let x = 0; x < w >> 1; x++) {
+      const i = (y * w + x) * n
+      if (n === 4 && px[i + 3] < 200) continue
+      return { rgb: [px[i], px[i + 1], px[i + 2]], corner: n === 4 ? px[3] : 255 }
+    }
+    return { rgb: [0, 0, 0], corner: 255 }
+  }
+  const d = new EditorDoc(fs.readFileSync(file), fonts)
+  d.ready()
+  for (const info of d.images(0)) {
+    const r = ringPixel(d.exportImage(0, info.id))
+    const red = r.rgb[0] > 150 && r.rgb[1] < 90 && r.rgb[2] < 90
+    check(red && r.corner === 0, `导出 ${info.kind}/${info.sub || "正文"}：圆环为红色 ${r.rgb}，四角透明 ${r.corner === 0}`)
+  }
+  // 屏幕批注（mupdf 不提供 getRect）可以移动
+  const scr = d.images(0).find((x) => x.sub === "Screen")!
+  const b = scr.bbox
+  const to: [number, number, number, number] = [b[0] + 40, b[1] + 30, b[2] + 40, b[3] + 30]
+  let moved = false
+  try {
+    d.moveImage(0, scr.id, to)
+    moved = d.images(0).some((x) => x.sub === "Screen" && x.bbox.every((v, i) => Math.abs(v - to[i]) < 1.5))
+  } catch (e) {
+    console.log("   ", (e as Error).message)
+  }
+  check(moved, "屏幕批注可以移动")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

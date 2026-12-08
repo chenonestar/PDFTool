@@ -128,9 +128,9 @@
 <header>
   <h1><span>PDFTool</span> 需求文档</h1>
   <div class="meta">
-    <div>版本：<b>v0.9</b></div>
+    <div>版本：<b>v1.0</b></div>
     <div>日期：<b>2026-11-25</b></div>
-    <div>状态：<b>阶段 1 已完成（Windows 10 实测通过）</b></div>
+    <div>状态：<b>阶段 2 开发完成，待 Windows 实测</b></div>
     <div>使用范围：<b>个人自用</b></div>
   </div>
 </header>
@@ -363,7 +363,7 @@
   <tr><td>自动备份</td><td>每个文件第一次覆盖保存前，把原文件备份到 <code>data/backup/</code>，命名为 <code>原文件名_yyyyMMdd-HHmmss.pdf</code>；备份保留天数可设置，默认 30 天</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>安全写入</td><td>先写临时文件，成功后再替换原文件，保存失败不会损坏原文件</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>另存为</td><td>保存为新文件</td><td><span class="tag p0">P0</span></td></tr>
-  <tr><td>撤销 / 重做</td><td>多步撤销和重做，覆盖所有编辑操作。基于 MuPDF journal 实现：每个用户操作包成一次 journal 操作，不自己记录逆操作</td><td><span class="tag p0">P0</span></td></tr>
+  <tr><td>撤销 / 重做</td><td>多步撤销和重做，覆盖所有编辑操作。基于 MuPDF journal 实现：每个用户操作包成一次 journal 操作，不自己记录逆操作。保存后撤销记录清空（MuPDF 保存后无法再撤销保存前的修改），之后的修改照常可撤销</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>未保存提醒</td><td>标签上标记未保存状态；关闭标签或退出程序时提醒</td><td><span class="tag p0">P0</span></td></tr>
 </table>
 
@@ -429,6 +429,7 @@
     <h4>正文编辑完善</h4>
     <p>段落编辑、缺字回退、文本块增删、文字格式、图片编辑、涂黑。</p>
     <p class="acc">验收：4.3 节的 P0 / P1 功能全部可用。</p>
+    <p>进度：已完成，待 Windows 实测。新增文本块（点一下或拖出框）、删除整段、选中文字改字体 / 字号 / 颜色 / 粗细、图片移动 / 缩放 / 替换 / 导出 / 删除、涂黑（框选或按关键词，真正删除），并补上了中英文间距和按阅读顺序复制。</p>
   </div>
 </div>
 <div class="phase">
@@ -557,10 +558,15 @@
       <li>阶段 1 实测通过；打印只保留 WebView2 打印预览，去掉 GDI 方式（实测纸质打印会丢失内容）（3.1、7 节）</li>
     </ul>
   </td></tr>
+  <tr><td class="nowrap">v1.0</td><td class="nowrap">2026-12-03</td><td>
+    <ul>
+      <li>阶段 2 开发完成：新增 / 删除文本块、选中文字改格式、图片编辑、涂黑；重排时保留中英文间距；选取复制按阅读顺序（7 节）</li>
+    </ul>
+  </td></tr>
 </table>
 
 <footer>
-  PDFTool 需求文档 v0.9 · 2026-12-03
+  PDFTool 需求文档 v1.0 · 2026-12-03
 </footer>
 
 </div>

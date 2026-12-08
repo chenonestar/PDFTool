@@ -24,7 +24,9 @@ export interface LayoutLine {
 
 export type Measure = (ch: string, style: number) => number
 
-const isSpace = (c: string) => c === " " || c === " " || c === "　" || c === "\t"
+/** 中英文之间的间隔占位符：只占宽度、不输出字符，行首行尾会被去掉 */
+export const SPACER = "\uE000"
+const isSpace = (c: string) => c === " " || c === "\u00a0" || c === "\u3000" || c === "\t" || c === SPACER
 // 西文"单词"字符：连续时不在中间断行
 const isWordChar = (c: string) => /[A-Za-z0-9À-ɏ'’\-_.,:;/%@#&+=*~^]/.test(c) && !NO_LINE_START.has(c) || /[A-Za-z0-9]/.test(c)
 

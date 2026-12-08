@@ -30,7 +30,9 @@ export function createEngine(): Engine {
               const s = ++seq
               pending.set(s, { resolve, reject })
               const transfer = args.filter((a): a is ArrayBuffer => a instanceof ArrayBuffer)
-              worker.postMessage({ seq: s, method, args }, transfer)
+              // 界面里的 $state 对象是代理，不能直接发给 Worker，先转成普通对象
+              const plain = args.map((a) => (a && typeof a === "object" && !(a instanceof ArrayBuffer) && !ArrayBuffer.isView(a) ? JSON.parse(JSON.stringify(a)) : a))
+              worker.postMessage({ seq: s, method, args: plain }, transfer)
             }),
         )
     },

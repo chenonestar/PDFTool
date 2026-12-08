@@ -1,6 +1,6 @@
-import type { CharStyle, EditReport, Rect4 } from "../engine/types.ts"
+import type { CharStyle, EditReport, NewBlock, Rect4, RichChar, RGB, StyleSpec } from "../engine/types.ts"
 import type { OutlineEntry } from "../engine/editor.ts"
-export type { CharStyle, EditReport, OutlineEntry, Rect4 }
+export type { CharStyle, EditReport, NewBlock, OutlineEntry, Rect4, RichChar, RGB, StyleSpec }
 
 export interface ParaView {
   id: number
@@ -13,14 +13,37 @@ export interface ParaView {
   pitch: number
   size: number
   style: number
+  textStyles: number[]
   lines: number
   cell: boolean
 }
 
+/** 编辑已有段落，或在 box 位置新增文本块（para 为 null） */
 export interface EditTarget {
   page: number
-  para: ParaView
+  para: ParaView | null
+  box?: NewBlock
   style: CharStyle
+  styles: CharStyle[] // 本页样式表
+}
+
+export interface FontChoice {
+  id: string
+  name: string
+  family: string
+  cjk: boolean
+}
+
+export type Tool = "select" | "edit" | "add" | "image" | "redact"
+
+export interface ImageView {
+  id: number
+  kind: "content" | "annot" | "widget"
+  signed: boolean
+  sub: string
+  bbox: Rect4
+  w: number
+  h: number
 }
 
 export interface SearchHit {
@@ -61,4 +84,16 @@ export interface Tab {
   scrollLeft: number
   outline: OutlineEntry[] | null
   search: SearchState | null
+  marks: Rect4[][] // 待涂黑的区域（按页）
+}
+
+/** 图片编辑的操作（由 App 实现，经 Viewer、Page 传给图片层） */
+export interface ImageOps {
+  selected: { page: number; id: number } | null
+  busy: boolean
+  select(page: number, id: number | null, info?: ImageView): void
+  move(page: number, id: number, to: Rect4): void
+  replace(page: number, id: number): void
+  exportImage(page: number, id: number): void
+  remove(page: number, id: number): void
 }

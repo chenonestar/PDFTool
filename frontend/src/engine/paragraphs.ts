@@ -311,7 +311,7 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
       right = Math.max(lim.right, l.bbox[2])
     }
   }
-  return { id, lines, bbox, text, textStyles, align, left, right, firstIndent, pitch, size, cell }
+  return { id, lines, bbox, text, textStyles, align, left, right, firstIndent, pitch, size, cell, autospace: measureAutospace(lines, size) }
 }
 
 function horizontalLimits(l: PLine, vectors: Rect4[], textLeft: number, textRight: number) {
@@ -327,4 +327,60 @@ function horizontalLimits(l: PLine, vectors: Rect4[], textLeft: number, textRigh
   const left = boundedL ? ruleL + 1 : Math.min(textLeft, l.bbox[0])
   const right = boundedR ? ruleR - 1 : Math.max(textRight, l.bbox[2])
   return { left, right, boundedL, boundedR }
+}
+
+const isCJK = (c: string) => /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(c)
+const isLatin = (c: string) => /[A-Za-z0-9]/.test(c)
+
+/**
+ * 测量原文中英文之间的额外间距：中文与英文 / 数字交界处的间距，减去中文之间的正常间距
+ * （两端对齐会给所有字加间距，要扣掉）。Word、LibreOffice 默认会在中英文之间加约 1/4 字宽。
+ */
+function measureAutospace(lines: PLine[], size: number): number {
+  const boundary: number[] = []
+  const normal: number[] = []
+  for (const l of lines) {
+    for (let i = 1; i < l.chars.length; i++) {
+      const a = l.chars[i - 1]
+      const b = l.chars[i]
+      const gap = b.bbox[0] - a.bbox[2]
+      if ((isCJK(a.c) && isLatin(b.c)) || (isLatin(a.c) && isCJK(b.c))) boundary.push(gap)
+      else if (isCJK(a.c) && isCJK(b.c)) normal.push(gap)
+    }
+  }
+  if (boundary.length < 1) return 0
+  const extra = median(boundary) - (normal.length ? median(normal) : 0)
+  return extra > size * 0.08 ? Math.min(extra, size * 0.4) : 0
+}
+
+/**
+ * 阅读顺序（XY 切分）：先按上下空白切成横条，横条里再按左右空白切开，递归进行。
+ * 两栏正文（两边都有多行段落、中间有完整的栏间空白）先按栏切开，左栏读完再读右栏；
+ * 表格这类单行段落按"一行一行"读。
+ */
+export function readingOrder(ps: Paragraph[]): Paragraph[] {
+  const gap = (set: Paragraph[], axis: 0 | 1) => {
+    const iv = set.map((p) => [p.bbox[axis], p.bbox[axis + 2]]).sort((x, y) => x[0] - y[0])
+    let end = iv[0][1]
+    let best: { at: number; size: number } | null = null
+    for (let i = 1; i < iv.length; i++) {
+      if (iv[i][0] > end + 0.5 && (!best || iv[i][0] - end > best.size)) best = { at: (end + iv[i][0]) / 2, size: iv[i][0] - end }
+      end = Math.max(end, iv[i][1])
+    }
+    return best
+  }
+  const cut = (set: Paragraph[]): Paragraph[] => {
+    if (set.length <= 1) return set
+    const v = gap(set, 0)
+    if (v) {
+      const left = set.filter((p) => p.bbox[2] <= v.at)
+      const right = set.filter((p) => p.bbox[0] >= v.at)
+      if (v.size >= 10 && left.some((p) => p.lines.length > 1) && right.some((p) => p.lines.length > 1)) return [...cut(left), ...cut(right)]
+    }
+    const h = gap(set, 1)
+    if (h) return [...cut(set.filter((p) => p.bbox[3] <= h.at)), ...cut(set.filter((p) => p.bbox[1] >= h.at))]
+    if (v) return [...cut(set.filter((p) => p.bbox[2] <= v.at)), ...cut(set.filter((p) => p.bbox[0] >= v.at))]
+    return [...set].sort((a, b) => a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0])
+  }
+  return cut(ps)
 }

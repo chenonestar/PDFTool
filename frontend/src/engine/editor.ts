@@ -1,9 +1,9 @@
 // 文档编辑核心：在 Worker 中运行，也可以在 Node 中直接测试。
 import * as mupdf from "mupdf"
 import { FontResolver } from "./fonts.ts"
-import { justifySpacing, layoutParagraph, type LayoutChar } from "./layout.ts"
-import { extractLines, groupParagraphs, STEXT_OPTIONS } from "./paragraphs.ts"
-import type { CharStyle, EditReport, FontFace, PageParagraphs, Paragraph, Rect4 } from "./types.ts"
+import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
+import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
+import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
   width: number
@@ -15,6 +15,7 @@ interface RunStyle {
   face: FontFace
   font: mupdf.Font
   size: number
+  baseSize: number // 缩小（单元格放不下、压缩以适应）之前的字号
   color: [number, number, number]
   synthBold: boolean
 }
@@ -35,8 +36,28 @@ export function mapStyles(oldText: string, oldStyles: number[], newText: string)
   return out
 }
 
+/**
+ * 两张同尺寸 RGBA 图（预乘）看起来是否明显不同：在任一张不透明的像素里，
+ * 超过 10% 的颜色或透明度相差较大，就算不同。
+ */
+export function looksDifferent(a: mupdf.Pixmap, b: mupdf.Pixmap): boolean {
+  const pa = a.getPixels()
+  const pb = b.getPixels()
+  const n = Math.min(pa.length, pb.length) / 4
+  let seen = 0
+  let diff = 0
+  for (let i = 0; i < n; i++) {
+    const k = i * 4
+    if (pa[k + 3] < 128 && pb[k + 3] < 128) continue
+    seen++
+    const d = Math.max(Math.abs(pa[k] - pb[k]), Math.abs(pa[k + 1] - pb[k + 1]), Math.abs(pa[k + 2] - pb[k + 2]), Math.abs(pa[k + 3] - pb[k + 3]))
+    if (d > 60) diff++
+  }
+  return seen > 0 && diff / seen > 0.1
+}
+
 export class EditorDoc {
-  readonly doc: mupdf.PDFDocument
+  doc: mupdf.PDFDocument
   private password = ""
   private paraCache = new Map<number, PageParagraphs>()
   private fontRefs = new Map<string, mupdf.PDFObject>()
@@ -133,33 +154,88 @@ export class EditorDoc {
     return { face, font: await this.fonts.load(face), synthBold, substituted: picked.substituted }
   }
 
-  /** 段落编辑：提取 → 只删文字 → 排版 → 写回。整个过程是一次可撤销操作。 */
+  /** 按"有效样式"（原样式 + 覆盖）解析字体；faceId 指定时直接用该系统字体 */
+  private async resolveEffective(style: CharStyle, faceId?: string) {
+    if (!faceId) return this.resolveRunStyle(style)
+    let face = this.fonts.byId(faceId)
+    if (!face) return this.resolveRunStyle(style)
+    let synthBold = false
+    if (style.bold && !face.bold) {
+      const b = this.fonts.boldOf(face)
+      if (b) face = b
+      else synthBold = true
+    }
+    return { face, font: await this.fonts.load(face), synthBold, substituted: false }
+  }
+
   /**
+   * 段落编辑：提取 → 只删文字 → 排版 → 写回。整个过程是一次可撤销操作。
+   * input 可以是纯文本（按前后缀比对沿用原样式），也可以是逐字带样式的内容。
    * mode：
    * - "check"：本页放得下就直接修改；放不下时不修改，返回 applied=false 和可选的处理方式
    * - "compress"：放不下时缩小本段字号和行距（最多到 85%）再写入
    * - "force"：放不下也照样写入（会与下方内容重叠）
    */
-  async editParagraph(pageIndex: number, paraId: number, newText: string, mode: EditMode = "force"): Promise<EditReport> {
+  async editParagraph(pageIndex: number, paraId: number, input: string | RichChar[], mode: EditMode = "force"): Promise<EditReport> {
     const { styles, paragraphs } = this.paragraphs(pageIndex)
     const para = paragraphs.find((p) => p.id === paraId)
     if (!para) throw new Error("段落不存在")
-    const chars = [...newText.replace(/\r\n?/g, "\n")]
-    const charStyles = mapStyles(para.text, para.textStyles, chars.join(""))
+    let rich: RichChar[]
+    if (typeof input === "string") {
+      const chars = [...input.replace(/\r\n?/g, "\n")]
+      const cs = mapStyles(para.text, para.textStyles, chars.join(""))
+      rich = chars.map((c, i) => ({ c, s: cs[i] }))
+    } else rich = input
+    return this.compose(pageIndex, para, styles, rich, mode, false)
+  }
 
-    // 1. 为每种原样式解析字体，并为缺字找回退字体
-    const base = new Map<number, Awaited<ReturnType<EditorDoc["resolveRunStyle"]>>>()
-    for (const si of new Set(charStyles)) base.set(si, await this.resolveRunStyle(styles[si]))
+  /** 在页面上新增一个文本块（左上角 x,y，宽 w）。每个字都要给出完整样式（字体、字号、颜色、粗细）。 */
+  async addTextBlock(pageIndex: number, box: NewBlock, input: RichChar[]): Promise<EditReport> {
+    const size = Math.max(...input.map((c) => c.ov?.size ?? 12), 1)
+    const baseline = box.y + size * 0.88
+    const line = { chars: [], bbox: [box.x, box.y, box.x + box.w, box.y + size * 1.2] as Rect4, baseline, size }
+    const para: Paragraph = {
+      id: -1,
+      lines: [line],
+      bbox: line.bbox,
+      text: "",
+      textStyles: [],
+      align: "left",
+      left: box.x,
+      right: box.x + box.w,
+      firstIndent: 0,
+      pitch: size * 1.5,
+      size,
+      cell: false,
+      autospace: 0,
+    }
+    const r = await this.compose(pageIndex, para, this.paragraphs(pageIndex).styles, input, "force", true)
+    if (r.lines * para.pitch + box.y > this.pageBounds(pageIndex)[3]) r.overflow = true
+    return r
+  }
+
+  private async compose(pageIndex: number, para: Paragraph, styles: CharStyle[], rich: RichChar[], mode: EditMode, isNew: boolean): Promise<EditReport> {
+    const chars = rich.map((r) => (r.c === "\r" ? "\n" : r.c))
+    const defaultStyle: CharStyle = styles[para.textStyles[0]] ?? { font: "", size: para.size || 12, color: [0, 0, 0], bold: false, italic: false, serif: true }
+
+    // 1. 每个字的有效样式 → 字体；缺字时找回退字体
+    const resolved = new Map<string, { style: CharStyle; r: Awaited<ReturnType<EditorDoc["resolveRunStyle"]>>; fallback: string }>()
     const runStyles: RunStyle[] = []
     const runIndex = new Map<string, number>()
-    const fallbackChars = new Map<number, string>()
     let missing = ""
     const layoutChars: LayoutChar[] = []
-    for (let i = 0; i < chars.length; i++) {
+    for (let i = 0; i < rich.length; i++) {
       const ch = chars[i]
-      const si = charStyles[i]
-      const st = styles[si]
-      let { face, font, synthBold } = base.get(si)!
+      const base = rich[i].s !== undefined && rich[i].s! >= 0 ? styles[rich[i].s!] : defaultStyle
+      const ov = rich[i].ov ?? {}
+      const st: CharStyle = { ...base, size: ov.size ?? base.size, color: ov.color ?? base.color, bold: ov.bold ?? base.bold }
+      const rkey = `${ov.face ?? ""}|${st.font}|${st.bold}|${st.size}|${st.color.join(",")}`
+      let entry = resolved.get(rkey)
+      if (!entry) {
+        entry = { style: st, r: await this.resolveEffective(st, ov.face), fallback: "" }
+        resolved.set(rkey, entry)
+      }
+      let { face, font, synthBold } = entry.r
       const cp = ch.codePointAt(0)!
       if (ch !== "\n" && font.encodeCharacter(cp) === 0) {
         let found = false
@@ -171,7 +247,7 @@ export class EditorDoc {
             face = f
             font = ff
             synthBold = st.bold && !f.bold
-            fallbackChars.set(si, (fallbackChars.get(si) ?? "") + ch)
+            entry.fallback += ch
             found = true
             break
           }
@@ -185,15 +261,27 @@ export class EditorDoc {
       let ri = runIndex.get(key)
       if (ri === undefined) {
         ri = runStyles.length
-        runStyles.push({ face, font, size: st.size, color: st.color, synthBold })
+        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold })
         runIndex.set(key, ri)
       }
       layoutChars.push({ ch, style: ri })
     }
 
+    // 原文中英文之间有额外间距时，重排后在交界处补上同样的间隔（占位符只占宽度、不输出字符）
+    if (para.autospace > 0) {
+      const cjk = (c: string) => /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(c)
+      const latin = (c: string) => /[A-Za-z0-9]/.test(c)
+      for (let i = layoutChars.length - 1; i > 0; i--) {
+        const a = layoutChars[i - 1].ch
+        const b = layoutChars[i].ch
+        if ((cjk(a) && latin(b)) || (latin(a) && cjk(b))) layoutChars.splice(i, 0, { ch: SPACER, style: layoutChars[i - 1].style })
+      }
+    }
+
     // 2. 排版
     const measure = (ch: string, ri: number) => {
       const rs = runStyles[ri]
+      if (ch === SPACER) return para.autospace * (rs.size / rs.baseSize)
       return rs.font.advanceGlyph(rs.font.encodeCharacter(ch.codePointAt(0)!)) * rs.size
     }
     const width = para.right - para.left
@@ -216,7 +304,7 @@ export class EditorDoc {
     const bottomOf = (bl: number[], sc: number) => bl[bl.length - 1] + descent * sc
     let scale = 1
     let baselines = lineBaselines(para, lines.length, 1)
-    let plan = para.cell ? null : this.planShift(pageIndex, para, empty ? null : bottomOf(baselines, 1))
+    let plan = para.cell || isNew ? null : this.planShift(pageIndex, para, empty ? null : bottomOf(baselines, 1))
     const fits = (pl: ShiftPlan | null) => !pl || pl.delta <= pl.room + 0.5
 
     if (!fits(plan)) {
@@ -256,11 +344,11 @@ export class EditorDoc {
     }
 
     // 3–4. 删除原文字并写回新文字（一次 journal 操作）
-    this.doc.beginOperation("编辑段落")
+    this.doc.beginOperation(isNew ? "添加文字" : "编辑段落")
     try {
       const move = plan && !plan.blocked && plan.members.length ? plan : null
       const form = move ? this.captureRegion(pageIndex, move.region) : null
-      this.redactParagraph(pageIndex, para, move?.region)
+      if (!isNew) this.redactParagraph(pageIndex, para, move?.region)
       if (!empty) this.writeLines(pageIndex, para, lines, runStyles, baselines)
       if (move && form) this.drawShifted(pageIndex, form, move.region, move.delta)
       this.doc.endOperation()
@@ -269,6 +357,7 @@ export class EditorDoc {
       throw e
     }
     this.paraCache.delete(pageIndex)
+    this.imageCache.delete(pageIndex)
     this.dropText(pageIndex)
 
     const moved = plan && !plan.blocked ? plan.members.length : 0
@@ -283,7 +372,7 @@ export class EditorDoc {
       moved,
       movedBy: moved ? plan!.delta : 0,
       shiftBlocked: plan?.blocked ?? "",
-      fonts: [...base.entries()].map(([si, r]) => ({ style: styles[si], face: r.face.fullZh || r.face.full || r.face.family, fallbackChars: fallbackChars.get(si) ?? "", substituted: r.substituted })),
+      fonts: [...resolved.values()].map((e) => ({ style: e.style, face: e.r.face.fullZh || e.r.face.full || e.r.face.family, fallbackChars: e.fallback, substituted: e.r.substituted })),
       synthBold: runStyles.some((r) => r.synthBold),
       missingChars: missing,
     }
@@ -500,9 +589,13 @@ export class EditorDoc {
       // 按样式分组输出
       let k = 0
       while (k < line.chars.length) {
+        if (line.chars[k].ch === SPACER) {
+          k++
+          continue
+        }
         const ri = line.chars[k].style
         let e = k
-        while (e < line.chars.length && line.chars[e].style === ri) e++
+        while (e < line.chars.length && line.chars[e].style === ri && line.chars[e].ch !== SPACER) e++
         const rs = runStyles[ri]
         const x = x0 + line.chars[k].x + k * spacing
         const m = mupdf.Matrix.concat([1, 0, 0, -1, x, baseline], inv)
@@ -535,17 +628,467 @@ export class EditorDoc {
     return this.doc.canRedo()
   }
   undo() {
+    if (!this.doc.canUndo()) return
     this.doc.undo()
     this.afterHistoryChange()
   }
   redo() {
+    if (!this.doc.canRedo()) return
     this.doc.redo()
     this.afterHistoryChange()
   }
   private afterHistoryChange() {
     this.paraCache.clear()
+    this.imageCache.clear()
     this.dropText()
     this.fontRefs.clear()
+  }
+
+  // ---- 图片编辑 ----
+
+  private imageCache = new Map<number, ImageInfo[]>()
+
+  /** 运行一个绘制过程，按顺序回调其中的图片；fn 返回 true 时停止 */
+  private runImages(run: (dev: mupdf.Device) => void, fn: (k: number, image: mupdf.Image, ctm: mupdf.Matrix) => boolean | void) {
+    let k = 0
+    let stop = false
+    const dev = new mupdf.Device({
+      fillImage(image, ctm) {
+        if (stop) return
+        if (fn(k++, image, ctm) === true) stop = true
+      },
+    })
+    try {
+      run(dev)
+    } finally {
+      dev.close()
+      dev.destroy()
+    }
+  }
+
+  /** 页面上的批注和表单控件（签名域等），按 kind 取 */
+  private annotList(page: mupdf.PDFPage, kind: "annot" | "widget"): mupdf.PDFAnnotation[] {
+    return kind === "annot" ? page.getAnnotations() : page.getWidgets()
+  }
+
+  /**
+   * 页面上的图片：正文里的、批注（如图章批注）外观里的、表单控件（如电子签章的签名域）外观里的。
+   * 公文的红章常常是批注或签名域，不在正文里，编辑时要改批注本身。
+   */
+  images(pageIndex: number): ImageInfo[] {
+    let list = this.imageCache.get(pageIndex)
+    if (list) return list
+    const out: ImageInfo[] = []
+    const page = this.doc.loadPage(pageIndex)
+    const add = (kind: ImageInfo["kind"], ref: number, signed: boolean, sub: string) => (k: number, image: mupdf.Image, ctm: mupdf.Matrix) => {
+      out.push({ id: out.length, kind, ref, local: k, signed, sub, bbox: transformRect([0, 0, 1, 1], ctm), w: image.getWidth(), h: image.getHeight() })
+    }
+    const subOf = (a: mupdf.PDFAnnotation) => {
+      const v = a.getObject().get("Subtype")
+      return v.isName() ? v.asName() : ""
+    }
+    this.runImages((dev) => page.runPageContents(dev, mupdf.Matrix.identity), add("content", -1, false, ""))
+    page.getAnnotations().forEach((a, ai) => this.runImages((dev) => a.run(dev, mupdf.Matrix.identity), add("annot", ai, false, subOf(a))))
+    page.getWidgets().forEach((w, wi) => {
+      const o = w.getObject()
+      const sig = w.getFieldType() === "signature"
+      const signed = sig && !o.get("V").isNull()
+      this.runImages((dev) => w.run(dev, mupdf.Matrix.identity), add("widget", wi, signed, sig ? "Sig" : subOf(w)))
+    })
+    this.imageCache.set(pageIndex, out)
+    return out
+  }
+
+  private imageInfo(pageIndex: number, id: number): ImageInfo {
+    const info = this.images(pageIndex).find((x) => x.id === id)
+    if (!info) throw new Error("图片不存在（页面可能已经改变）")
+    return info
+  }
+
+  private withImage<T>(pageIndex: number, id: number, fn: (image: mupdf.Image, ctm: mupdf.Matrix) => T): T {
+    const info = this.imageInfo(pageIndex, id)
+    const page = this.doc.loadPage(pageIndex)
+    const run =
+      info.kind === "content"
+        ? (dev: mupdf.Device) => page.runPageContents(dev, mupdf.Matrix.identity)
+        : (dev: mupdf.Device) => this.annotList(page, info.kind as "annot" | "widget")[info.ref].run(dev, mupdf.Matrix.identity)
+    let result: { v: T } | null = null
+    this.runImages(run, (k, image, ctm) => {
+      if (k !== info.local) return
+      result = { v: fn(image, ctm) }
+      return true
+    })
+    if (!result) throw new Error("图片不存在（页面可能已经改变）")
+    return (result as { v: T }).v
+  }
+
+  /** 删除图片所在的批注；签名域还要从表单字段列表里去掉 */
+  private deleteAnnotOf(pageIndex: number, info: ImageInfo) {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    if (info.kind === "widget") {
+      const num = annot.getObject().asIndirect()
+      const fields = this.doc.getTrailer().get("Root").get("AcroForm").get("Fields")
+      if (fields.isArray()) {
+        for (let i = fields.length - 1; i >= 0; i--) if (fields.get(i).asIndirect() === num) fields.delete(i)
+      }
+    }
+    page.deleteAnnotation(annot)
+  }
+
+  /**
+   * 移动 / 缩放批注：先直接改它在页面上的矩形（外观随之缩放，不重新生成外观），
+   * 再重新绘制检查图片是否真的到了新位置。有些批注改 /Rect 不起作用（例如外观由阅读器
+   * 按其他属性重新生成），这时把批注的整个外观按新位置画进正文，并删掉原批注。
+   */
+  private moveAnnotOf(pageIndex: number, info: ImageInfo, to: Rect4, forceFlatten = false): boolean {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    const b = info.bbox
+    const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
+    const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
+    const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
+    const inv = mupdf.Matrix.invert(page.getTransform())
+    const obj = annot.getObject()
+    const oldRect = obj.get("Rect")
+    if (!oldRect.isArray() || oldRect.length < 4) throw new Error("这个批注没有位置矩形（/Rect），无法移动")
+    const oldRectCopy = [0, 1, 2, 3].map((i) => oldRect.get(i).asNumber())
+    // 直接读 /Rect：mupdf 对部分批注类型（如 Screen 屏幕批注）的 getRect() 会报错
+    const r0: Rect4 = [Math.min(oldRectCopy[0], oldRectCopy[2]), Math.min(oldRectCopy[1], oldRectCopy[3]), Math.max(oldRectCopy[0], oldRectCopy[2]), Math.max(oldRectCopy[1], oldRectCopy[3])]
+    const newRect = transformRect(transformRect(transformRect(r0, page.getTransform()), t), inv)
+    if (!forceFlatten) {
+      obj.put("Rect", newRect.map((v) => Math.round(v * 1000) / 1000))
+      if (this.annotImageAt(pageIndex, info, to)) return false
+      // 改 /Rect 没有效果：恢复原值，改用"画进正文"
+      obj.put("Rect", oldRectCopy)
+    }
+    this.flattenAnnotTo(pageIndex, info, newRect)
+    return true
+  }
+
+  /** 重新绘制批注，看它里面的图片是否在目标位置（容差 1.5 磅） */
+  private annotImageAt(pageIndex: number, info: ImageInfo, to: Rect4): boolean {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    let ok = false
+    this.runImages(
+      (dev) => annot.run(dev, mupdf.Matrix.identity),
+      (k, _img, ctm) => {
+        if (k !== info.local) return
+        const r = transformRect([0, 0, 1, 1], ctm)
+        ok = r.every((v, i) => Math.abs(v - to[i]) < 1.5)
+        return true
+      },
+    )
+    return ok
+  }
+
+  /**
+   * 把批注的外观（/AP /N 的 Form）按新位置画进页面正文，然后删掉批注。
+   * 放置方式与阅读器绘制批注相同：外观 BBox 经过其 /Matrix 后，映射到新的矩形 rectPdf（PDF 坐标）。
+   */
+  private flattenAnnotTo(pageIndex: number, info: ImageInfo, rectPdf: Rect4) {
+    const page = this.doc.loadPage(pageIndex)
+    const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+    const obj = annot.getObject()
+    let ap = obj.get("AP").get("N")
+    if (!ap.isNull() && !ap.isStream()) ap = ap.get(obj.get("AS")) // 有多种状态的外观，取当前状态
+    if (ap.isNull() || !ap.isStream()) throw new Error("这个批注没有可用的外观，无法移动")
+    const bb = ap.get("BBox")
+    const box = [0, 1, 2, 3].map((i) => bb.get(i).asNumber())
+    const mm = ap.get("Matrix")
+    const m = mm.isArray() ? ([0, 1, 2, 3, 4, 5].map((i) => mm.get(i).asNumber()) as mupdf.Matrix) : mupdf.Matrix.identity
+    const tb = transformRect(box, m)
+    const sx = (rectPdf[2] - rectPdf[0]) / Math.max(tb[2] - tb[0], 1e-6)
+    const sy = (rectPdf[3] - rectPdf[1]) / Math.max(tb[3] - tb[1], 1e-6)
+    const cm: mupdf.Matrix = [sx, 0, 0, sy, rectPdf[0] - tb[0] * sx, rectPdf[1] - tb[1] * sy]
+    const pageObj = page.getObject()
+    const res = ownResources(this.doc, pageObj)
+    let xo = res.get("XObject")
+    if (xo.isNull()) {
+      xo = this.doc.newDictionary()
+      res.put("XObject", xo)
+    }
+    let i = 1
+    while (!xo.get("PTA" + i).isNull()) i++
+    xo.put("PTA" + i, ap)
+    const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(4).replace(/\.?0+$/, ""))
+    appendContent(this.doc, pageObj, `q ${cm.map(f).join(" ")} cm /PTA${i} Do Q\n`)
+    this.deleteAnnotOf(pageIndex, info)
+  }
+
+  /**
+   * 移动后自检：重新列出页面图片，确认同尺寸的图片到了目标位置、原位置不再有它。
+   * 不满足就抛错（外层会撤回这次操作），错误里带上批注的结构信息，便于排查。
+   */
+  private checkMoved(pageIndex: number, info: ImageInfo, to: Rect4, diag: string) {
+    this.imageCache.delete(pageIndex)
+    const list = this.images(pageIndex).filter((x) => x.w === info.w && x.h === info.h)
+    const near = (a: Rect4, b: Rect4, tol: number) => a.every((v, i) => Math.abs(v - b[i]) < tol)
+    const arrived = list.some((x) => near(x.bbox, to, 2))
+    const stayed = !near(info.bbox, to, 2) && list.some((x) => near(x.bbox, info.bbox, 2))
+    if (arrived && !stayed) return
+    const r = (b: Rect4) => "[" + b.map((v) => Math.round(v)).join(",") + "]"
+    const where = list.map((x) => `${x.kind}${r(x.bbox)}`).join(" ") || "无"
+    throw new Error(
+      `移动没有生效，已撤回（${arrived ? "新位置有了，但原位置还留着一份" : "新位置没有出现这张图"}）。诊断：${diag}；目标${r(to)}；移动后同尺寸图片：${where}`,
+    )
+  }
+
+  /** 批注的结构摘要（类型、标志、矩形、外观），用于移动失败时的诊断信息 */
+  private annotDiag(pageIndex: number, info: ImageInfo): string {
+    try {
+      const page = this.doc.loadPage(pageIndex)
+      const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+      const o = annot.getObject()
+      const num = (v: mupdf.PDFObject) => (v.isNumber() ? String(Math.round(v.asNumber() * 10) / 10) : v.toString())
+      const arr = (v: mupdf.PDFObject) => (v.isArray() ? "[" + Array.from({ length: v.length }, (_, i) => num(v.get(i))).join(",") + "]" : v.isNull() ? "无" : v.toString())
+      const parts = [
+        `${info.kind === "widget" ? "控件" : "批注"} ${o.get("Subtype").toString()}`,
+        `F=${o.get("F").isNull() ? "无" : o.get("F").asNumber()}`,
+        `Rect=${arr(o.get("Rect"))}`,
+        `页面旋转=${page.getObject().getInheritable("Rotate").isNull() ? 0 : page.getObject().getInheritable("Rotate").asNumber()}`,
+      ]
+      const ap = o.get("AP")
+      if (ap.isNull()) parts.push("无AP")
+      else {
+        const keys: string[] = []
+        ap.forEach((_v, k) => keys.push(String(k)))
+        parts.push(`AP键=${keys.join("/")}`)
+        let n = ap.get("N")
+        if (!n.isNull() && !n.isStream()) {
+          const st: string[] = []
+          n.forEach((_v, k) => st.push(String(k)))
+          parts.push(`N为状态字典(${st.join("/")}) AS=${o.get("AS").toString()}`)
+          n = n.get(o.get("AS"))
+        }
+        if (n.isStream()) parts.push(`BBox=${arr(n.get("BBox"))} Matrix=${arr(n.get("Matrix"))}`)
+      }
+      for (const k of ["IT", "Name", "Rotate", "Popup", "Parent", "OC"]) if (!o.get(k).isNull()) parts.push(`${k}=${o.get(k).isIndirect() ? "引用" : o.get(k).toString()}`)
+      return parts.join(" ")
+    } catch (e) {
+      return "读取批注结构失败：" + (e as Error).message
+    }
+  }
+
+  /** 测试用：强制走"画进正文"的移动方式 */
+  moveImageFlatten(pageIndex: number, id: number, to: Rect4) {
+    const info = this.imageInfo(pageIndex, id)
+    if (info.kind === "content") throw new Error("只用于批注")
+    this.imageOp(pageIndex, "移动图片", () => this.moveAnnotOf(pageIndex, info, to, true))
+  }
+
+  /**
+   * 导出图片为 PNG。
+   * ① PDF 里带透明背景的图片（如红章）颜色和透明度分开存：透明度在单独的遮罩（SMask）里，
+   *   透明处的颜色数据通常是黑色。所以把遮罩合成为 PNG 的透明通道，否则会变成黑底。
+   * ② 批注里的图片有时只是"形状"：外观先把它当软遮罩，再铺一层红色，图片本身是黑的。
+   *   这时按屏幕上看到的样子（只画这个批注，透明背景）导出，否则会导出黑色的章。
+   */
+  exportImage(pageIndex: number, id: number): Uint8Array {
+    const info = this.imageInfo(pageIndex, id)
+    const { raw, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ raw: this.imageRGBA(image), ctm }))
+    if (info.kind !== "content") {
+      const seen = this.renderAnnotImage(pageIndex, info, ctm, raw.getWidth(), raw.getHeight())
+      if (seen && looksDifferent(raw, seen)) return seen.asPNG().slice()
+    }
+    return raw.asPNG().slice()
+  }
+
+  /** 图片的像素：RGB + 透明通道（来自 SMask），预乘透明度（mupdf 的像素格式） */
+  private imageRGBA(image: mupdf.Image): mupdf.Pixmap {
+    let pix = image.toPixmap()
+    if (!pix.getColorSpace()?.isRGB()) pix = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, !!pix.getAlpha())
+    const w = pix.getWidth()
+    const h = pix.getHeight()
+    const src = pix.getPixels()
+    const sn = pix.getNumberOfComponents()
+    const mask = image.getMask()
+    if (!mask && sn === 4) return pix
+    let mp = mask?.toPixmap()
+    if (mp && mp.getNumberOfComponents() - mp.getAlpha() > 1) mp = mp.convertToColorSpace(mupdf.ColorSpace.DeviceGray)
+    const mw = mp?.getWidth() ?? 1
+    const mh = mp?.getHeight() ?? 1
+    const mn = mp?.getNumberOfComponents() ?? 1
+    const mpx = mp?.getPixels()
+    const out = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], true)
+    const dst = out.getPixels()
+    // 遮罩可能和图片尺寸不同：按比例取最近的点
+    for (let y = 0; y < h; y++) {
+      const my = Math.min(mh - 1, Math.floor((y * mh) / h))
+      for (let x = 0; x < w; x++) {
+        const mx = Math.min(mw - 1, Math.floor((x * mw) / w))
+        const si = (y * w + x) * sn
+        const di = (y * w + x) * 4
+        let a = mpx ? mpx[(my * mw + mx) * mn] : 255
+        if (sn === 4) a = Math.round((a * src[si + 3]) / 255)
+        const c = sn === 4 ? 255 / Math.max(src[si + 3], 1) : 1 // 原图已预乘时先还原
+        // asPNG 会把预乘的颜色还原，所以这里写入预乘后的值
+        dst[di] = Math.round(Math.min(255, src[si] * c) * a / 255)
+        dst[di + 1] = Math.round(Math.min(255, src[si + 1] * c) * a / 255)
+        dst[di + 2] = Math.round(Math.min(255, src[si + 2] * c) * a / 255)
+        dst[di + 3] = a
+      }
+    }
+    return out
+  }
+
+  /** 按屏幕上的样子画出批注里这张图所在的区域（只画这个批注，透明背景），尺寸与原图一致 */
+  private renderAnnotImage(pageIndex: number, info: ImageInfo, ctm: mupdf.Matrix, w: number, h: number): mupdf.Pixmap | null {
+    try {
+      const page = this.doc.loadPage(pageIndex)
+      const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+      // 页面坐标 → 图片的单位方块 → 像素
+      const m = mupdf.Matrix.concat(mupdf.Matrix.invert(ctm), mupdf.Matrix.scale(w, h))
+      const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], true)
+      pix.clear()
+      const dev = new mupdf.DrawDevice(mupdf.Matrix.identity, pix)
+      try {
+        annot.run(dev, m)
+        dev.close()
+      } finally {
+        dev.destroy()
+      }
+      return pix
+    } catch {
+      return null
+    }
+  }
+
+  /** 删除图片：只删图片的 redaction（文字和线条不动） */
+  private redactImage(pageIndex: number, bbox: Rect4) {
+    const page = this.doc.loadPage(pageIndex)
+    // 只覆盖图片中间部分，避免碰到相邻的图片
+    const ix = Math.min((bbox[2] - bbox[0]) * 0.2, 6)
+    const iy = Math.min((bbox[3] - bbox[1]) * 0.2, 6)
+    const r: Rect4 = [bbox[0] + ix, bbox[1] + iy, bbox[2] - ix, bbox[3] - iy]
+    const annot = page.createAnnotation("Redact")
+    annot.setRect(r as unknown as mupdf.Rect)
+    annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE)
+  }
+
+  /**
+   * 在页面上画一张图片。m 是"图片单位方块 → 页面坐标（y 向下）"的矩阵，采用 MuPDF 设备的约定：
+   * (0,0) 是图片左上角。PDF 解析图片时会自己再乘一次上下翻转 [1,0,0,-1,0,1]，所以写入前先抵消它。
+   */
+  private drawImage(pageIndex: number, ref: mupdf.PDFObject, m: mupdf.Matrix) {
+    const page = this.doc.loadPage(pageIndex)
+    const pageObj = page.getObject()
+    const res = ownResources(this.doc, pageObj)
+    let xo = res.get("XObject")
+    if (xo.isNull()) {
+      xo = this.doc.newDictionary()
+      res.put("XObject", xo)
+    }
+    let i = 1
+    while (!xo.get("PTI" + i).isNull()) i++
+    xo.put("PTI" + i, ref)
+    const pm = mupdf.Matrix.concat(mupdf.Matrix.concat([1, 0, 0, -1, 0, 1], m), mupdf.Matrix.invert(page.getTransform()))
+    const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(4).replace(/\.?0+$/, ""))
+    appendContent(this.doc, pageObj, `q ${pm.map(f).join(" ")} cm /PTI${i} Do Q\n`)
+  }
+
+  private imageOp<T>(pageIndex: number, name: string, fn: () => T): T {
+    this.doc.beginOperation(name)
+    try {
+      const r = fn()
+      this.doc.endOperation()
+      return r
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.paraCache.delete(pageIndex)
+      this.imageCache.delete(pageIndex)
+      this.dropText(pageIndex)
+    }
+  }
+
+  deleteImage(pageIndex: number, id: number) {
+    const info = this.imageInfo(pageIndex, id)
+    this.imageOp(pageIndex, "删除图片", () => {
+      if (info.kind === "content") this.redactImage(pageIndex, info.bbox)
+      else this.deleteAnnotOf(pageIndex, info)
+    })
+  }
+
+  /**
+   * 移动 / 缩放：正文图片保持原方向重画到新位置；批注里的图片直接移动批注。
+   * 返回 true 表示批注改为画进了正文（批注本身移动不了时）。
+   */
+  moveImage(pageIndex: number, id: number, to: Rect4): boolean {
+    const info = this.imageInfo(pageIndex, id)
+    const b = info.bbox
+    return this.imageOp(pageIndex, "移动图片", () => {
+      if (info.kind !== "content") {
+        const diag = this.annotDiag(pageIndex, info)
+        const flattened = this.moveAnnotOf(pageIndex, info, to)
+        this.checkMoved(pageIndex, info, to, diag + (flattened ? "；已尝试画进正文" : "；已改 /Rect"))
+        return flattened
+      }
+      const { ref, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ ref: this.doc.addImage(image), ctm }))
+      this.redactImage(pageIndex, b)
+      const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
+      const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
+      const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
+      this.drawImage(pageIndex, ref, mupdf.Matrix.concat(ctm, t))
+      return false
+    })
+  }
+
+  /** 替换：新图片按原位置等比缩放、居中放入正文（原来是批注的，删掉批注） */
+  replaceImage(pageIndex: number, id: number, bytes: Uint8Array) {
+    const info = this.imageInfo(pageIndex, id)
+    let img: mupdf.Image
+    try {
+      img = new mupdf.Image(bytes)
+    } catch {
+      throw new Error("无法读取这张图片（支持 PNG、JPEG 等常见格式）")
+    }
+    const b = info.bbox
+    this.imageOp(pageIndex, "替换图片", () => {
+      const ref = this.doc.addImage(img)
+      if (info.kind === "content") this.redactImage(pageIndex, b)
+      else this.deleteAnnotOf(pageIndex, info)
+      const bw = b[2] - b[0]
+      const bh = b[3] - b[1]
+      const k = Math.min(bw / img.getWidth(), bh / img.getHeight())
+      const w = img.getWidth() * k
+      const h = img.getHeight() * k
+      this.drawImage(pageIndex, ref, [w, 0, 0, h, b[0] + (bw - w) / 2, b[1] + (bh - h) / 2])
+    })
+  }
+
+  // ---- 涂黑（真正删除内容） ----
+
+  /**
+   * 涂黑：删除区域内的文字、图片像素和线条，并盖上黑框。所有页面作为一步操作，可撤销。
+   * 返回涂黑的区域数。
+   */
+  redact(areas: { page: number; rects: Rect4[] }[]): number {
+    let n = 0
+    this.doc.beginOperation("涂黑")
+    try {
+      for (const a of areas) {
+        if (!a.rects.length) continue
+        const page = this.doc.loadPage(a.page)
+        for (const r of a.rects) {
+          const annot = page.createAnnotation("Redact")
+          annot.setRect(r as unknown as mupdf.Rect)
+          n++
+        }
+        // 线条只删完全落在框里的（碰到就删会把整条表格线甚至整个表格框删掉），其余部分被黑框盖住
+        page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+        this.paraCache.delete(a.page)
+        this.imageCache.delete(a.page)
+        this.dropText(a.page)
+      }
+      this.doc.endOperation()
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    }
+    return n
   }
 
   // ---- 阅读功能：书签、搜索、选取文字 ----
@@ -606,10 +1149,59 @@ export class EditorDoc {
       .map((hit) => hit.map((q) => quadRect(q)))
   }
 
-  /** 拖动选取：从点 a 到点 b 之间的文字 */
+  /**
+   * 拖动选取：从点 a 到点 b 之间的文字。按版面的阅读顺序（而不是内容流的顺序）确定范围，
+   * 这样改过的段落（新文字写在内容流末尾）复制时也在正确的位置。
+   */
   select(i: number, a: [number, number], b: [number, number]): { rects: Rect4[]; text: string } {
-    const st = this.stext(i)
-    return { rects: st.highlight(a, b, 500).map((q) => quadRect(q)), text: st.copy(a, b) }
+    const order = readingOrder(this.paragraphs(i).paragraphs)
+    // 按阅读顺序展开成字，记下所在的行
+    const chars: { c: string; bbox: Rect4; line: number; para: number }[] = []
+    let lineNo = 0
+    order.forEach((p, pi) => {
+      for (const l of p.lines) {
+        for (const ch of l.chars) chars.push({ c: ch.c, bbox: ch.bbox, line: lineNo, para: pi })
+        lineNo++
+      }
+    })
+    if (!chars.length) return { rects: [], text: "" }
+    // 离点最近的字：先看点所在的行（纵向落在行内），再看左右距离
+    const nearest = (pt: [number, number]) => {
+      let best = 0
+      let bestD = Infinity
+      chars.forEach((c, k) => {
+        const dy = pt[1] < c.bbox[1] ? c.bbox[1] - pt[1] : pt[1] > c.bbox[3] ? pt[1] - c.bbox[3] : 0
+        const dx = pt[0] < c.bbox[0] ? c.bbox[0] - pt[0] : pt[0] > c.bbox[2] ? pt[0] - c.bbox[2] : 0
+        const d = dy * 4 + dx
+        if (d < bestD) {
+          bestD = d
+          best = k
+        }
+      })
+      // 点在字的右半边时，从下一个字算起（选取的是两字之间的位置）
+      const c = chars[best]
+      return pt[0] > (c.bbox[0] + c.bbox[2]) / 2 ? best + 1 : best
+    }
+    let s = nearest(a)
+    let e = nearest(b)
+    if (s > e) [s, e] = [e, s]
+    if (s === e) return { rects: [], text: "" }
+    const sel = chars.slice(s, e)
+    const rects: Rect4[] = []
+    let text = ""
+    sel.forEach((c, k) => {
+      const prev = sel[k - 1]
+      if (prev && prev.line !== c.line) text += "\n"
+      text += c.c
+      const r = rects[rects.length - 1]
+      if (prev && prev.line === c.line && r) {
+        r[0] = Math.min(r[0], c.bbox[0])
+        r[1] = Math.min(r[1], c.bbox[1])
+        r[2] = Math.max(r[2], c.bbox[2])
+        r[3] = Math.max(r[3], c.bbox[3])
+      } else rects.push([...c.bbox] as Rect4)
+    })
+    return { rects, text }
   }
 
   get dirty() {
@@ -625,12 +1217,35 @@ export class EditorDoc {
     const out = copy.saveToBuffer("garbage,compress").asUint8Array().slice()
     copy.destroy()
     tmp.destroy()
+    // 保存会让 MuPDF 的撤销记录失效（撤销保存前的修改不再起作用），所以用保存结果重新载入，
+    // 撤销记录从这里重新开始；之后的修改照常可以撤销
+    const fresh = new mupdf.PDFDocument(out)
+    if (fresh.needsPassword()) fresh.authenticatePassword(this.password)
+    fresh.enableJournal()
+    this.doc.destroy()
+    this.doc = fresh
     this.savedPosition = this.doc.getJournal().position
+    this.paraCache.clear()
+    this.imageCache.clear()
+    this.dropText()
+    this.fontRefs.clear()
     return out
   }
 }
 
 export type EditMode = "check" | "compress" | "force"
+
+export interface ImageInfo {
+  id: number
+  kind: "content" | "annot" | "widget" // 正文 / 批注外观 / 表单控件外观（如签名域）
+  ref: number // 批注或控件在页面上的序号（正文为 -1）
+  local: number // 在所属绘制过程里的图片序号
+  signed: boolean // 已签名的签名域（电子签章），改动会让数字签名失效
+  sub: string // 批注 / 控件的类型（Stamp、Screen、Widget 等；正文为空）
+  bbox: Rect4
+  w: number // 原图像素宽
+  h: number
+}
 
 export interface OutlineEntry {
   title: string

@@ -1,7 +1,7 @@
 // PDF 引擎 Worker：所有 mupdf 操作都在这里执行，界面线程不卡。
 import { EditorDoc, type EditMode } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
-import type { Rect4 } from "./types.ts"
+import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
 let nextId = 1
@@ -63,15 +63,25 @@ const methods = {
         pitch: p.pitch,
         size: p.size,
         style: p.textStyles[0] ?? 0,
+        textStyles: p.textStyles,
         lines: p.lines.length,
         cell: p.cell,
       })),
     }
   },
-  async edit(id: number, page: number, paraId: number, text: string, mode: EditMode = "check") {
+  async edit(id: number, page: number, paraId: number, input: string | RichChar[], mode: EditMode = "check") {
     const d = get(id)
-    const report = await d.editParagraph(page, paraId, text, mode)
+    const report = await d.editParagraph(page, paraId, input, mode)
     return { report, ...state(d) }
+  },
+  async addText(id: number, page: number, box: NewBlock, input: RichChar[]) {
+    const d = get(id)
+    const report = await d.addTextBlock(page, box, input)
+    return { report, ...state(d) }
+  },
+  /** 可选字体（给界面的字体下拉框） */
+  async fontChoices() {
+    return (await fonts()).choices().map((f) => ({ id: f.id, name: f.familyZh || f.family, family: f.family, cjk: f.cjk }))
   },
   undo(id: number) {
     const d = get(id)
@@ -87,6 +97,32 @@ const methods = {
     const d = get(id)
     const bytes = d.save()
     return { bytes, ...state(d) }
+  },
+  images(id: number, page: number) {
+    return get(id).images(page)
+  },
+  exportImage(id: number, page: number, imageId: number) {
+    return { bytes: get(id).exportImage(page, imageId) }
+  },
+  deleteImage(id: number, page: number, imageId: number) {
+    const d = get(id)
+    d.deleteImage(page, imageId)
+    return state(d)
+  },
+  moveImage(id: number, page: number, imageId: number, to: Rect4) {
+    const d = get(id)
+    const flattened = d.moveImage(page, imageId, to)
+    return { flattened, ...state(d) }
+  },
+  replaceImage(id: number, page: number, imageId: number, bytes: ArrayBuffer) {
+    const d = get(id)
+    d.replaceImage(page, imageId, new Uint8Array(bytes))
+    return state(d)
+  },
+  redact(id: number, areas: { page: number; rects: Rect4[] }[]) {
+    const d = get(id)
+    const n = d.redact(areas)
+    return { count: n, ...state(d) }
   },
   outline(id: number) {
     return get(id).outline()
