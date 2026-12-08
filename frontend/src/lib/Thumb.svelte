@@ -10,10 +10,13 @@
     bounds: Rect4
     version: number
     active: boolean
+    selected?: boolean
+    drop?: "before" | "after" | null // 拖动排序时的插入位置提示
     root: HTMLElement | null
-    onclick: () => void
+    onclick: (e: MouseEvent) => void
+    [k: string]: unknown // 其余属性（拖动、右键菜单等）直接加到按钮上
   }
-  let { engine, docId, index, bounds, version, active, root, onclick }: Props = $props()
+  let { engine, docId, index, bounds, version, active, selected = false, drop = null, root, onclick, ...rest }: Props = $props()
   const WIDTH = 120
   const scale = $derived(WIDTH / (bounds[2] - bounds[0]))
   const height = $derived((bounds[3] - bounds[1]) * scale)
@@ -41,13 +44,14 @@
   })
 </script>
 
-<button class="thumb" class:active bind:this={el} {onclick} data-thumb={index} title="第 {index + 1} 页">
+<button class="thumb" class:active class:selected class:drop-before={drop === "before"} class:drop-after={drop === "after"} bind:this={el} {onclick} {...rest} data-thumb={index} title="第 {index + 1} 页">
   <canvas bind:this={canvas} style="width:{WIDTH}px;height:{height}px"></canvas>
   <span>{index + 1}</span>
 </button>
 
 <style>
   .thumb {
+    position: relative;
     display: grid;
     justify-items: center;
     gap: 4px;
@@ -61,6 +65,25 @@
   }
   .thumb.active canvas {
     box-shadow: 0 0 0 2px var(--accent);
+  }
+  .thumb.selected {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  .thumb.drop-before::before,
+  .thumb.drop-after::after {
+    content: "";
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+  .thumb.drop-before::before {
+    top: -2px;
+  }
+  .thumb.drop-after::after {
+    bottom: -2px;
   }
   span {
     font-size: 12px;

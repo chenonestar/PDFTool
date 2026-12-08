@@ -97,3 +97,18 @@ export interface ImageOps {
   exportImage(page: number, id: number): void
   remove(page: number, id: number): void
 }
+
+/**
+ * 页面操作（由 App 实现，缩略图面板调用）。pages 为页序号（从 0 开始）。
+ * 返回操作后应选中的页（例如移动、插入后的新位置）；取消或失败时返回 null。
+ */
+export interface PageOps {
+  busy: boolean
+  remove(pages: number[]): Promise<number[] | null>
+  rotate(pages: number[], delta: number): Promise<number[] | null>
+  move(pages: number[], to: number): Promise<number[] | null>
+  insertBlank(at: number): Promise<number[] | null>
+  insertPDF(at: number): Promise<number[] | null>
+  insertImages(at: number): Promise<number[] | null>
+  extract(pages: number[]): Promise<number[] | null>
+}

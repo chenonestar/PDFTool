@@ -9,6 +9,9 @@ interface WailsApp {
   ConfirmQuit(): Promise<void>
   OpenImageDialog(): Promise<string>
   SaveImageDialog(name: string): Promise<string>
+  OpenImagesDialog(title: string): Promise<string[] | null>
+  PickPDFDialog(title: string): Promise<string>
+  SavePDFDialog(title: string, name: string): Promise<string>
 }
 interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
@@ -129,4 +132,26 @@ export async function pickImageSavePath(defaultName: string): Promise<string | n
   const w = wails()
   if (w) return (await w.SaveImageDialog(defaultName)) || null
   return prompt("导出到：输入完整路径（开发模式）", defaultName)
+}
+
+/** 选择多张图片（插入图片页） */
+export async function pickImages(title = "选择图片"): Promise<string[]> {
+  const w = wails()
+  if (w) return (await w.OpenImagesDialog(title)) ?? []
+  const p = prompt(`${title}：输入图片完整路径，多个用 | 分隔（开发模式）`)
+  return p ? p.split("|").map((x) => x.trim()).filter(Boolean) : []
+}
+
+/** 选择一个 PDF（插入页面） */
+export async function pickPDF(title = "选择 PDF"): Promise<string | null> {
+  const w = wails()
+  if (w) return (await w.PickPDFDialog(title)) || null
+  return prompt(`${title}：输入 PDF 完整路径（开发模式）`)
+}
+
+/** 新 PDF 的保存位置（提取页面等） */
+export async function pickPDFSavePath(title: string, defaultName: string): Promise<string | null> {
+  const w = wails()
+  if (w) return (await w.SavePDFDialog(title, defaultName)) || null
+  return prompt(`${title}：输入完整路径（开发模式）`, defaultName)
 }

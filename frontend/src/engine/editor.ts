@@ -1119,6 +1119,146 @@ export class EditorDoc {
     }
   }
 
+  // ---- 页面操作（都记入撤销记录） ----
+
+  private pageOp<T>(name: string, fn: () => T): T {
+    this.doc.beginOperation(name)
+    try {
+      const r = fn()
+      this.doc.endOperation()
+      return r
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.afterHistoryChange()
+    }
+  }
+
+  /** 去重、排序并检查页码 */
+  private pageList(pages: number[]): number[] {
+    const n = this.pageCount
+    const list = [...new Set(pages)].sort((a, b) => a - b)
+    if (!list.length) throw new Error("没有选中页面")
+    if (list.some((i) => !Number.isInteger(i) || i < 0 || i >= n)) throw new Error("页码超出范围")
+    return list
+  }
+
+  deletePages(pages: number[]) {
+    const list = this.pageList(pages)
+    if (list.length >= this.pageCount) throw new Error("不能删除全部页面，至少要留一页")
+    this.pageOp("删除页面", () => {
+      for (let k = list.length - 1; k >= 0; k--) this.doc.deletePage(list[k])
+    })
+  }
+
+  /** 旋转页面（改页面本身的 /Rotate，保存后生效）；delta 为 90 的倍数 */
+  rotatePages(pages: number[], delta: number) {
+    const list = this.pageList(pages)
+    this.pageOp("旋转页面", () => {
+      for (const i of list) {
+        const obj = this.doc.loadPage(i).getObject()
+        const cur = obj.getInheritable("Rotate")
+        const r = cur.isNumber() ? cur.asNumber() : 0
+        obj.put("Rotate", (((Math.round((r + delta) / 90) * 90) % 360) + 360) % 360)
+      }
+    })
+  }
+
+  /**
+   * 把选中的页移到 to 之前（to 为原来的页序号；等于页数表示移到最后），选中的页保持原来的先后顺序。
+   * 返回移动后它们的新位置（第一页的序号）；位置没变时返回 -1。
+   */
+  movePages(pages: number[], to: number): number {
+    const list = this.pageList(pages)
+    const n = this.pageCount
+    const sel = new Set(list)
+    const rest: number[] = []
+    for (let i = 0; i < n; i++) if (!sel.has(i)) rest.push(i)
+    const pos = rest.filter((i) => i < to).length
+    const order = [...rest.slice(0, pos), ...list, ...rest.slice(pos)]
+    if (order.every((v, i) => v === i)) return -1
+    this.pageOp("移动页面", () => this.doc.rearrangePages(order))
+    return pos
+  }
+
+  /** 在 at 位置插入空白页，大小为 size（宽、高，磅） */
+  insertBlank(at: number, size: [number, number], count = 1) {
+    at = Math.max(0, Math.min(this.pageCount, at))
+    this.pageOp("插入空白页", () => {
+      for (let k = 0; k < count; k++) this.doc.insertPage(at + k, this.doc.addPage([0, 0, size[0], size[1]], 0, {}, ""))
+    })
+  }
+
+  /** 插入另一个 PDF 的页面（pages 为空时插入全部）；返回插入的页数 */
+  insertPDF(at: number, bytes: Uint8Array, password = "", pages: number[] = []): number {
+    let src: mupdf.PDFDocument
+    try {
+      src = new mupdf.PDFDocument(bytes)
+    } catch {
+      throw new Error("无法读取这个 PDF 文件")
+    }
+    try {
+      if (src.needsPassword() && !src.authenticatePassword(password)) throw new Error(password ? "密码不正确" : "NEED_PASSWORD")
+      const total = src.countPages()
+      const list = pages.length ? pages.filter((i) => i >= 0 && i < total) : [...Array(total).keys()]
+      if (!list.length) throw new Error("没有可插入的页面")
+      at = Math.max(0, Math.min(this.pageCount, at))
+      this.pageOp("插入页面", () => {
+        const map = this.doc.newGraftMap() // 多页共用的字体、图片只复制一份
+        list.forEach((p, k) => map.graftPage(at + k, src, p))
+      })
+      return list.length
+    } finally {
+      src.destroy()
+    }
+  }
+
+  /**
+   * 把图片插入为新页面：每张图一页，A4 大小（方向随图片），图片居中、按比例缩到页面内，
+   * 不会放大到超过原始尺寸（按图片自带的分辨率，没有时按 96 dpi）。
+   */
+  insertImages(at: number, files: Uint8Array[]) {
+    const imgs = files.map((b, k) => {
+      try {
+        return new mupdf.Image(b)
+      } catch {
+        throw new Error(`第 ${k + 1} 张图片无法读取（支持 PNG、JPEG 等常见格式）`)
+      }
+    })
+    at = Math.max(0, Math.min(this.pageCount, at))
+    this.pageOp("插入图片页", () => {
+      imgs.forEach((img, k) => {
+        const iw = img.getWidth()
+        const ih = img.getHeight()
+        const dpi = (v: number) => (v > 1 ? v : 96)
+        const nw = (iw * 72) / dpi(img.getXResolution())
+        const nh = (ih * 72) / dpi(img.getYResolution())
+        const [pw, ph] = nw > nh ? [842, 595] : [595, 842]
+        const s = Math.min(1, pw / nw, ph / nh)
+        const w = nw * s
+        const h = nh * s
+        const f = (v: number) => (Math.round(v * 1000) / 1000).toString()
+        const ref = this.doc.addImage(img)
+        const obj = this.doc.addPage([0, 0, pw, ph], 0, { XObject: { Im0: ref } }, `q ${f(w)} 0 0 ${f(h)} ${f((pw - w) / 2)} ${f((ph - h) / 2)} cm /Im0 Do Q`)
+        this.doc.insertPage(at + k, obj)
+      })
+    })
+  }
+
+  /** 把选中的页提取为一个新的 PDF 文件（不改当前文档） */
+  extractPages(pages: number[]): Uint8Array {
+    const list = this.pageList(pages)
+    const out = new mupdf.PDFDocument()
+    try {
+      const map = out.newGraftMap()
+      for (const i of list) map.graftPage(-1, this.doc, i)
+      return out.saveToBuffer("garbage,compress").asUint8Array().slice()
+    } finally {
+      out.destroy()
+    }
+  }
+
   /** 书签目录，展开成带层级的列表 */
   outline(): OutlineEntry[] {
     const out: OutlineEntry[] = []

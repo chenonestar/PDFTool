@@ -156,5 +156,90 @@ console.log("== 红章导出与屏幕批注移动")
   check(moved, "屏幕批注可以移动")
 }
 
+console.log("== 页面操作")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+  d.ready()
+  const head = (i: number) => d.doc.loadPage(i).toStructuredText("").asText().split("\n")[0].trim()
+  const label = (i: number) => (head(i).match(/第 (\d+) 页/) ?? [])[1] ?? head(i)
+  const n0 = d.pageCount
+  // 删除
+  d.deletePages([1, 2, 5])
+  check(d.pageCount === n0 - 3 && label(1) === "4" && label(2) === "5" && label(3) === "7", `删除第 2、3、6 页：剩 ${d.pageCount} 页，第 2 页现在是原第 ${label(1)} 页`)
+  d.undo()
+  check(d.pageCount === n0 && label(1) === "2", "撤销删除")
+  let threw = false
+  try {
+    d.deletePages([...Array(n0).keys()])
+  } catch {
+    threw = true
+  }
+  check(threw && d.pageCount === n0, "不能删除全部页面")
+  // 旋转
+  const b0 = d.pageBounds(0)
+  d.rotatePages([0], 90)
+  const b1 = d.pageBounds(0)
+  check(Math.abs(b1[2] - (b0[3] - b0[1])) < 1 && Math.abs(b1[3] - (b0[2] - b0[0])) < 1, `旋转 90°：页面宽高互换（${Math.round(b0[2])}×${Math.round(b0[3])} → ${Math.round(b1[2])}×${Math.round(b1[3])}）`)
+  d.rotatePages([0], 270)
+  check(d.doc.loadPage(0).getObject().get("Rotate").asNumber() === 0, "再转 270° 回到 0°")
+  d.undo()
+  d.undo()
+  // 移动：把第 5、6 页移到第 2 页前面
+  const at = d.movePages([4, 5], 1)
+  check(at === 1 && label(0) === "1" && label(1) === "5" && label(2) === "6" && label(3) === "2", `移动第 5、6 页到第 2 页前：顺序 ${[0, 1, 2, 3].map(label).join(",")}`)
+  // 移到最后
+  d.movePages([0], d.pageCount)
+  check(label(d.pageCount - 1) === "1", "移到最后")
+  check(d.movePages([3], 3) === -1, "位置不变时不算一次操作")
+  d.undo()
+  d.undo()
+  check([0, 1, 2, 3].map(label).join(",") === "1,2,3,4", "撤销两次移动后恢复原顺序")
+  // 书签跟着页面走
+  const ch2 = () => d.outline().find((o) => o.title.startsWith("第 2 章"))
+  check(ch2()?.page === 100, `书签"${ch2()?.title}"指向第 ${(ch2()?.page ?? -2) + 1} 页`)
+  d.movePages([100], 0)
+  check(ch2()?.page === 0, "移动页面后书签仍指向同一页")
+  d.undo()
+  // 插入空白页
+  d.insertBlank(1, [300, 400], 2)
+  const bb = d.pageBounds(1)
+  check(d.pageCount === n0 + 2 && bb[2] === 300 && bb[3] === 400 && head(1) === "" && label(3) === "2", "插入 2 张 300×400 的空白页")
+  d.undo()
+  // 插入其他 PDF（含加密的）
+  const c = d.insertPDF(0, fs.readFileSync(S + "03-双栏.pdf"))
+  check(c >= 1 && d.pageCount === n0 + c && head(0).includes("双栏"), `插入其他 PDF 的 ${c} 页到最前面`)
+  d.undo()
+  let need = ""
+  try {
+    d.insertPDF(0, fs.readFileSync(S + "06-加密-密码1234.pdf"))
+  } catch (e) {
+    need = (e as Error).message
+  }
+  const c2 = d.insertPDF(0, fs.readFileSync(S + "06-加密-密码1234.pdf"), "1234")
+  check(need === "NEED_PASSWORD" && c2 >= 1 && d.pageCount === n0 + c2, "插入加密 PDF：先要求密码，给了密码后插入")
+  d.undo()
+  // 插入图片页
+  const img = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 1600, 900], false)
+  img.clear(200)
+  d.insertImages(2, [img.asPNG(), img.asJPEG(80, false)])
+  const ib = d.pageBounds(2)
+  const imgs = d.images(2)
+  check(d.pageCount === n0 + 2 && ib[2] === 842 && ib[3] === 595 && imgs.length === 1 && imgs[0].w === 1600, `插入 2 张图片页：横向 A4，图片 ${imgs[0]?.w}×${imgs[0]?.h}`)
+  d.undo()
+  check(d.pageCount === n0, "撤销插入图片页")
+  // 提取
+  const out = d.extractPages([0, 9, 99])
+  const x = new mupdf.PDFDocument(out)
+  const xl = [0, 1, 2].map((i) => (x.loadPage(i).toStructuredText("").asText().match(/第 (\d+) 页/) ?? [])[1])
+  check(x.countPages() === 3 && xl.join(",") === "1,10,100" && d.pageCount === n0, `提取第 1、10、100 页为新文件（${(out.length / 1024).toFixed(0)} KB），原文档不变`)
+  // 保存后重新打开
+  d.deletePages([0])
+  d.rotatePages([0], 180)
+  const saved = d.save()
+  const d2 = new EditorDoc(saved, fonts)
+  d2.ready()
+  check(d2.pageCount === n0 - 1 && d2.doc.loadPage(0).getObject().getInheritable("Rotate").asNumber() === 180, "删除、旋转后保存，重新打开后一致")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

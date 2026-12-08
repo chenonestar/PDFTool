@@ -81,6 +81,21 @@ func (a *App) OpenImageDialog() (string, error) {
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择图片", Filters: imageFilter})
 }
 
+// OpenImagesDialog 选择多张图片（插入图片页用）。
+func (a *App) OpenImagesDialog(title string) ([]string, error) {
+	return runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: imageFilter})
+}
+
+// PickPDFDialog 选择一个 PDF（插入其他 PDF 的页面用），返回空字符串表示取消。
+func (a *App) PickPDFDialog(title string) (string, error) {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: pdfFilter})
+}
+
+// SavePDFDialog 保存一个新的 PDF（提取页面、工具箱输出等），返回空字符串表示取消。
+func (a *App) SavePDFDialog(title, defaultName string) (string, error) {
+	return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{Title: title, DefaultFilename: defaultName, Filters: pdfFilter})
+}
+
 // SaveImageDialog 导出图片的保存位置，返回空字符串表示取消。
 func (a *App) SaveImageDialog(defaultName string) (string, error) {
 	return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{

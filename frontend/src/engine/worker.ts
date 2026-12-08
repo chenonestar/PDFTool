@@ -124,6 +124,46 @@ const methods = {
     const n = d.redact(areas)
     return { count: n, ...state(d) }
   },
+  deletePages(id: number, pages: number[]) {
+    const d = get(id)
+    d.deletePages(pages)
+    return state(d)
+  },
+  rotatePages(id: number, pages: number[], delta: number) {
+    const d = get(id)
+    d.rotatePages(pages, delta)
+    return state(d)
+  },
+  movePages(id: number, pages: number[], to: number) {
+    const d = get(id)
+    const at = d.movePages(pages, to)
+    return { at, ...state(d) }
+  },
+  insertBlank(id: number, at: number, size: [number, number], count = 1) {
+    const d = get(id)
+    d.insertBlank(at, size, count)
+    return state(d)
+  },
+  /** 插入另一个 PDF；需要密码而没给或密码不对时 needPassword 为 true */
+  insertPDF(id: number, at: number, bytes: ArrayBuffer, password = "") {
+    const d = get(id)
+    try {
+      const count = d.insertPDF(at, new Uint8Array(bytes), password)
+      return { count, needPassword: false, wrong: false, ...state(d) }
+    } catch (e) {
+      const m = (e as Error).message
+      if (m === "NEED_PASSWORD" || m === "密码不正确") return { count: 0, needPassword: true, wrong: m !== "NEED_PASSWORD", ...state(d) }
+      throw e
+    }
+  },
+  insertImages(id: number, at: number, files: ArrayBuffer[]) {
+    const d = get(id)
+    d.insertImages(at, files.map((b) => new Uint8Array(b)))
+    return state(d)
+  },
+  extractPages(id: number, pages: number[]) {
+    return { bytes: get(id).extractPages(pages) }
+  },
   outline(id: number) {
     return get(id).outline()
   },

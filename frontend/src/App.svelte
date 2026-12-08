@@ -8,7 +8,10 @@
     inWails,
     onEvent,
     pickImage,
+    pickImages,
     pickImageSavePath,
+    pickPDF,
+    pickPDFSavePath,
     pickPDFs,
     pickSavePath,
     readFile,
@@ -26,7 +29,7 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
-  import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
+  import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -427,9 +430,136 @@
     if (kind === "undo" ? !t.hist.canUndo : !t.hist.canRedo) return
     editing = null
     t.hist = kind === "undo" ? await engine.undo(t.docId) : await engine.redo(t.docId)
-    t.search = null
-    bump(t)
+    // 撤销的可能是页面操作（页数、页面大小、方向会变），重新读取页面信息
+    await refreshDoc(t)
     say(kind === "undo" ? "已撤销" : "已重做")
+  }
+
+  // ---------- 页面操作 ----------
+
+  let verSeq = 1_000_000 // 页面结构变化后给每页一个新的版本号，让页面和缩略图都重新绘制
+  /** 页面增删、重排、旋转后重新读取页数和页面大小 */
+  async function refreshDoc(t: Tab) {
+    const info = await engine.info(t.docId)
+    const same = info.bounds.length === t.bounds.length && info.bounds.every((b, i) => b.every((v, k) => v === t.bounds[i][k]))
+    t.hist = { canUndo: info.canUndo, canRedo: info.canRedo, dirty: info.dirty }
+    t.search = null
+    if (same) {
+      bump(t)
+      return
+    }
+    if (info.bounds.length !== t.bounds.length) t.marks = info.bounds.map(() => [])
+    t.bounds = info.bounds
+    t.versions = info.bounds.map(() => ++verSeq)
+    t.outline = null
+    t.page = Math.min(t.page, info.bounds.length - 1)
+    imageSel = null
+    selection = null
+  }
+
+  /** 页码列表写成"1-3、5"的样子（从 1 开始） */
+  function rangeText(pages: number[]): string {
+    const out: string[] = []
+    const list = [...pages].sort((a, b) => a - b)
+    for (let i = 0; i < list.length; ) {
+      let j = i
+      while (j + 1 < list.length && list[j + 1] === list[j] + 1) j++
+      out.push(i === j ? `${list[i] + 1}` : `${list[i] + 1}-${list[j] + 1}`)
+      i = j + 1
+    }
+    return out.join("、")
+  }
+
+  /** 执行一个页面操作：run 返回 [状态栏文字, 之后选中的页]，返回 null 表示取消 */
+  async function pageAction(run: (t: Tab) => Promise<[string, number[]] | null>): Promise<number[] | null> {
+    const t = tab
+    if (!t || busy) return null
+    editing = null
+    busy = true
+    try {
+      const r = await run(t)
+      if (!r) return null
+      await refreshDoc(t)
+      say(r[0])
+      return r[1]
+    } catch (e) {
+      say("", (e as Error).message)
+      return null
+    } finally {
+      busy = false
+    }
+  }
+
+  const range = (at: number, n: number) => Array.from({ length: n }, (_, k) => at + k)
+  const stem = (name: string) => name.replace(/\.pdf$/i, "")
+
+  const pageOps: PageOps = {
+    get busy() {
+      return busy
+    },
+    remove: (pages) =>
+      pageAction(async (t) => {
+        await engine.deletePages(t.docId, pages)
+        return [`已删除第 ${rangeText(pages)} 页`, [Math.max(0, Math.min(...pages) - 1)]]
+      }),
+    rotate: (pages, delta) =>
+      pageAction(async (t) => {
+        await engine.rotatePages(t.docId, pages, delta)
+        return [`已旋转第 ${rangeText(pages)} 页`, pages]
+      }),
+    move: (pages, to) =>
+      pageAction(async (t) => {
+        const r = await engine.movePages(t.docId, pages, to)
+        if (r.at < 0) return null
+        return [`已移动第 ${rangeText(pages)} 页`, range(r.at, pages.length)]
+      }),
+    insertBlank: (at) =>
+      pageAction(async (t) => {
+        // 空白页和前一页一样大（插在最前面时和第一页一样）
+        const b = t.bounds[Math.max(0, at - 1)]
+        await engine.insertBlank(t.docId, at, [b[2] - b[0], b[3] - b[1]])
+        return [`已在第 ${at} 页后插入空白页`, [at]]
+      }),
+    insertPDF: (at) =>
+      pageAction(async (t) => {
+        const path = await pickPDF("插入其他 PDF 的页面")
+        if (!path) return null
+        const bytes = await readFile(path)
+        let pw = ""
+        for (;;) {
+          const r = await engine.insertPDF(t.docId, at, bytes.slice(0), pw)
+          if (!r.needPassword) return [`已插入「${baseName(path)}」的 ${r.count} 页`, range(at, r.count)]
+          const p = await askPassword(baseName(path), r.wrong ? "密码不正确，请重试" : "")
+          if (p === null) return null
+          pw = p
+        }
+      }),
+    insertImages: (at) =>
+      pageAction(async (t) => {
+        const paths = await pickImages("插入图片页（可多选）")
+        if (!paths.length) return null
+        const files = await Promise.all(paths.map(readFile))
+        await engine.insertImages(t.docId, at, files)
+        return [`已插入 ${files.length} 张图片页`, range(at, files.length)]
+      }),
+    extract: async (pages) => {
+      const t = tab
+      if (!t || busy) return null
+      const path = await pickPDFSavePath("提取页面另存为", `${stem(t.name)}_第${rangeText(pages).replace(/、/g, ",")}页.pdf`)
+      if (!path) return null
+      busy = true
+      try {
+        const r = await engine.extractPages(t.docId, pages)
+        await saveFile(path, r.bytes)
+        say(`已把第 ${rangeText(pages)} 页提取到「${baseName(path)}」`)
+        return null
+      } catch (e) {
+        say("", (e as Error).message)
+        return null
+      } finally {
+        busy = false
+      }
+    },
   }
 
   // ---------- 浏览 ----------
@@ -837,7 +967,7 @@
     {#if tab}
       {#if showSidebar}
         {#key tab.key}
-          <Sidebar {engine} {tab} onjump={(p) => viewer?.scrollToPage(p)} />
+          <Sidebar {engine} {tab} {pageOps} onjump={(p) => viewer?.scrollToPage(p)} />
         {/key}
       {/if}
       <main class="main" {onwheel}>
