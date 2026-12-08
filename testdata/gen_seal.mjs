@@ -44,13 +44,30 @@ if (annots.isNull()) {
   pageObj.put("Annots", annots)
 }
 annots.push(widget)
-// 3. 屏幕批注（Screen）：有的公文把红章放在这种批注的外观里；mupdf 对它不提供 getRect
+// 3. 屏幕批注（Screen）：有的公文把红章放在这种批注的外观里；mupdf 对它不提供 getRect。
+//    外观的画法也特别：图片本身是黑色的，只当"形状"（软遮罩），再铺一层红色——导出时要按看到的样子。
+const sealPix = seal.toPixmap()
+const blackPix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, sealPix.getWidth(), sealPix.getHeight()], true)
+{
+  const src = sealPix.getPixels()
+  const dst = blackPix.getPixels()
+  const n = sealPix.getNumberOfComponents()
+  for (let i = 0, j = 0; j < dst.length; i += n, j += 4) dst[j + 3] = src[i + n - 1]
+}
+const blackImg = doc.addImage(new mupdf.Image(blackPix))
+const shape = doc.addStream("q 120 0 0 120 0 0 cm /Im0 Do Q", { Type: "XObject", Subtype: "Form", BBox: [0, 0, 120, 120], Group: { S: "Transparency" }, Resources: { XObject: { Im0: blackImg } } })
+const screenAp = doc.addStream("q /G0 gs 0.86 0.12 0.12 rg 0 0 120 120 re f Q", {
+  Type: "XObject",
+  Subtype: "Form",
+  BBox: [0, 0, 120, 120],
+  Resources: { ExtGState: { G0: { SMask: { S: "Alpha", G: shape } } } },
+})
 const screen = doc.addObject({
   Type: "Annot",
   Subtype: "Screen",
   F: 4,
-  Rect: [140, h - 470, 260, h - 350],
-  AP: { N: ap },
+  Rect: [150, h - 570, 270, h - 450],
+  AP: { N: screenAp },
   P: pageObj,
 })
 annots.push(screen)

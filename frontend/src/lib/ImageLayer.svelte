@@ -95,7 +95,12 @@
     )
   }
 
-  const kindLabel = (im: ImageView) => (im.kind === "widget" ? (im.signed ? "电子签章（已签名）" : "签名域 / 表单外观") : im.kind === "annot" ? "批注中的图片" : "正文图片")
+  const SUB: Record<string, string> = { Stamp: "图章批注", Screen: "屏幕批注", FreeText: "文本框批注", Ink: "手绘批注", FileAttachment: "附件批注", Square: "矩形批注", Widget: "表单控件" }
+  const kindLabel = (im: ImageView) => {
+    if (im.kind === "content") return "正文图片"
+    if (im.kind === "widget") return im.signed ? "电子签章（已签名）" : im.sub === "Sig" ? "签名域（未签名）" : "表单控件外观"
+    return `批注中的图片（${SUB[im.sub] ?? im.sub ?? "批注"}）`
+  }
   const mm = (pt: number) => Math.round((pt / 72) * 25.4)
 </script>
 

@@ -40,6 +40,7 @@ export interface ImageView {
   id: number
   kind: "content" | "annot" | "widget"
   signed: boolean
+  sub: string
   bbox: Rect4
   w: number
   h: number

@@ -36,6 +36,26 @@ export function mapStyles(oldText: string, oldStyles: number[], newText: string)
   return out
 }
 
+/**
+ * 两张同尺寸 RGBA 图（预乘）看起来是否明显不同：在任一张不透明的像素里，
+ * 超过 10% 的颜色或透明度相差较大，就算不同。
+ */
+export function looksDifferent(a: mupdf.Pixmap, b: mupdf.Pixmap): boolean {
+  const pa = a.getPixels()
+  const pb = b.getPixels()
+  const n = Math.min(pa.length, pb.length) / 4
+  let seen = 0
+  let diff = 0
+  for (let i = 0; i < n; i++) {
+    const k = i * 4
+    if (pa[k + 3] < 128 && pb[k + 3] < 128) continue
+    seen++
+    const d = Math.max(Math.abs(pa[k] - pb[k]), Math.abs(pa[k + 1] - pb[k + 1]), Math.abs(pa[k + 2] - pb[k + 2]), Math.abs(pa[k + 3] - pb[k + 3]))
+    if (d > 60) diff++
+  }
+  return seen > 0 && diff / seen > 0.1
+}
+
 export class EditorDoc {
   doc: mupdf.PDFDocument
   private password = ""
@@ -660,15 +680,20 @@ export class EditorDoc {
     if (list) return list
     const out: ImageInfo[] = []
     const page = this.doc.loadPage(pageIndex)
-    const add = (kind: ImageInfo["kind"], ref: number, signed: boolean) => (k: number, image: mupdf.Image, ctm: mupdf.Matrix) => {
-      out.push({ id: out.length, kind, ref, local: k, signed, bbox: transformRect([0, 0, 1, 1], ctm), w: image.getWidth(), h: image.getHeight() })
+    const add = (kind: ImageInfo["kind"], ref: number, signed: boolean, sub: string) => (k: number, image: mupdf.Image, ctm: mupdf.Matrix) => {
+      out.push({ id: out.length, kind, ref, local: k, signed, sub, bbox: transformRect([0, 0, 1, 1], ctm), w: image.getWidth(), h: image.getHeight() })
     }
-    this.runImages((dev) => page.runPageContents(dev, mupdf.Matrix.identity), add("content", -1, false))
-    page.getAnnotations().forEach((a, ai) => this.runImages((dev) => a.run(dev, mupdf.Matrix.identity), add("annot", ai, false)))
+    const subOf = (a: mupdf.PDFAnnotation) => {
+      const v = a.getObject().get("Subtype")
+      return v.isName() ? v.asName() : ""
+    }
+    this.runImages((dev) => page.runPageContents(dev, mupdf.Matrix.identity), add("content", -1, false, ""))
+    page.getAnnotations().forEach((a, ai) => this.runImages((dev) => a.run(dev, mupdf.Matrix.identity), add("annot", ai, false, subOf(a))))
     page.getWidgets().forEach((w, wi) => {
       const o = w.getObject()
-      const signed = w.getFieldType() === "signature" && !o.get("V").isNull()
-      this.runImages((dev) => w.run(dev, mupdf.Matrix.identity), add("widget", wi, signed))
+      const sig = w.getFieldType() === "signature"
+      const signed = sig && !o.get("V").isNull()
+      this.runImages((dev) => w.run(dev, mupdf.Matrix.identity), add("widget", wi, signed, sig ? "Sig" : subOf(w)))
     })
     this.imageCache.set(pageIndex, out)
     return out
@@ -853,47 +878,81 @@ export class EditorDoc {
     this.imageOp(pageIndex, "移动图片", () => this.moveAnnotOf(pageIndex, info, to, true))
   }
 
-  /** 导出图片为 PNG */
   /**
-   * 导出图片为 PNG。PDF 里带透明背景的图片（如红章）颜色和透明度分开存：透明度在单独的
-   * 遮罩（SMask）里，透明处的颜色数据通常是黑色。所以导出时把遮罩合成为 PNG 的透明通道，
-   * 否则会变成黑底。
+   * 导出图片为 PNG。
+   * ① PDF 里带透明背景的图片（如红章）颜色和透明度分开存：透明度在单独的遮罩（SMask）里，
+   *   透明处的颜色数据通常是黑色。所以把遮罩合成为 PNG 的透明通道，否则会变成黑底。
+   * ② 批注里的图片有时只是"形状"：外观先把它当软遮罩，再铺一层红色，图片本身是黑的。
+   *   这时按屏幕上看到的样子（只画这个批注，透明背景）导出，否则会导出黑色的章。
    */
   exportImage(pageIndex: number, id: number): Uint8Array {
-    return this.withImage(pageIndex, id, (image) => {
-      let pix = image.toPixmap()
-      if (!pix.getColorSpace()?.isRGB()) pix = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, !!pix.getAlpha())
-      const mask = image.getMask()
-      if (!mask) return pix.asPNG().slice()
-      const w = pix.getWidth()
-      const h = pix.getHeight()
-      let mp = mask.toPixmap()
-      if (mp.getNumberOfComponents() - mp.getAlpha() > 1) mp = mp.convertToColorSpace(mupdf.ColorSpace.DeviceGray)
-      const mw = mp.getWidth()
-      const mh = mp.getHeight()
-      const mn = mp.getNumberOfComponents()
-      const mpx = mp.getPixels()
-      const src = pix.getPixels()
-      const sn = pix.getNumberOfComponents()
-      const out = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], true)
-      const dst = out.getPixels()
-      // 遮罩可能和图片尺寸不同：按比例取最近的点
-      for (let y = 0; y < h; y++) {
-        const my = Math.min(mh - 1, Math.floor((y * mh) / h))
-        for (let x = 0; x < w; x++) {
-          const mx = Math.min(mw - 1, Math.floor((x * mw) / w))
-          const si = (y * w + x) * sn
-          const di = (y * w + x) * 4
-          const a = mpx[(my * mw + mx) * mn]
-          // asPNG 按未预乘处理；这里写入未预乘的颜色和透明度
-          dst[di] = src[si]
-          dst[di + 1] = src[si + 1]
-          dst[di + 2] = src[si + 2]
-          dst[di + 3] = a
-        }
+    const info = this.imageInfo(pageIndex, id)
+    const { raw, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ raw: this.imageRGBA(image), ctm }))
+    if (info.kind !== "content") {
+      const seen = this.renderAnnotImage(pageIndex, info, ctm, raw.getWidth(), raw.getHeight())
+      if (seen && looksDifferent(raw, seen)) return seen.asPNG().slice()
+    }
+    return raw.asPNG().slice()
+  }
+
+  /** 图片的像素：RGB + 透明通道（来自 SMask），预乘透明度（mupdf 的像素格式） */
+  private imageRGBA(image: mupdf.Image): mupdf.Pixmap {
+    let pix = image.toPixmap()
+    if (!pix.getColorSpace()?.isRGB()) pix = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, !!pix.getAlpha())
+    const w = pix.getWidth()
+    const h = pix.getHeight()
+    const src = pix.getPixels()
+    const sn = pix.getNumberOfComponents()
+    const mask = image.getMask()
+    if (!mask && sn === 4) return pix
+    let mp = mask?.toPixmap()
+    if (mp && mp.getNumberOfComponents() - mp.getAlpha() > 1) mp = mp.convertToColorSpace(mupdf.ColorSpace.DeviceGray)
+    const mw = mp?.getWidth() ?? 1
+    const mh = mp?.getHeight() ?? 1
+    const mn = mp?.getNumberOfComponents() ?? 1
+    const mpx = mp?.getPixels()
+    const out = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], true)
+    const dst = out.getPixels()
+    // 遮罩可能和图片尺寸不同：按比例取最近的点
+    for (let y = 0; y < h; y++) {
+      const my = Math.min(mh - 1, Math.floor((y * mh) / h))
+      for (let x = 0; x < w; x++) {
+        const mx = Math.min(mw - 1, Math.floor((x * mw) / w))
+        const si = (y * w + x) * sn
+        const di = (y * w + x) * 4
+        let a = mpx ? mpx[(my * mw + mx) * mn] : 255
+        if (sn === 4) a = Math.round((a * src[si + 3]) / 255)
+        const c = sn === 4 ? 255 / Math.max(src[si + 3], 1) : 1 // 原图已预乘时先还原
+        // asPNG 会把预乘的颜色还原，所以这里写入预乘后的值
+        dst[di] = Math.round(Math.min(255, src[si] * c) * a / 255)
+        dst[di + 1] = Math.round(Math.min(255, src[si + 1] * c) * a / 255)
+        dst[di + 2] = Math.round(Math.min(255, src[si + 2] * c) * a / 255)
+        dst[di + 3] = a
       }
-      return out.asPNG().slice()
-    })
+    }
+    return out
+  }
+
+  /** 按屏幕上的样子画出批注里这张图所在的区域（只画这个批注，透明背景），尺寸与原图一致 */
+  private renderAnnotImage(pageIndex: number, info: ImageInfo, ctm: mupdf.Matrix, w: number, h: number): mupdf.Pixmap | null {
+    try {
+      const page = this.doc.loadPage(pageIndex)
+      const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+      // 页面坐标 → 图片的单位方块 → 像素
+      const m = mupdf.Matrix.concat(mupdf.Matrix.invert(ctm), mupdf.Matrix.scale(w, h))
+      const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], true)
+      pix.clear()
+      const dev = new mupdf.DrawDevice(mupdf.Matrix.identity, pix)
+      try {
+        annot.run(dev, m)
+        dev.close()
+      } finally {
+        dev.destroy()
+      }
+      return pix
+    } catch {
+      return null
+    }
   }
 
   /** 删除图片：只删图片的 redaction（文字和线条不动） */
@@ -1182,6 +1241,7 @@ export interface ImageInfo {
   ref: number // 批注或控件在页面上的序号（正文为 -1）
   local: number // 在所属绘制过程里的图片序号
   signed: boolean // 已签名的签名域（电子签章），改动会让数字签名失效
+  sub: string // 批注 / 控件的类型（Stamp、Screen、Widget 等；正文为空）
   bbox: Rect4
   w: number // 原图像素宽
   h: number

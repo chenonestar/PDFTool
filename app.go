@@ -20,6 +20,7 @@ func NewApp() *App { return &App{} }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	fitWindow(ctx)
 	// 拖进窗口的文件：把 PDF 路径交给前端打开
 	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) {
 		if files := pdfArgs(paths); len(files) > 0 {
@@ -91,3 +92,47 @@ func (a *App) SaveImageDialog(defaultName string) (string, error) {
 
 // SetTitle 设置窗口标题。
 func (a *App) SetTitle(title string) { runtime.WindowSetTitle(a.ctx, title) }
+
+// 默认窗口大小（逻辑像素，与 main.go 里的 Width/Height 一致）
+const defaultWidth, defaultHeight = 1280, 860
+
+// fitWindow 让窗口适应屏幕：小屏或系统缩放较大时（如 1920×1080 缩放 125% 只有 1536×864），
+// 默认大小会超出屏幕，标题栏的关闭、最大化按钮跑到屏幕外。这时缩小到屏幕内并居中；
+// 屏幕实在太小就直接最大化。
+func fitWindow(ctx context.Context) {
+	screens, err := runtime.ScreenGetAll(ctx)
+	if err != nil || len(screens) == 0 {
+		return
+	}
+	s := screens[0]
+	for _, sc := range screens {
+		if sc.IsPrimary {
+			s = sc
+		}
+	}
+	for _, sc := range screens {
+		if sc.IsCurrent {
+			s = sc
+		}
+	}
+	w, h, max := fitSize(s.Size.Width, s.Size.Height)
+	switch {
+	case max:
+		runtime.WindowMaximise(ctx)
+	case w != defaultWidth || h != defaultHeight:
+		runtime.WindowSetSize(ctx, w, h)
+		runtime.WindowCenter(ctx)
+	}
+}
+
+// fitSize 按屏幕大小（逻辑像素）算窗口大小：留出任务栏和边框；返回 max=true 表示应最大化。
+func fitSize(sw, sh int) (w, h int, max bool) {
+	if sw <= 0 || sh <= 0 {
+		return defaultWidth, defaultHeight, false
+	}
+	maxW, maxH := sw-24, sh-80
+	if maxW < 900 || maxH < 600 {
+		return 0, 0, true
+	}
+	return min(defaultWidth, maxW), min(defaultHeight, maxH), false
+}

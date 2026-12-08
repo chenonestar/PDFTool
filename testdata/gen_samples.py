@@ -317,7 +317,7 @@ def seals():
     c.setFont("ZenHei4", 18)
     c.drawString(72, 780, "关于红章测试的通知")
     c.setFont("ZenHei4", 12)
-    c.drawString(72, 740, "本页有三个红章，分别用三种方式放进 PDF，下面都压着日期。")
+    c.drawString(72, 740, "本页有四个红章，分别用四种方式放进 PDF，①②③下面压着日期。")
     for y, label in [(600, "① 正文图片"), (430, "② 图章批注"), (200, "③ 电子签章")]:
         c.drawString(340, y + 20, "（盖章）")
         c.drawString(340, y, "2026年12月4日")

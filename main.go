@@ -54,8 +54,8 @@ func main() {
 
 	err = wails.Run(&options.App{
 		Title:     "PDFTool",
-		Width:     1280,
-		Height:    860,
+		Width:     defaultWidth,
+		Height:    defaultHeight,
 		MinWidth:  800,
 		MinHeight: 560,
 		AssetServer: &assetserver.Options{
