@@ -789,6 +789,60 @@ export class EditorDoc {
     this.deleteAnnotOf(pageIndex, info)
   }
 
+  /**
+   * 移动后自检：重新列出页面图片，确认同尺寸的图片到了目标位置、原位置不再有它。
+   * 不满足就抛错（外层会撤回这次操作），错误里带上批注的结构信息，便于排查。
+   */
+  private checkMoved(pageIndex: number, info: ImageInfo, to: Rect4, diag: string) {
+    this.imageCache.delete(pageIndex)
+    const list = this.images(pageIndex).filter((x) => x.w === info.w && x.h === info.h)
+    const near = (a: Rect4, b: Rect4, tol: number) => a.every((v, i) => Math.abs(v - b[i]) < tol)
+    const arrived = list.some((x) => near(x.bbox, to, 2))
+    const stayed = !near(info.bbox, to, 2) && list.some((x) => near(x.bbox, info.bbox, 2))
+    if (arrived && !stayed) return
+    const r = (b: Rect4) => "[" + b.map((v) => Math.round(v)).join(",") + "]"
+    const where = list.map((x) => `${x.kind}${r(x.bbox)}`).join(" ") || "无"
+    throw new Error(
+      `移动没有生效，已撤回（${arrived ? "新位置有了，但原位置还留着一份" : "新位置没有出现这张图"}）。诊断：${diag}；目标${r(to)}；移动后同尺寸图片：${where}`,
+    )
+  }
+
+  /** 批注的结构摘要（类型、标志、矩形、外观），用于移动失败时的诊断信息 */
+  private annotDiag(pageIndex: number, info: ImageInfo): string {
+    try {
+      const page = this.doc.loadPage(pageIndex)
+      const annot = this.annotList(page, info.kind as "annot" | "widget")[info.ref]
+      const o = annot.getObject()
+      const num = (v: mupdf.PDFObject) => (v.isNumber() ? String(Math.round(v.asNumber() * 10) / 10) : v.toString())
+      const arr = (v: mupdf.PDFObject) => (v.isArray() ? "[" + Array.from({ length: v.length }, (_, i) => num(v.get(i))).join(",") + "]" : v.isNull() ? "无" : v.toString())
+      const parts = [
+        `${info.kind === "widget" ? "控件" : "批注"} ${o.get("Subtype").toString()}`,
+        `F=${o.get("F").isNull() ? "无" : o.get("F").asNumber()}`,
+        `Rect=${arr(o.get("Rect"))}`,
+        `页面旋转=${page.getObject().getInheritable("Rotate").isNull() ? 0 : page.getObject().getInheritable("Rotate").asNumber()}`,
+      ]
+      const ap = o.get("AP")
+      if (ap.isNull()) parts.push("无AP")
+      else {
+        const keys: string[] = []
+        ap.forEach((_v, k) => keys.push(String(k)))
+        parts.push(`AP键=${keys.join("/")}`)
+        let n = ap.get("N")
+        if (!n.isNull() && !n.isStream()) {
+          const st: string[] = []
+          n.forEach((_v, k) => st.push(String(k)))
+          parts.push(`N为状态字典(${st.join("/")}) AS=${o.get("AS").toString()}`)
+          n = n.get(o.get("AS"))
+        }
+        if (n.isStream()) parts.push(`BBox=${arr(n.get("BBox"))} Matrix=${arr(n.get("Matrix"))}`)
+      }
+      for (const k of ["IT", "Name", "Rotate", "Popup", "Parent", "OC"]) if (!o.get(k).isNull()) parts.push(`${k}=${o.get(k).isIndirect() ? "引用" : o.get(k).toString()}`)
+      return parts.join(" ")
+    } catch (e) {
+      return "读取批注结构失败：" + (e as Error).message
+    }
+  }
+
   /** 测试用：强制走"画进正文"的移动方式 */
   moveImageFlatten(pageIndex: number, id: number, to: Rect4) {
     const info = this.imageInfo(pageIndex, id)
@@ -797,12 +851,45 @@ export class EditorDoc {
   }
 
   /** 导出图片为 PNG */
+  /**
+   * 导出图片为 PNG。PDF 里带透明背景的图片（如红章）颜色和透明度分开存：透明度在单独的
+   * 遮罩（SMask）里，透明处的颜色数据通常是黑色。所以导出时把遮罩合成为 PNG 的透明通道，
+   * 否则会变成黑底。
+   */
   exportImage(pageIndex: number, id: number): Uint8Array {
     return this.withImage(pageIndex, id, (image) => {
-      const pix = image.toPixmap()
-      const rgb = pix.getColorSpace()?.isRGB() || pix.getColorSpace()?.isGray() ? pix : pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB)
-      const png = rgb.asPNG().slice()
-      return png
+      let pix = image.toPixmap()
+      if (!pix.getColorSpace()?.isRGB()) pix = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, !!pix.getAlpha())
+      const mask = image.getMask()
+      if (!mask) return pix.asPNG().slice()
+      const w = pix.getWidth()
+      const h = pix.getHeight()
+      let mp = mask.toPixmap()
+      if (mp.getNumberOfComponents() - mp.getAlpha() > 1) mp = mp.convertToColorSpace(mupdf.ColorSpace.DeviceGray)
+      const mw = mp.getWidth()
+      const mh = mp.getHeight()
+      const mn = mp.getNumberOfComponents()
+      const mpx = mp.getPixels()
+      const src = pix.getPixels()
+      const sn = pix.getNumberOfComponents()
+      const out = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], true)
+      const dst = out.getPixels()
+      // 遮罩可能和图片尺寸不同：按比例取最近的点
+      for (let y = 0; y < h; y++) {
+        const my = Math.min(mh - 1, Math.floor((y * mh) / h))
+        for (let x = 0; x < w; x++) {
+          const mx = Math.min(mw - 1, Math.floor((x * mw) / w))
+          const si = (y * w + x) * sn
+          const di = (y * w + x) * 4
+          const a = mpx[(my * mw + mx) * mn]
+          // asPNG 按未预乘处理；这里写入未预乘的颜色和透明度
+          dst[di] = src[si]
+          dst[di + 1] = src[si + 1]
+          dst[di + 2] = src[si + 2]
+          dst[di + 3] = a
+        }
+      }
+      return out.asPNG().slice()
     })
   }
 
@@ -871,7 +958,12 @@ export class EditorDoc {
     const info = this.imageInfo(pageIndex, id)
     const b = info.bbox
     return this.imageOp(pageIndex, "移动图片", () => {
-      if (info.kind !== "content") return this.moveAnnotOf(pageIndex, info, to)
+      if (info.kind !== "content") {
+        const diag = this.annotDiag(pageIndex, info)
+        const flattened = this.moveAnnotOf(pageIndex, info, to)
+        this.checkMoved(pageIndex, info, to, diag + (flattened ? "；已尝试画进正文" : "；已改 /Rect"))
+        return flattened
+      }
       const { ref, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ ref: this.doc.addImage(image), ctm }))
       this.redactImage(pageIndex, b)
       const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
