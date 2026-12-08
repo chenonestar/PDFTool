@@ -294,7 +294,8 @@ def images():
 
 def seals():
     """红章样本：同一页上三种做法的红章，下面都压着日期——
-    ① 正文里带透明背景的图片 ② 图章批注 ③ 签名域外观（模拟电子签章）。②③ 由 gen_seal.mjs 加上。"""
+    ① 正文里带透明背景的图片 ② 图章批注 ③ 签名域外观（模拟电子签章）
+    ④ 屏幕批注（Screen，mupdf 不提供它的 getRect）。②③④ 由 gen_seal.mjs 加上。"""
     from PIL import Image, ImageDraw, ImageFont
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.utils import ImageReader
@@ -321,6 +322,7 @@ def seals():
         c.drawString(340, y + 20, "（盖章）")
         c.drawString(340, y, "2026年12月4日")
         c.drawString(72, y, label)
+    c.drawString(72, 330, "④ 屏幕批注")
     c.drawImage(ImageReader(img), 330, 550, width=120, height=120, mask="auto")
     c.showPage()
     c.save()

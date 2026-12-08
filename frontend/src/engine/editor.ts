@@ -724,10 +724,13 @@ export class EditorDoc {
     const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
     const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
     const inv = mupdf.Matrix.invert(page.getTransform())
-    const newRect = transformRect(transformRect(annot.getRect(), t), inv)
     const obj = annot.getObject()
     const oldRect = obj.get("Rect")
+    if (!oldRect.isArray() || oldRect.length < 4) throw new Error("这个批注没有位置矩形（/Rect），无法移动")
     const oldRectCopy = [0, 1, 2, 3].map((i) => oldRect.get(i).asNumber())
+    // 直接读 /Rect：mupdf 对部分批注类型（如 Screen 屏幕批注）的 getRect() 会报错
+    const r0: Rect4 = [Math.min(oldRectCopy[0], oldRectCopy[2]), Math.min(oldRectCopy[1], oldRectCopy[3]), Math.max(oldRectCopy[0], oldRectCopy[2]), Math.max(oldRectCopy[1], oldRectCopy[3])]
+    const newRect = transformRect(transformRect(transformRect(r0, page.getTransform()), t), inv)
     if (!forceFlatten) {
       obj.put("Rect", newRect.map((v) => Math.round(v * 1000) / 1000))
       if (this.annotImageAt(pageIndex, info, to)) return false

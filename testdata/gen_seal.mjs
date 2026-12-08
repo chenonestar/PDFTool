@@ -1,4 +1,4 @@
-// 在 10-红章.pdf 上加两种"批注形式"的红章：图章批注（Stamp）和签名域外观（电子签章）。
+// 在 10-红章.pdf 上加三种"批注形式"的红章：图章批注（Stamp）、签名域外观（电子签章）、屏幕批注（Screen）。
 // 由 gen_samples.py 调用：node testdata/gen_seal.mjs <样本目录>
 import fs from "node:fs"
 import path from "node:path"
@@ -44,6 +44,16 @@ if (annots.isNull()) {
   pageObj.put("Annots", annots)
 }
 annots.push(widget)
+// 3. 屏幕批注（Screen）：有的公文把红章放在这种批注的外观里；mupdf 对它不提供 getRect
+const screen = doc.addObject({
+  Type: "Annot",
+  Subtype: "Screen",
+  F: 4,
+  Rect: [140, h - 470, 260, h - 350],
+  AP: { N: ap },
+  P: pageObj,
+})
+annots.push(screen)
 const root = doc.getTrailer().get("Root")
 root.put("AcroForm", doc.addObject({ Fields: [widget], SigFlags: 3 }))
 fs.writeFileSync(file, doc.saveToBuffer("garbage,compress").asUint8Array())
