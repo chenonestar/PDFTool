@@ -11,7 +11,7 @@
 | `main.go`、`app.go`、`platform_*.go` | 程序入口：便携数据目录、WebView2 查找顺序、对话框绑定 |
 | `internal/backend/` | Go 后端：安全保存与备份、系统字体枚举（含 TTC）、设置与最近文件、`/api/` 接口 |
 | `cmd/devserver/` | 开发服务器：在 Linux/普通浏览器里提供同样的 `/api/`，用于调试和自动化测试 |
-| `frontend/src/engine/` | PDF 引擎（Worker）：段落识别、断行、字体匹配、段落编辑、保存 |
+| `frontend/src/engine/` | PDF 引擎（Worker）：段落识别、断行、字体匹配、段落编辑、页面操作、保存；`toolbox.ts` 是工具箱的批量处理（合并、拆分、压缩、加密 / 解密）；`stamp.ts` 是水印、页码 / 页眉页脚；`compress.ts` 是图片降采样和重新编码 |
 | `frontend/src/lib/`、`App.svelte` | 界面 |
 | `testdata/gen_samples.py` | 生成测试样本（输出到 `testdata/samples/`，不入库） |
 
@@ -58,7 +58,9 @@ npm run test:e2e    # 浏览器端到端（Playwright）
 | Ctrl+C | 复制选中的文字（"选择"模式下拖动鼠标选取） |
 | Ctrl+Enter / Esc | 编辑框：确定 / 取消（表格单元格里回车即确定） |
 | Ctrl+B | 编辑框：选中的文字加粗 / 取消加粗 |
-| Delete | "编辑图片"模式下删除选中的图片 |
+| Delete | "编辑图片"模式下删除选中的图片；缩略图面板里删除选中的页 |
+| Ctrl+点击 / Shift+点击 / Ctrl+A | 缩略图面板：多选 / 连选 / 全选页面（拖动缩略图调整顺序，右键更多操作） |
+| F2 / Delete | 书签面板：改名（或双击书签）/ 删除选中的书签 |
 
 ## 许可
 

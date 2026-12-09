@@ -2,7 +2,8 @@
 import fs from "node:fs"
 import path from "node:path"
 import * as mupdf from "mupdf"
-import { EditorDoc } from "../src/engine/editor.ts"
+import { EditorDoc, flatOutline } from "../src/engine/editor.ts"
+import * as toolbox from "../src/engine/toolbox.ts"
 import { FontResolver, httpFontProvider } from "../src/engine/fonts.ts"
 
 const S = "../testdata/samples/"
@@ -154,6 +155,394 @@ console.log("== 红章导出与屏幕批注移动")
     console.log("   ", (e as Error).message)
   }
   check(moved, "屏幕批注可以移动")
+}
+
+console.log("== 页面操作")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+  d.ready()
+  const head = (i: number) => d.doc.loadPage(i).toStructuredText("").asText().split("\n")[0].trim()
+  const label = (i: number) => (head(i).match(/第 (\d+) 页/) ?? [])[1] ?? head(i)
+  const n0 = d.pageCount
+  // 删除
+  d.deletePages([1, 2, 5])
+  check(d.pageCount === n0 - 3 && label(1) === "4" && label(2) === "5" && label(3) === "7", `删除第 2、3、6 页：剩 ${d.pageCount} 页，第 2 页现在是原第 ${label(1)} 页`)
+  d.undo()
+  check(d.pageCount === n0 && label(1) === "2", "撤销删除")
+  let threw = false
+  try {
+    d.deletePages([...Array(n0).keys()])
+  } catch {
+    threw = true
+  }
+  check(threw && d.pageCount === n0, "不能删除全部页面")
+  // 旋转
+  const b0 = d.pageBounds(0)
+  d.rotatePages([0], 90)
+  const b1 = d.pageBounds(0)
+  check(Math.abs(b1[2] - (b0[3] - b0[1])) < 1 && Math.abs(b1[3] - (b0[2] - b0[0])) < 1, `旋转 90°：页面宽高互换（${Math.round(b0[2])}×${Math.round(b0[3])} → ${Math.round(b1[2])}×${Math.round(b1[3])}）`)
+  d.rotatePages([0], 270)
+  check(d.doc.loadPage(0).getObject().get("Rotate").asNumber() === 0, "再转 270° 回到 0°")
+  d.undo()
+  d.undo()
+  // 移动：把第 5、6 页移到第 2 页前面
+  const at = d.movePages([4, 5], 1)
+  check(at === 1 && label(0) === "1" && label(1) === "5" && label(2) === "6" && label(3) === "2", `移动第 5、6 页到第 2 页前：顺序 ${[0, 1, 2, 3].map(label).join(",")}`)
+  // 移到最后
+  d.movePages([0], d.pageCount)
+  check(label(d.pageCount - 1) === "1", "移到最后")
+  check(d.movePages([3], 3) === -1, "位置不变时不算一次操作")
+  d.undo()
+  d.undo()
+  check([0, 1, 2, 3].map(label).join(",") === "1,2,3,4", "撤销两次移动后恢复原顺序")
+  // 书签跟着页面走
+  const ch2 = () => d.outline().find((o) => o.title.startsWith("第 2 章"))
+  check(ch2()?.page === 100, `书签"${ch2()?.title}"指向第 ${(ch2()?.page ?? -2) + 1} 页`)
+  d.movePages([100], 0)
+  check(ch2()?.page === 0, "移动页面后书签仍指向同一页")
+  d.undo()
+  // 插入空白页
+  d.insertBlank(1, [300, 400], 2)
+  const bb = d.pageBounds(1)
+  check(d.pageCount === n0 + 2 && bb[2] === 300 && bb[3] === 400 && head(1) === "" && label(3) === "2", "插入 2 张 300×400 的空白页")
+  d.undo()
+  // 插入其他 PDF（含加密的）
+  const c = d.insertPDF(0, fs.readFileSync(S + "03-双栏.pdf"))
+  check(c >= 1 && d.pageCount === n0 + c && head(0).includes("双栏"), `插入其他 PDF 的 ${c} 页到最前面`)
+  d.undo()
+  let need = ""
+  try {
+    d.insertPDF(0, fs.readFileSync(S + "06-加密-密码1234.pdf"))
+  } catch (e) {
+    need = (e as Error).message
+  }
+  const c2 = d.insertPDF(0, fs.readFileSync(S + "06-加密-密码1234.pdf"), "1234")
+  check(need === "NEED_PASSWORD" && c2 >= 1 && d.pageCount === n0 + c2, "插入加密 PDF：先要求密码，给了密码后插入")
+  d.undo()
+  // 插入图片页
+  const img = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 1600, 900], false)
+  img.clear(200)
+  d.insertImages(2, [img.asPNG(), img.asJPEG(80, false)])
+  const ib = d.pageBounds(2)
+  const imgs = d.images(2)
+  check(d.pageCount === n0 + 2 && ib[2] === 842 && ib[3] === 595 && imgs.length === 1 && imgs[0].w === 1600, `插入 2 张图片页：横向 A4，图片 ${imgs[0]?.w}×${imgs[0]?.h}`)
+  d.undo()
+  check(d.pageCount === n0, "撤销插入图片页")
+  // 提取
+  const out = d.extractPages([0, 9, 99])
+  const x = new mupdf.PDFDocument(out)
+  const xl = [0, 1, 2].map((i) => (x.loadPage(i).toStructuredText("").asText().match(/第 (\d+) 页/) ?? [])[1])
+  check(x.countPages() === 3 && xl.join(",") === "1,10,100" && d.pageCount === n0, `提取第 1、10、100 页为新文件（${(out.length / 1024).toFixed(0)} KB），原文档不变`)
+  // 保存后重新打开
+  d.deletePages([0])
+  d.rotatePages([0], 180)
+  const saved = d.save()
+  const d2 = new EditorDoc(saved, fonts)
+  d2.ready()
+  check(d2.pageCount === n0 - 1 && d2.doc.loadPage(0).getObject().getInheritable("Rotate").asNumber() === 180, "删除、旋转后保存，重新打开后一致")
+}
+
+console.log("== 书签编辑")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+  d.ready()
+  const o0 = d.outline()
+  check(o0.length > 0 && o0.every((o) => o.ref > 0), `读到 ${o0.length} 个书签，都有对象编号`)
+  // 改名、删除第 2 章（连同子书签）、新增一个指向第 50 页的子书签、把最后一章缩进
+  const ch2 = o0.findIndex((o) => o.title.startsWith("第 2 章"))
+  const ch3 = o0.findIndex((o) => o.title.startsWith("第 3 章"))
+  const list = o0.map((o) => ({ ...o }))
+  list[0].title = "第一章（改名）"
+  const added = { title: "新书签", page: 49, depth: 1, hasChildren: false, ref: 0, open: true }
+  const edited = [...list.slice(0, ch2), added, ...list.slice(ch3)]
+  d.setOutline(edited)
+  const o1 = d.outline()
+  check(o1.length === edited.length && o1[0].title === "第一章（改名）" && o1[0].page === 0, `改名后仍指向第 1 页（${o1.length} 个书签）`)
+  check(!o1.some((o) => o.title.startsWith("第 2 章")), "删除第 2 章及其子书签")
+  const a = o1.find((o) => o.title === "新书签")
+  check(a?.page === 49 && a.depth === 1, `新增的子书签指向第 ${(a?.page ?? -2) + 1} 页，层级 ${a?.depth}`)
+  check(o1.find((o) => o.title.startsWith("第 3 章"))?.page === 200, "其他书签的目标页不变")
+  d.undo()
+  check(d.outline().length === o0.length && d.outline()[0].title === o0[0].title, "撤销书签编辑")
+  d.redo()
+  // 全部删除，再给没有书签的文件新建
+  d.setOutline([])
+  check(d.outline().length === 0, "删除全部书签")
+  d.setOutline([{ title: "从头建的书签", page: 9, depth: 0, hasChildren: false, ref: 0, open: true }])
+  const saved = d.save()
+  const d2 = new EditorDoc(saved, fonts)
+  d2.ready()
+  const o2 = d2.outline()
+  check(o2.length === 1 && o2[0].title === "从头建的书签" && o2[0].page === 9, "新建书签保存后重新打开一致")
+}
+
+console.log("== 裁剪页面")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "08-横向纵向混排.pdf"), fonts)
+  d.ready()
+  const sz = (i: number) => {
+    const b = d.pageBounds(i)
+    return [Math.round(b[2] - b[0]), Math.round(b[3] - b[1])]
+  }
+  const s0 = [sz(0), sz(1)]
+  // 第 1 页四周各留 50、60、70、80 磅的边距
+  const b = d.pageBounds(0)
+  d.cropPages([0], 0, [b[0] + 50, b[1] + 60, b[2] - 70, b[3] - 80])
+  check(sz(0)[0] === s0[0][0] - 120 && sz(0)[1] === s0[0][1] - 140 && sz(1).join() === s0[1].join(), `只裁本页：${s0[0].join("×")} → ${sz(0).join("×")}，第 2 页不变`)
+  // 裁剪后页面上的文字位置随之平移（左上角那行字离左边近了 50）
+  d.undo()
+  check(sz(0).join() === s0[0].join(), "撤销裁剪")
+  // 全部页面按同样的边距（第 2 页方向不同）
+  d.cropPages([0, 1], 0, [b[0] + 30, b[1] + 30, b[2] - 30, b[3] - 30])
+  check(sz(0)[0] === s0[0][0] - 60 && sz(1)[0] === s0[1][0] - 60 && sz(1)[1] === s0[1][1] - 60, `全部页面按同样边距：${sz(0).join("×")}、${sz(1).join("×")}`)
+  // 旋转过的页面也按显示方向裁
+  d.rotatePages([0], 90)
+  const r0 = sz(0)
+  const rb = d.pageBounds(0)
+  d.cropPages([0], 0, [rb[0] + 100, rb[1], rb[2], rb[3]])
+  check(sz(0)[0] === r0[0] - 100 && sz(0)[1] === r0[1], `旋转 90° 后裁掉左边 100：${r0.join("×")} → ${sz(0).join("×")}`)
+  // 恢复原始大小
+  d.cropPages([0, 1], 0, null)
+  check(sz(1).join() === s0[1].join(), "恢复原始大小")
+  // 太小的区域
+  let msg = ""
+  try {
+    d.cropPages([0], 0, [0, 0, 5, 5])
+  } catch (e) {
+    msg = (e as Error).message
+  }
+  check(msg.includes("太小"), "区域太小时提示")
+  d.cropPages([1], 1, [20, 20, 200, 200])
+  const d2 = new EditorDoc(d.save(), fonts)
+  d2.ready()
+  const b2 = d2.pageBounds(1)
+  check(Math.round(b2[2] - b2[0]) === 180 && Math.round(b2[3] - b2[1]) === 180, "裁剪后保存，重新打开后一致")
+}
+
+console.log("== 工具箱：合并、拆分")
+{
+  const open = (name: string, pw = "") => {
+    const f = toolbox.openFile(fs.readFileSync(S + name))
+    return f.needsPassword ? toolbox.authFile(f.fid, pw)! : f
+  }
+  const a = open("01-通知-混合字体.pdf")
+  const b = open("07-大文件-600页.pdf")
+  const enc = toolbox.openFile(fs.readFileSync(S + "06-加密-密码1234.pdf"))
+  check(enc.needsPassword && toolbox.authFile(enc.fid, "错的") === null, "加密文件需要密码，错的密码不行")
+  const c = toolbox.authFile(enc.fid, "1234")!
+  check(c.pages >= 1 && b.bookmarks === 6, `输入密码后可用（${c.pages} 页）；600 页文件有 ${b.bookmarks} 个第一级书签`)
+  let t = Date.now()
+  const m = toolbox.merge(
+    [
+      { fid: a.fid, name: "01-通知.pdf" },
+      { fid: b.fid, name: "07-大文件.pdf" },
+      { fid: c.fid, name: "06-加密.pdf" },
+    ],
+    true,
+  )
+  const md = new mupdf.PDFDocument(m.bytes)
+  const mo = flatOutline(md)
+  const top = mo.filter((o) => o.depth === 0)
+  check(md.countPages() === a.pages + b.pages + c.pages && !md.needsPassword(), `合并 3 个文件：${md.countPages()} 页，${(m.bytes.length / 1024).toFixed(0)} KB，${Date.now() - t} ms；结果不加密`)
+  check(top.map((o) => o.title).join("|") === "01-通知|07-大文件|06-加密" && top[1].page === a.pages && top[2].page === a.pages + b.pages, `每个文件一个书签：${top.map((o) => `${o.title}→${o.page + 1}`).join("，")}`)
+  const ch2 = mo.find((o) => o.title.startsWith("第 2 章"))
+  check(ch2?.depth === 1 && ch2.page === a.pages + 100, `原书签放在文件书签下面，页码顺延（第 2 章 → 第 ${(ch2?.page ?? 0) + 1} 页）`)
+  const m2 = new mupdf.PDFDocument(toolbox.merge([{ fid: a.fid, name: "a" }, { fid: b.fid, name: "b" }], false).bytes)
+  check(flatOutline(m2).filter((o) => o.depth === 0).length === 6, "不加文件书签时保留原书签")
+  // 拆分
+  t = Date.now()
+  const r = toolbox.split(b.fid, { mode: "ranges", groups: [[0, 1, 2], [9], [99, 100, 101, 102], [590, 599, 650]] })
+  check(r.map((p) => `${p.label}:${p.pages}`).join(",") === "第1-3页:3,第10页:1,第100-103页:4,第591,600页:2", `按页码范围：${r.map((p) => p.label).join("、")}（超出的页忽略）`)
+  const p3 = new mupdf.PDFDocument(r[2].bytes)
+  const p3o = flatOutline(p3)
+  check(p3o.some((o) => o.title.startsWith("第 2 章") && o.page === 1 && o.depth === 0), "拆出的文件带上落在这些页上的书签")
+  const e = toolbox.split(b.fid, { mode: "every", n: 250 })
+  check(e.map((p) => p.pages).join(",") === "250,250,100" && e[2].label === "第501-600页", `每 250 页：${e.map((p) => p.label).join("、")}`)
+  const bm = toolbox.split(b.fid, { mode: "bookmarks" })
+  check(bm.length === 6 && bm[0].label.startsWith("第 1 章") && bm.every((p) => p.pages === 100), `按书签：${bm.length} 份，每份 100 页（${Date.now() - t} ms）`)
+  let err = ""
+  try {
+    toolbox.split(a.fid, { mode: "bookmarks" })
+  } catch (x) {
+    err = (x as Error).message
+  }
+  check(err.includes("没有书签"), "没有书签时提示")
+  for (const f of [a, b, c]) toolbox.closeFile(f.fid)
+}
+
+console.log("== 水印、页码 / 页眉页脚")
+{
+  // 用 IPAGothic：AR PL UMing 里空格、数字和一些扩展汉字共用字形，复制出来的文字不对（Windows 的宋体没有这个问题）
+  const cjk = fonts.choices().find((f) => /^IPAGothic$/.test(f.family)) ?? fonts.choices().find((f) => f.cjk)!
+  const latin = fonts.choices().find((f) => !f.cjk && /dejavu sans$|liberation sans$|arial$/i.test(f.family))
+  const wm = { type: "text" as const, text: "内部资料 CONFIDENTIAL", fontId: cjk.id, size: 48, color: [0.8, 0, 0] as [number, number, number], imageWidth: 0.4, opacity: 0.3, angle: 45, tile: false, behind: false }
+  const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  d.ready()
+  const before = d.render(0, 1)
+  const size0 = d.save().length
+  await d.watermark([0], wm)
+  const raw = (i: number) => {
+    const c = d.doc.loadPage(i).getObject().get("Contents")
+    const parts: string[] = []
+    if (c.isArray()) c.forEach((v) => parts.push(v.readStream().asString()))
+    else parts.push(c.readStream().asString())
+    return parts.join("\n")
+  }
+  check(/\/Artifact <<\/Type \/Pagination \/Subtype \/Watermark>> BDC/.test(raw(0)), "水印内容带 Artifact / Watermark 标记")
+  // 页面中心附近的颜色：红色半透明叠在白底上 → 偏红的浅色
+  const after = d.render(0, 1)
+  let changed = 0
+  let reddish = 0
+  for (let k = 0; k < after.data.length; k += 4) {
+    if (after.data[k] !== before.data[k] || after.data[k + 1] !== before.data[k + 1]) {
+      changed++
+      if (after.data[k] > 200 && after.data[k + 1] < 200 && after.data[k + 1] > 120) reddish++
+    }
+  }
+  check(changed > 3000 && reddish > 1000, `水印画在页面上（${changed} 个像素变化，其中 ${reddish} 个是半透明的红色）`)
+  png(d, 0, "watermark-text.png")
+  d.undo()
+  check(!raw(0).includes("Watermark"), "撤销后水印去掉")
+  await d.watermark([0], { ...wm, size: 36, text: "内部资料", tile: true, behind: true })
+  const tiles = (raw(0).match(/ Tj/g) ?? []).length
+  check(tiles >= 6 && raw(0).indexOf("Watermark") < raw(0).indexOf("\nQ\n"), `平铺 ${tiles} 个，放在原内容下方`)
+  png(d, 0, "watermark-tile.png")
+  const saved = d.save()
+  check(saved.length - size0 < 120 * 1024, `保存后字体只嵌入用到的字：增加 ${((saved.length - size0) / 1024).toFixed(0)} KB`)
+  // 图片水印
+  await d.watermark([0], { ...wm, type: "image" }, fs.readFileSync("../build/appicon.png"))
+  check(/PTWI\d+ Do/.test(raw(0)), "图片水印")
+  png(d, 0, "watermark-image.png")
+  // 缺字时用后备字体：英文字体写中文
+  if (latin) {
+    await d.watermark([0], { ...wm, fontId: latin.id, text: "ABC 机密", tile: false })
+    check(pageText(d, 0).includes("机密"), `「${latin.family}」没有中文，自动用中文字体补上`)
+  }
+
+  // 页码：跳过封面，从第 2 页开始编号为 1；旋转过的页也是正的
+  const big = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+  big.ready()
+  big.rotatePages([2], 90)
+  const hf = {
+    slots: ["{文件名}", "", "{日期}", "", "第 {页码} 页 共 {总页数} 页", ""],
+    fontId: cjk.id,
+    size: 10.5,
+    color: [0, 0, 0] as [number, number, number],
+    marginV: 42.5,
+    marginH: 70,
+    start: 1,
+    fileName: "大文件",
+    date: "2026-12-09",
+  }
+  const pages = Array.from({ length: 599 }, (_, k) => k + 1)
+  let t = Date.now()
+  await big.headerFooter(pages, hf)
+  check(pageText(big, 1).includes("第1页共599页") && pageText(big, 599).includes("第599页共599页") && !pageText(big, 0).includes("共599页"), `页码：第 2 页标为第 1 页，封面不加（599 页 ${Date.now() - t} ms）`)
+  check(pageText(big, 1).includes("大文件") && pageText(big, 1).replace(/[\u00ad-]/g, "").includes("20261209"), "页眉：文件名、日期")
+  const where = (i: number, needle: string) => {
+    const st = JSON.parse(big.doc.loadPage(i).toStructuredText("").asJSON())
+    for (const b of st.blocks) for (const l of b.lines ?? []) if (l.text.replace(/\s/g, "").includes(needle)) return { bbox: l.bbox, dir: l.wmode ?? 0, line: l }
+    return null
+  }
+  for (const i of [1, 2]) {
+    const bnd = big.pageBounds(i)
+    const w = where(i, "共599页")
+    const cx = w ? w.bbox.x + w.bbox.w / 2 : 0
+    check(!!w && Math.abs(cx - (bnd[0] + bnd[2]) / 2) < 3 && bnd[3] - (w.bbox.y + w.bbox.h) < 50 && w.bbox.w > w.bbox.h * 3, `第 ${i + 1} 页${i === 2 ? "（转过 90°）" : ""}：页码在下边居中、横排（${w ? `${Math.round(cx)}, ${Math.round(w.bbox.y)}` : "没找到"}，页面 ${Math.round(bnd[2])}×${Math.round(bnd[3])}）`)
+  }
+  png(big, 2, "pagenumber-rotated.png")
+  const prev = await big.stampPreview(5, "hf", { ...hf, start: 1, total: 599 }, 1, undefined, 4)
+  check(prev.length > 1000 && Buffer.from(prev.subarray(1, 4)).toString() === "PNG", `预览图（${(prev.length / 1024).toFixed(0)} KB）`)
+
+  // AR PL UMing：MuPDF 自己生成的 ToUnicode 把数字、空格映射错，我们写的 ToUnicode 要能正确复制出来；
+  // 600 页共用一个资源字典，字体只登记一次
+  const uming = fonts.choices().find((f) => /UMing CN/.test(f.family))
+  if (uming) {
+    const u = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+    u.ready()
+    await u.headerFooter([0, 1, 2], { ...hf, fontId: uming.id, slots: ["", "", "", "", "- {页码} / {总页数} -", ""] })
+    const ud = new mupdf.PDFDocument(u.save())
+    const fontKeys: string[] = []
+    ud.loadPage(1).getObject().getInheritable("Resources").get("Font").forEach((_v, k) => fontKeys.push(String(k)))
+    check(pageText(ud, 1).includes("-2/3-"), `UMing 写的页码复制出来正确（${pageText(ud, 1).slice(-12)}）`)
+    check(fontKeys.filter((k) => k.startsWith("PTHF")).length === 1, `共用的资源字典里只登记一次字体（${fontKeys.join(",")}）`)
+  }
+
+  // 工具箱：加密文件加水印，生成的新文件没有密码，列表里的文件不变
+  const enc = toolbox.openFile(fs.readFileSync(S + "06-加密-密码1234.pdf"))
+  toolbox.authFile(enc.fid, "1234")
+  const r = await toolbox.stamp(enc.fid, [0], "watermark", wm, fonts)
+  const out = new mupdf.PDFDocument(r.bytes)
+  check(r.encrypted && !out.needsPassword() && pageText(out, 0).includes("内部资料"), "工具箱：加密文件加水印，新文件没有密码")
+  const r2 = await toolbox.stamp(enc.fid, [0], "hf", { ...hf, start: 7 }, fonts)
+  const out2 = new mupdf.PDFDocument(r2.bytes)
+  check(pageText(out2, 0).includes("第7页共7页") && !pageText(out2, 0).includes("内部资料"), "工具箱：再加页码时不带上一次的水印")
+  toolbox.closeFile(enc.fid)
+}
+
+console.log("== 压缩、加密 / 解密")
+{
+  const open = (bytes: Uint8Array, pw = "") => {
+    const f = toolbox.openFile(bytes)
+    return f.needsPassword ? toolbox.authFile(f.fid, pw) : f
+  }
+  const scan = open(fs.readFileSync(S + "04-扫描件.pdf"))!
+  let t = Date.now()
+  const c = toolbox.compress(scan.fid, { dpi: 150, quality: 75 })
+  const cd = new mupdf.PDFDocument(c.bytes)
+  check(c.after < c.before * 0.7 && cd.countPages() === scan.pages && c.images > 0, `扫描件 150 DPI：${(c.before / 1024).toFixed(0)} KB → ${(c.after / 1024).toFixed(0)} KB，重新编码 ${c.images} 张图（${Date.now() - t} ms）`)
+  // 压缩后看起来差不多：渲染成小图比较
+  const small = (d: mupdf.PDFDocument) => d.loadPage(0).toPixmap(mupdf.Matrix.scale(0.3, 0.3), mupdf.ColorSpace.DeviceGray, false).getPixels()
+  const a = small(new mupdf.PDFDocument(fs.readFileSync(S + "04-扫描件.pdf")))
+  const b = small(cd)
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i])
+  check(a.length === b.length && diff / a.length < 6, `压缩后页面看起来基本一样（平均差 ${(diff / a.length).toFixed(1)}）`)
+  fs.writeFileSync(OUT + "compressed-scan.pdf", c.bytes)
+  const c2 = toolbox.compress(scan.fid, { dpi: 72, quality: 50 })
+  check(c2.after < c.after, `72 DPI 更小：${(c2.after / 1024).toFixed(0)} KB`)
+  const big = open(fs.readFileSync(S + "07-大文件-600页.pdf"))!
+  t = Date.now()
+  const c3 = toolbox.compress(big.fid, { dpi: 0, quality: 75 })
+  check(new mupdf.PDFDocument(c3.bytes).countPages() === 600 && c3.after <= c3.before, `不处理图片（只清理结构）：600 页 ${(c3.before / 1024).toFixed(0)} KB → ${(c3.after / 1024).toFixed(0)} KB（${Date.now() - t} ms）`)
+  const enc = open(fs.readFileSync(S + "06-加密-密码1234.pdf"), "1234")!
+  const c4 = new mupdf.PDFDocument(toolbox.compress(enc.fid, { dpi: 150, quality: 75 }).bytes)
+  check(c4.needsPassword() && c4.authenticatePassword("1234") > 0 && enc.openPassword, "压缩加密文件后保留原来的密码")
+
+  // 加密：打开密码 + 权限密码，只允许打印
+  const doc = open(fs.readFileSync(S + "01-通知-混合字体.pdf"))!
+  const p1 = toolbox.protect(doc.fid, { userPassword: "u1", ownerPassword: "o1", print: true, copy: false, edit: false, annotate: false, method: "aes-256" }).bytes
+  const e1 = new mupdf.PDFDocument(p1)
+  const u = e1.needsPassword() && e1.authenticatePassword("u1") === 2
+  check(u && e1.hasPermission("print") && !e1.hasPermission("copy") && !e1.hasPermission("edit"), "设置打开密码和权限密码：用打开密码打开只能打印")
+  const e1o = new mupdf.PDFDocument(p1)
+  check((e1o.authenticatePassword("o1") & 4) !== 0 && e1o.hasPermission("copy"), "用权限密码打开有全部权限")
+  const err = (fn: () => unknown) => {
+    try {
+      fn()
+      return ""
+    } catch (x) {
+      return (x as Error).message
+    }
+  }
+  const base = { userPassword: "", ownerPassword: "", print: true, copy: true, edit: true, annotate: true, method: "aes-256" as const }
+  check(err(() => toolbox.protect(doc.fid, base)).includes("至少") && err(() => toolbox.protect(doc.fid, { ...base, userPassword: "x", copy: false })).includes("权限密码"), "没设密码、限制权限却没有权限密码时提示")
+  for (const method of ["aes-128", "rc4-128"] as const) {
+    const e = new mupdf.PDFDocument(toolbox.protect(doc.fid, { ...base, userPassword: "abc", method }).bytes)
+    check(e.needsPassword() && e.authenticatePassword("abc") > 0 && pageText(e, 0).includes("通知"), `${method} 加密后能用密码打开`)
+  }
+
+  // 只有权限限制的文件：不输密码就能打开，但移除限制要权限密码
+  const r = toolbox.openFile(toolbox.protect(doc.fid, { ...base, ownerPassword: "o2", copy: false }).bytes)
+  check(!r.needsPassword && r.restricted && !r.owner, "只有权限限制的文件：能打开，标出有限制")
+  check(err(() => toolbox.unprotect(r.fid)).includes("权限密码") && toolbox.authOwner(r.fid, "错的") === null, "移除限制要权限密码，错的不行")
+  check(toolbox.authOwner(r.fid, "o2")?.owner === true, "输入权限密码后可以移除")
+  const plain = new mupdf.PDFDocument(toolbox.unprotect(r.fid).bytes)
+  check(plain.getTrailer().get("Encrypt").isNull() && plain.hasPermission("copy"), "移除限制后没有加密")
+  // 有打开密码的文件：输入密码后移除
+  const d2 = new mupdf.PDFDocument(toolbox.unprotect(enc.fid).bytes)
+  check(!d2.needsPassword() && d2.getTrailer().get("Encrypt").isNull(), "有打开密码的文件输入密码后移除加密")
+  for (const f of [scan, big, enc, doc, r]) toolbox.closeFile(f.fid)
 }
 
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")

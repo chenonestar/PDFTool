@@ -139,3 +139,31 @@ func TestRecentConcurrentAndRemove(t *testing.T) {
 		t.Fatalf("temp files left: %v", tmp)
 	}
 }
+
+func TestWriteNewNumbersDuplicates(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "合并.pdf")
+	os.WriteFile(target, []byte("old"), 0o644)
+	p2, err := s.WriteNew(target, strings.NewReader("a"))
+	if err != nil || filepath.Base(p2) != "合并 (2).pdf" {
+		t.Fatalf("second: %q %v", p2, err)
+	}
+	p3, err := s.WriteNew(target, strings.NewReader("b"))
+	if err != nil || filepath.Base(p3) != "合并 (3).pdf" {
+		t.Fatalf("third: %q %v", p3, err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "old" {
+		t.Fatalf("original overwritten: %q", got)
+	}
+	if got, _ := os.ReadFile(p3); string(got) != "b" {
+		t.Fatalf("content %q", got)
+	}
+	p4, err := s.WriteNew(filepath.Join(dir, "新.pdf"), strings.NewReader("c"))
+	if err != nil || filepath.Base(p4) != "新.pdf" {
+		t.Fatalf("fresh: %q %v", p4, err)
+	}
+}

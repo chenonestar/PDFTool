@@ -7,8 +7,12 @@
     getSettings,
     inWails,
     onEvent,
+    onFileDrop,
     pickImage,
+    pickImages,
     pickImageSavePath,
+    pickPDF,
+    pickPDFSavePath,
     pickPDFs,
     pickSavePath,
     readFile,
@@ -26,7 +30,11 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
-  import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
+  import Toolbox from "./lib/Toolbox.svelte"
+  import StampForm from "./lib/StampForm.svelte"
+  import StampPreview from "./lib/StampPreview.svelte"
+  import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./lib/stamp.svelte"
+  import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -58,11 +66,20 @@
   let searchBar: SearchBar | null = $state(null)
 
   // 对话框
-  let pw: { resolve: (v: string | null) => void; error: string; name: string } | null = $state(null)
+  let pw: { resolve: (v: string | null) => void; error: string; name: string; owner: boolean } | null = $state(null)
   let pwValue = $state("")
   let fitAsk: { rich: RichChar[]; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
   let closeAsk: { tabs: Tab[]; quit: boolean } | null = $state(null)
   let settingsOpen = $state(false)
+  // 工具箱：打开过一次后一直挂载（隐藏时文件列表和选项都保留）
+  let toolboxOpen = $state(false)
+  let toolboxUsed = $state(false)
+  let toolbox: Toolbox | null = $state(null)
+  function openToolbox() {
+    toolboxOpen = toolboxUsed = true
+    editing = null
+    selection = null
+  }
   let settingsDraft: Settings | null = $state(null)
 
   const baseName = (p: string) => p.split(/[\\/]/).pop() || p
@@ -79,9 +96,10 @@
     statusSeq++
   }
 
-  function askPassword(name: string, error = ""): Promise<string | null> {
+  /** owner：问的是权限密码（移除限制、重新加密时） */
+  function askPassword(name: string, error = "", owner = false): Promise<string | null> {
     pwValue = ""
-    return new Promise((resolve) => (pw = { resolve, error, name }))
+    return new Promise((resolve) => (pw = { resolve, error, name, owner }))
   }
 
   // ---------- 打开 / 关闭 ----------
@@ -158,8 +176,10 @@
   }
 
   function activate(key: number) {
+    toolboxOpen = false
     if (key === activeKey) return
     editing = null
+    cropDraft = null
     selection = null
     fitAsk = null
     activeKey = key
@@ -412,8 +432,46 @@
     }
   }
 
+  // ---------- 裁剪 ----------
+
+  let cropDraft: { page: number; rect: Rect4 } | null = $state(null)
+  let cropScope: "page" | "all" | "range" = $state("page")
+  let cropRange = $state("")
+  const mmOf = (pt: number) => Math.round((pt / 72) * 25.4)
+
+  async function applyCrop(crop: boolean) {
+    const t = tab
+    if (!t || busy) return
+    const n = t.bounds.length
+    let pages: number[] | null
+    if (cropScope === "all") pages = t.bounds.map((_, i) => i)
+    else if (cropScope === "range") pages = parseRange(cropRange, n)
+    else pages = [cropDraft?.page ?? t.page]
+    if (!pages?.length) return say("", "页码范围写得不对，例如：1-3,5")
+    const from = cropDraft?.page ?? t.page
+    const rect = crop ? cropDraft?.rect ?? null : null
+    if (crop && !rect) return
+    busy = true
+    try {
+      const r = await engine.cropPages(t.docId, pages, from, rect)
+      await refreshDoc(t)
+      cropDraft = null
+      const what = pages.length === n && n > 1 ? "全部页面" : `第 ${rangeText(pages)} 页`
+      say(
+        crop ? `已裁剪${what}（共 ${r.done} 页）` : `已把${what}恢复为原始大小`,
+        r.skipped ? `${r.skipped} 页比裁剪区域小，没有裁剪` : "",
+      )
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
   function setTool(t: Tool) {
+    toolboxOpen = false
     tool = t
+    cropDraft = null
     imageSel = null
     editing = null
     selection = null
@@ -427,9 +485,153 @@
     if (kind === "undo" ? !t.hist.canUndo : !t.hist.canRedo) return
     editing = null
     t.hist = kind === "undo" ? await engine.undo(t.docId) : await engine.redo(t.docId)
-    t.search = null
-    bump(t)
+    // 撤销的可能是页面操作（页数、页面大小、方向会变），重新读取页面信息
+    await refreshDoc(t)
     say(kind === "undo" ? "已撤销" : "已重做")
+  }
+
+  // ---------- 页面操作 ----------
+
+  let verSeq = 1_000_000 // 页面结构变化后给每页一个新的版本号，让页面和缩略图都重新绘制
+  /** 页面增删、重排、旋转后重新读取页数和页面大小 */
+  async function refreshDoc(t: Tab) {
+    const info = await engine.info(t.docId)
+    const same = info.bounds.length === t.bounds.length && info.bounds.every((b, i) => b.every((v, k) => v === t.bounds[i][k]))
+    t.hist = { canUndo: info.canUndo, canRedo: info.canRedo, dirty: info.dirty }
+    t.search = null
+    t.outline = null // 书签可能也变了（撤销书签编辑、删除页面等），切到书签时重新读取
+    if (same) {
+      bump(t)
+      return
+    }
+    if (info.bounds.length !== t.bounds.length) t.marks = info.bounds.map(() => [])
+    t.bounds = info.bounds
+    t.versions = info.bounds.map(() => ++verSeq)
+    t.outline = null
+    t.page = Math.min(t.page, info.bounds.length - 1)
+    imageSel = null
+    selection = null
+  }
+
+  /** 页码列表写成"1-3、5"的样子（从 1 开始） */
+  function rangeText(pages: number[]): string {
+    const out: string[] = []
+    const list = [...pages].sort((a, b) => a - b)
+    for (let i = 0; i < list.length; ) {
+      let j = i
+      while (j + 1 < list.length && list[j + 1] === list[j] + 1) j++
+      out.push(i === j ? `${list[i] + 1}` : `${list[i] + 1}-${list[j] + 1}`)
+      i = j + 1
+    }
+    return out.join("、")
+  }
+
+  /** 执行一个页面操作：run 返回 [状态栏文字, 之后选中的页]，返回 null 表示取消 */
+  async function pageAction(run: (t: Tab) => Promise<[string, number[]] | null>): Promise<number[] | null> {
+    const t = tab
+    if (!t || busy) return null
+    editing = null
+    busy = true
+    try {
+      const r = await run(t)
+      if (!r) return null
+      await refreshDoc(t)
+      say(r[0])
+      return r[1]
+    } catch (e) {
+      say("", (e as Error).message)
+      return null
+    } finally {
+      busy = false
+    }
+  }
+
+  const range = (at: number, n: number) => Array.from({ length: n }, (_, k) => at + k)
+  const stem = (name: string) => name.replace(/\.pdf$/i, "")
+
+  const pageOps: PageOps = {
+    get busy() {
+      return busy
+    },
+    remove: (pages) =>
+      pageAction(async (t) => {
+        await engine.deletePages(t.docId, pages)
+        return [`已删除第 ${rangeText(pages)} 页`, [Math.max(0, Math.min(...pages) - 1)]]
+      }),
+    rotate: (pages, delta) =>
+      pageAction(async (t) => {
+        await engine.rotatePages(t.docId, pages, delta)
+        return [`已旋转第 ${rangeText(pages)} 页`, pages]
+      }),
+    move: (pages, to) =>
+      pageAction(async (t) => {
+        const r = await engine.movePages(t.docId, pages, to)
+        if (r.at < 0) return null
+        return [`已移动第 ${rangeText(pages)} 页`, range(r.at, pages.length)]
+      }),
+    insertBlank: (at) =>
+      pageAction(async (t) => {
+        // 空白页和前一页一样大（插在最前面时和第一页一样）
+        const b = t.bounds[Math.max(0, at - 1)]
+        await engine.insertBlank(t.docId, at, [b[2] - b[0], b[3] - b[1]])
+        return [`已在第 ${at} 页后插入空白页`, [at]]
+      }),
+    insertPDF: (at) =>
+      pageAction(async (t) => {
+        const path = await pickPDF("插入其他 PDF 的页面")
+        if (!path) return null
+        const bytes = await readFile(path)
+        let pw = ""
+        for (;;) {
+          const r = await engine.insertPDF(t.docId, at, bytes.slice(0), pw)
+          if (!r.needPassword) return [`已插入「${baseName(path)}」的 ${r.count} 页`, range(at, r.count)]
+          const p = await askPassword(baseName(path), r.wrong ? "密码不正确，请重试" : "")
+          if (p === null) return null
+          pw = p
+        }
+      }),
+    insertImages: (at) =>
+      pageAction(async (t) => {
+        const paths = await pickImages("插入图片页（可多选）")
+        if (!paths.length) return null
+        const files = await Promise.all(paths.map(readFile))
+        await engine.insertImages(t.docId, at, files)
+        return [`已插入 ${files.length} 张图片页`, range(at, files.length)]
+      }),
+    setOutline: async (items, label) => {
+      const t = tab
+      if (!t || busy) return false
+      busy = true
+      try {
+        t.hist = await engine.setOutline(t.docId, items)
+        t.outline = await engine.outline(t.docId)
+        say(label)
+        return true
+      } catch (e) {
+        say("", (e as Error).message)
+        return false
+      } finally {
+        busy = false
+      }
+    },
+    extract: async (pages) => {
+      const t = tab
+      if (!t || busy) return null
+      const path = await pickPDFSavePath("提取页面另存为", `${stem(t.name)}_第${rangeText(pages).replace(/、/g, ",")}页.pdf`)
+      if (!path) return null
+      busy = true
+      try {
+        const r = await engine.extractPages(t.docId, pages)
+        await saveFile(path, r.bytes)
+        say(`已把第 ${rangeText(pages)} 页提取到「${baseName(path)}」`)
+        return null
+      } catch (e) {
+        say("", (e as Error).message)
+        return null
+      } finally {
+        busy = false
+      }
+    },
   }
 
   // ---------- 浏览 ----------
@@ -582,6 +784,71 @@
     }
   }
 
+  // ---------- 水印、页码 / 页眉页脚（当前文档，可撤销） ----------
+
+  let addOpen = $state(false)
+  let stampAsk: "watermark" | "hf" | null = $state(null)
+  let stampScope: "all" | "current" | "range" = $state("all")
+  let stampRange = $state("")
+  let stampPv = $state(0) // 预览范围里的第几页
+  let stampErr = $state("")
+
+  function openStamp(kind: "watermark" | "hf") {
+    addOpen = false
+    if (!tab) return
+    stampAsk = kind
+    stampErr = ""
+    stampPv = 0
+  }
+  /** 要加的页；范围不对时返回错误文字 */
+  function stampTargets(t: Tab, kind: "watermark" | "hf"): number[] | string {
+    const n = t.bounds.length
+    let pages: number[] =
+      stampScope === "current" ? [t.page] : stampScope === "range" ? (parseRange(stampRange, n) ?? []) : Array.from({ length: n }, (_, i) => i)
+    if (stampScope === "range" && !pages.length) return stampRange.trim() ? `页码范围「${stampRange}」不对` : "请输入页码范围"
+    if (kind === "hf") pages = hfPages(pages)
+    return pages.length ? pages : "范围里没有页面"
+  }
+  const stampTgt = $derived(tab && stampAsk ? stampTargets(tab, stampAsk) : [])
+  const stampPvPage = $derived(typeof stampTgt === "string" || !stampTgt.length ? -1 : stampTgt[Math.min(stampPv, stampTgt.length - 1)])
+  const stampKey = $derived(JSON.stringify([stampAsk, tab?.key, stampPvPage, stampAsk === "watermark" ? wmForm : hfForm, typeof stampTgt === "string" ? stampTgt : stampTgt.length]))
+
+  async function renderStampPreview(): Promise<Uint8Array | null> {
+    const t = tab
+    const kind = stampAsk
+    if (!t || !kind) return null
+    if (typeof stampTgt === "string") throw new Error(stampTgt)
+    const k = Math.min(stampPv, stampTgt.length - 1)
+    const b = t.bounds[stampTgt[k]]
+    const scale = Math.min(380 / (b[2] - b[0]), 460 / (b[3] - b[1])) * 1.5
+    const spec = kind === "hf" ? hfSpec(t.name, stampTgt.length) : wmSpec()
+    return (await engine.stampPreview(t.docId, stampTgt[k], kind, spec, scale, await wmImage(), k)).bytes
+  }
+
+  async function applyStamp() {
+    const t = tab
+    const kind = stampAsk
+    if (!t || !kind || busy) return
+    const pages = stampTargets(t, kind)
+    if (typeof pages === "string") return (stampErr = pages)
+    busy = true
+    stampErr = ""
+    try {
+      say(kind === "hf" ? "正在添加页码 / 页眉页脚…" : "正在添加水印…")
+      if (kind === "hf") await engine.headerFooter(t.docId, pages, hfSpec(t.name, pages.length))
+      else await engine.watermark(t.docId, pages, wmSpec(), await wmImage())
+      rememberForms()
+      stampAsk = null
+      await refreshDoc(t)
+      say(`已${kind === "hf" ? "添加页码 / 页眉页脚" : "添加水印"}：第 ${rangeText(pages)} 页（可撤销）`)
+    } catch (e) {
+      stampErr = (e as Error).message
+      say("")
+    } finally {
+      busy = false
+    }
+  }
+
   // ---------- 设置 ----------
 
   function openSettings() {
@@ -659,7 +926,8 @@
   }
 
   // 拖文件进窗口：
-  // - Windows 版由 Wails 把文件的完整路径通过 files-dropped 事件发过来，按路径打开（能记入最近文件、能直接保存）
+  // - Windows 版由 Wails 取得文件的完整路径（onFileDrop），按路径打开（能记入最近文件、能直接保存）；
+  //   工具箱开着时加入工具箱的文件列表
   // - 浏览器开发模式拿不到路径，只能按内容打开
   // Windows 版里如果 1 秒内没等到路径，也退回按内容打开，并提示保存时需要选位置
   let lastPathDrop = 0
@@ -668,6 +936,10 @@
     const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.name.toLowerCase().endsWith(".pdf"))
     if (!files.length) return
     e.preventDefault()
+    if (toolboxOpen && !inWails()) {
+      for (const f of files) await toolbox?.addBytes(await f.arrayBuffer(), f.name)
+      return
+    }
     if (inWails()) {
       if (Date.now() - lastPathDrop < 1500) return
       const got = await new Promise<boolean>((resolve) => {
@@ -678,7 +950,8 @@
       if (got) return
     }
     for (const f of files) {
-      if (await openBytes(await f.arrayBuffer(), f.name, "") && inWails()) say(`已打开「${f.name}」`, "没能获得拖入文件的路径，保存时需要选择位置")
+      if (toolboxOpen) await toolbox?.addBytes(await f.arrayBuffer(), f.name)
+      else if (await openBytes(await f.arrayBuffer(), f.name, "") && inWails()) say(`已打开「${f.name}」`, "没能获得拖入文件的路径，保存时需要选择位置")
     }
   }
 
@@ -701,10 +974,11 @@
         const q = new URLSearchParams(location.search).getAll("open")
         openPaths(q.length ? q : await startupFiles())
       })
-    const offDrop = onEvent("files-dropped", (paths) => {
+    const offDrop = onFileDrop((paths) => {
       lastPathDrop = Date.now()
       waitPathDrop?.(true)
-      openPaths(paths as string[])
+      if (toolboxOpen) toolbox?.addPaths(paths)
+      else openPaths(paths)
     })
     const offClose = onEvent("close-requested", () => {
       const dirty = tabs.filter((t) => t.hist.dirty)
@@ -796,6 +1070,17 @@
         </div>
       {/if}
     </div>
+    <div class="menu-wrap">
+      <button onclick={() => (addOpen = !addOpen)} disabled={!tab || busy} title="给当前文档加水印、页码、页眉页脚" data-testid="add-btn">添加 ▾</button>
+      {#if addOpen && tab}
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+        <div class="menu-bg" onclick={() => (addOpen = false)}></div>
+        <div class="menu small" data-testid="add-menu">
+          <button class="mi" onclick={() => openStamp("watermark")} data-testid="add-watermark"><span class="ck"></span>水印…</button>
+          <button class="mi" onclick={() => openStamp("hf")} data-testid="add-hf"><span class="ck"></span>页码 / 页眉页脚…</button>
+        </div>
+      {/if}
+    </div>
     {#if tab}
       <span class="pager">
         <button onclick={() => goPage(tab.page - 1)} disabled={tab.page <= 0} title="上一页">‹</button>
@@ -823,9 +1108,13 @@
       <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
       <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
       <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
+      <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
     <span class="grow"></span>
+    <button class:on={toolboxOpen} onclick={() => (toolboxOpen ? (toolboxOpen = false) : openToolbox())} title="工具箱：合并、拆分等批量处理" data-testid="toolbox-btn"
+      >工具箱</button
+    >
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
   </header>
 
@@ -834,10 +1123,28 @@
   {/if}
 
   <div class="body">
-    {#if tab}
+    {#if toolboxUsed}
+      <div class="tbwrap" class:hidden={!toolboxOpen}>
+        <Toolbox
+          bind:this={toolbox}
+          {engine}
+          {askPassword}
+          openFiles={tabs.filter((t) => t.path).map((t) => t.path)}
+          {fonts}
+          onopen={(p) => {
+            toolboxOpen = false
+            openPath(p)
+          }}
+          onclose={() => (toolboxOpen = false)}
+        />
+      </div>
+    {/if}
+    {#if toolboxOpen}
+      <!-- 工具箱占满主区域 -->
+    {:else if tab}
       {#if showSidebar}
         {#key tab.key}
-          <Sidebar {engine} {tab} onjump={(p) => viewer?.scrollToPage(p)} />
+          <Sidebar {engine} {tab} {pageOps} onjump={(p) => viewer?.scrollToPage(p)} />
         {/key}
       {/if}
       <main class="main" {onwheel}>
@@ -855,6 +1162,11 @@
             onadd={addAt}
             {imageOps}
             {onmark}
+            crop={cropDraft}
+            oncrop={(page, rect) => {
+              cropDraft = { page, rect }
+              cropScope = cropScope === "range" ? "range" : "page"
+            }}
             onpick={(t) => (editing = t)}
             onapply={applyEdit}
             oncancel={() => {
@@ -864,6 +1176,28 @@
             onselect={(s) => (selection = s)}
           />
         {/key}
+        {#if tool === "crop" && tab}
+          <div class="redact-bar cropbar" data-testid="crop-bar">
+            {#if cropDraft}
+              <span class="rb-count">保留 {mmOf(cropDraft.rect[2] - cropDraft.rect[0])} × {mmOf(cropDraft.rect[3] - cropDraft.rect[1])} 毫米（第 {cropDraft.page + 1} 页上拖出的区域）</span>
+            {:else}
+              <span class="rb-hint">在页面上拖出要保留的区域；其他页按同样的页边距裁剪</span>
+            {/if}
+            <span class="sep"></span>
+            <span>应用到</span>
+            <select bind:value={cropScope} data-testid="crop-scope">
+              <option value="page">{cropDraft ? `第 ${cropDraft.page + 1} 页` : "当前页"}</option>
+              <option value="all">全部页面</option>
+              <option value="range">指定页码</option>
+            </select>
+            {#if cropScope === "range"}
+              <input class="range" placeholder="如 1-3,5" bind:value={cropRange} data-testid="crop-range" />
+            {/if}
+            <button onclick={() => applyCrop(false)} disabled={busy} title="把所选页面恢复为原始大小（去掉裁剪）" data-testid="crop-reset">恢复原始大小</button>
+            <button onclick={() => (cropDraft = null)} disabled={!cropDraft}>清除框</button>
+            <button class="primary" onclick={() => applyCrop(true)} disabled={busy || !cropDraft} data-testid="crop-apply">裁剪</button>
+          </div>
+        {/if}
         {#if tool === "redact"}
           <div class="redact-bar" data-testid="redact-bar">
             <span class="rb-hint">在页面上拖出要涂黑的区域，点标记可取消</span>
@@ -883,7 +1217,10 @@
       <div class="empty">
         <h1>PDFTool</h1>
         <p>打开 PDF，或者把文件拖到这个窗口里。</p>
-        <button class="primary" onclick={() => openPaths()}>打开 PDF</button>
+        <div class="empty-acts">
+          <button class="primary" onclick={() => openPaths()}>打开 PDF</button>
+          <button class="ghost" onclick={openToolbox} data-testid="empty-toolbox">工具箱（合并、拆分…）</button>
+        </div>
         {#if recent.length}
           <div class="recent">
             <h4>最近打开</h4>
@@ -905,7 +1242,7 @@
     {#if warn}<span class="warn" data-testid="warn">⚠ {warn}</span>{/if}
     <span class="msg" data-testid="status-msg">{status}</span>
     {#if selection}<button class="copy" onclick={copySelection} data-testid="copy-btn">复制选中文字 (Ctrl+C)</button>{/if}
-    {#if tab}<span class="pos">第 {tab.page + 1} / {tab.bounds.length} 页 · {Math.round(tab.zoom * 100)}%</span>{/if}
+    {#if tab && !toolboxOpen}<span class="pos">第 {tab.page + 1} / {tab.bounds.length} 页 · {Math.round(tab.zoom * 100)}%</span>{/if}
   </footer>
 </div>
 
@@ -1006,6 +1343,42 @@
         <button class="ghost" onclick={() => resolveClose(false)} data-testid="close-discard">不保存</button>
         <!-- svelte-ignore a11y_autofocus -->
         <button class="primary" autofocus onclick={() => resolveClose(true)} data-testid="close-save">{closeAsk.tabs.length > 1 ? "全部保存" : "保存"}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if stampAsk && tab}
+  <div class="modal-bg">
+    <div class="modal stampdlg" data-testid="stamp-dialog">
+      <h3>{stampAsk === "watermark" ? "添加水印" : "添加页码 / 页眉页脚"}<span class="sub">「{tab.name}」</span></h3>
+      <div class="stampbody">
+        <div class="stampform">
+          <StampForm kind={stampAsk} {fonts} disabled={busy} />
+          <div class="sline">
+            <span class="slab">应用到</span>
+            <label><input type="radio" bind:group={stampScope} value="all" /> 全部页面</label>
+            <label><input type="radio" bind:group={stampScope} value="current" /> 当前页</label>
+            <label><input type="radio" bind:group={stampScope} value="range" data-testid="stamp-range-on" /> 指定页码</label>
+            {#if stampScope === "range"}<input class="range" placeholder="如 1-3,5" bind:value={stampRange} data-testid="stamp-range" />{/if}
+          </div>
+        </div>
+        <div class="stamppv">
+          <StampPreview render={renderStampPreview} key={stampKey} />
+          {#if typeof stampTgt !== "string" && stampTgt.length > 1}
+            <div class="pvnav">
+              <button onclick={() => (stampPv = Math.max(0, stampPv - 1))} disabled={stampPv <= 0}>‹</button>
+              <span>预览第 {stampPvPage + 1} 页（范围内第 {Math.min(stampPv, stampTgt.length - 1) + 1} / {stampTgt.length} 页）</span>
+              <button onclick={() => (stampPv = Math.min(stampTgt.length - 1, stampPv + 1))} disabled={stampPv >= stampTgt.length - 1} data-testid="stamp-pv-next">›</button>
+            </div>
+          {/if}
+        </div>
+      </div>
+      {#if stampErr}<p class="err" data-testid="stamp-err">⚠ {stampErr}</p>{/if}
+      <div class="row">
+        <span class="hint">添加后可以撤销（Ctrl+Z）；保存后写入文件</span>
+        <button class="ghost" onclick={() => (stampAsk = null)} disabled={busy}>取消</button>
+        <button class="primary" onclick={applyStamp} disabled={busy || typeof stampTgt === "string"} data-testid="stamp-apply">添加</button>
       </div>
     </div>
   </div>
@@ -1129,9 +1502,10 @@
         pw = null
       }}
     >
-      <h3>「{pw.name}」有密码保护</h3>
+      <h3>「{pw.name}」{pw.owner ? "有权限限制" : "有密码保护"}</h3>
+      {#if pw.owner}<p class="pwhint">修改它的密码或移除限制，需要输入权限密码（也叫所有者密码）。</p>{/if}
       <!-- svelte-ignore a11y_autofocus -->
-      <input class="pw" type="password" bind:value={pwValue} placeholder="请输入打开密码" autofocus data-testid="password" />
+      <input class="pw" type="password" bind:value={pwValue} placeholder={pw.owner ? "请输入权限密码" : "请输入打开密码"} autofocus data-testid="password" />
       {#if pw.error}<p class="err">{pw.error}</p>{/if}
       <div class="row">
         <button
@@ -1162,8 +1536,8 @@
     background: var(--panel);
     border-bottom: 1px solid var(--line);
     white-space: nowrap;
-    overflow-x: auto;
-    scrollbar-width: thin;
+    flex-wrap: wrap; /* 窗口窄时折成两行，按钮不被挤掉 */
+    row-gap: 4px;
   }
   .brand {
     font-weight: 700;
@@ -1214,6 +1588,7 @@
     padding: 2px 7px;
   }
   .seg {
+    flex: none;
     display: inline-flex;
     border: 1px solid var(--line);
     border-radius: 5px;
@@ -1307,6 +1682,18 @@
     background: var(--canvas);
     overflow: auto;
   }
+  .empty-acts {
+    display: flex;
+    gap: 8px;
+  }
+  .tbwrap {
+    flex: 1;
+    display: flex;
+    min-width: 0;
+  }
+  .tbwrap.hidden {
+    display: none;
+  }
   .empty h1 {
     color: var(--brand);
     margin-bottom: 4px;
@@ -1353,6 +1740,12 @@
     padding: 2px 6px;
     border: 1px solid var(--line);
     border-radius: 4px;
+  }
+  .cropbar {
+    border-color: var(--line);
+  }
+  .redact-bar input.range {
+    width: 90px;
   }
   .rb-hint {
     color: var(--muted);
@@ -1413,6 +1806,70 @@
     border-radius: 8px;
     width: 320px;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  }
+  .modal.stampdlg {
+    width: min(920px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+  }
+  .stampdlg h3 .sub {
+    font-weight: 400;
+    color: var(--muted);
+    font-size: 13px;
+    margin-left: 8px;
+  }
+  .stampbody {
+    display: flex;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .stampform {
+    flex: 1 1 400px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .stamppv {
+    flex: 1 1 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pvnav {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .sline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sline label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .slab {
+    width: 64px;
+    color: var(--muted);
+  }
+  .sline .range {
+    width: 110px;
+  }
+  .row .hint {
+    flex: 1;
+    color: var(--muted);
+    font-size: 12px;
+    align-self: center;
+  }
+  .pwhint {
+    font-size: 13px;
+    color: var(--muted);
   }
   .modal.wide {
     width: 460px;

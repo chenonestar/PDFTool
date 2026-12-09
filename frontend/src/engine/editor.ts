@@ -1,8 +1,9 @@
 // 文档编辑核心：在 Worker 中运行，也可以在 Node 中直接测试。
 import * as mupdf from "mupdf"
-import { FontResolver } from "./fonts.ts"
+import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
+import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
@@ -519,12 +520,13 @@ export class EditorDoc {
   }
 
   private fontRef(rs: RunStyle): mupdf.PDFObject {
+    // 撤销可能把之前加入的字体对象去掉了，所以每次都检查一下
     let ref = this.fontRefs.get(rs.face.id)
-    if (!ref) {
-      ref = this.doc.addFont(rs.font)
+    if (!isLiveFont(ref)) {
+      ref = embedFont(this.doc, rs.font)
       this.fontRefs.set(rs.face.id, ref)
     }
-    return ref
+    return ref!
   }
 
   private writeLines(pageIndex: number, para: Paragraph, lines: ReturnType<typeof layoutParagraph>, runStyles: RunStyle[], baselines: number[]) {
@@ -599,10 +601,9 @@ export class EditorDoc {
         const rs = runStyles[ri]
         const x = x0 + line.chars[k].x + k * spacing
         const m = mupdf.Matrix.concat([1, 0, 0, -1, x, baseline], inv)
-        const hex = line.chars
-          .slice(k, e)
-          .map((c) => rs.font.encodeCharacter(c.ch.codePointAt(0)!).toString(16).padStart(4, "0"))
-          .join("")
+        const gids = line.chars.slice(k, e).map((c) => rs.font.encodeCharacter(c.ch.codePointAt(0)!))
+        const hex = gids.map((g) => g.toString(16).padStart(4, "0")).join("")
+        noteGlyphs(this.doc, this.fontRef(rs), gids.map((g, j) => [g, line.chars[k + j].ch] as [number, string]))
         const [r, g, b] = rs.color
         if (rs.synthBold) out.push(`q /${boldGs(rs.size)} gs ${f(r)} ${f(g)} ${f(b)} RG`)
         out.push("BT")
@@ -1119,26 +1120,252 @@ export class EditorDoc {
     }
   }
 
+  // ---- 页面操作（都记入撤销记录） ----
+
+  private pageOp<T>(name: string, fn: () => T): T {
+    this.doc.beginOperation(name)
+    try {
+      const r = fn()
+      this.doc.endOperation()
+      return r
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.afterHistoryChange()
+    }
+  }
+
+  /** 去重、排序并检查页码 */
+  private pageList(pages: number[]): number[] {
+    const n = this.pageCount
+    const list = [...new Set(pages)].sort((a, b) => a - b)
+    if (!list.length) throw new Error("没有选中页面")
+    if (list.some((i) => !Number.isInteger(i) || i < 0 || i >= n)) throw new Error("页码超出范围")
+    return list
+  }
+
+  deletePages(pages: number[]) {
+    const list = this.pageList(pages)
+    if (list.length >= this.pageCount) throw new Error("不能删除全部页面，至少要留一页")
+    this.pageOp("删除页面", () => {
+      for (let k = list.length - 1; k >= 0; k--) this.doc.deletePage(list[k])
+    })
+  }
+
+  /** 旋转页面（改页面本身的 /Rotate，保存后生效）；delta 为 90 的倍数 */
+  rotatePages(pages: number[], delta: number) {
+    const list = this.pageList(pages)
+    this.pageOp("旋转页面", () => {
+      for (const i of list) {
+        const obj = this.doc.loadPage(i).getObject()
+        const cur = obj.getInheritable("Rotate")
+        const r = cur.isNumber() ? cur.asNumber() : 0
+        obj.put("Rotate", (((Math.round((r + delta) / 90) * 90) % 360) + 360) % 360)
+      }
+    })
+  }
+
+  /**
+   * 把选中的页移到 to 之前（to 为原来的页序号；等于页数表示移到最后），选中的页保持原来的先后顺序。
+   * 返回移动后它们的新位置（第一页的序号）；位置没变时返回 -1。
+   */
+  movePages(pages: number[], to: number): number {
+    const list = this.pageList(pages)
+    const n = this.pageCount
+    const sel = new Set(list)
+    const rest: number[] = []
+    for (let i = 0; i < n; i++) if (!sel.has(i)) rest.push(i)
+    const pos = rest.filter((i) => i < to).length
+    const order = [...rest.slice(0, pos), ...list, ...rest.slice(pos)]
+    if (order.every((v, i) => v === i)) return -1
+    this.pageOp("移动页面", () => this.doc.rearrangePages(order))
+    return pos
+  }
+
+  /** 在 at 位置插入空白页，大小为 size（宽、高，磅） */
+  insertBlank(at: number, size: [number, number], count = 1) {
+    at = Math.max(0, Math.min(this.pageCount, at))
+    this.pageOp("插入空白页", () => {
+      for (let k = 0; k < count; k++) this.doc.insertPage(at + k, this.doc.addPage([0, 0, size[0], size[1]], 0, {}, ""))
+    })
+  }
+
+  /** 插入另一个 PDF 的页面（pages 为空时插入全部）；返回插入的页数 */
+  insertPDF(at: number, bytes: Uint8Array, password = "", pages: number[] = []): number {
+    let src: mupdf.PDFDocument
+    try {
+      src = new mupdf.PDFDocument(bytes)
+    } catch {
+      throw new Error("无法读取这个 PDF 文件")
+    }
+    try {
+      if (src.needsPassword() && !src.authenticatePassword(password)) throw new Error(password ? "密码不正确" : "NEED_PASSWORD")
+      const total = src.countPages()
+      const list = pages.length ? pages.filter((i) => i >= 0 && i < total) : [...Array(total).keys()]
+      if (!list.length) throw new Error("没有可插入的页面")
+      at = Math.max(0, Math.min(this.pageCount, at))
+      this.pageOp("插入页面", () => {
+        const map = this.doc.newGraftMap() // 多页共用的字体、图片只复制一份
+        list.forEach((p, k) => map.graftPage(at + k, src, p))
+      })
+      return list.length
+    } finally {
+      src.destroy()
+    }
+  }
+
+  /**
+   * 把图片插入为新页面：每张图一页，A4 大小（方向随图片），图片居中、按比例缩到页面内，
+   * 不会放大到超过原始尺寸（按图片自带的分辨率，没有时按 96 dpi）。
+   */
+  insertImages(at: number, files: Uint8Array[]) {
+    const imgs = files.map((b, k) => {
+      try {
+        return new mupdf.Image(b)
+      } catch {
+        throw new Error(`第 ${k + 1} 张图片无法读取（支持 PNG、JPEG 等常见格式）`)
+      }
+    })
+    at = Math.max(0, Math.min(this.pageCount, at))
+    this.pageOp("插入图片页", () => {
+      imgs.forEach((img, k) => {
+        const iw = img.getWidth()
+        const ih = img.getHeight()
+        const dpi = (v: number) => (v > 1 ? v : 96)
+        const nw = (iw * 72) / dpi(img.getXResolution())
+        const nh = (ih * 72) / dpi(img.getYResolution())
+        const [pw, ph] = nw > nh ? [842, 595] : [595, 842]
+        const s = Math.min(1, pw / nw, ph / nh)
+        const w = nw * s
+        const h = nh * s
+        const f = (v: number) => (Math.round(v * 1000) / 1000).toString()
+        const ref = this.doc.addImage(img)
+        const obj = this.doc.addPage([0, 0, pw, ph], 0, { XObject: { Im0: ref } }, `q ${f(w)} 0 0 ${f(h)} ${f((pw - w) / 2)} ${f((ph - h) / 2)} cm /Im0 Do Q`)
+        this.doc.insertPage(at + k, obj)
+      })
+    })
+  }
+
+  /**
+   * 裁剪页面（设置 /CropBox，只改可见区域，不删除内容）。
+   * rect 为第 from 页上要保留的区域（页面显示坐标）；其他页按同样的上下左右页边距裁剪。
+   * rect 为 null 时恢复为原始大小（CropBox = MediaBox）。返回实际裁剪的页数和因页面太小跳过的页数。
+   */
+  cropPages(pages: number[], from: number, rect: Rect4 | null): { done: number; skipped: number } {
+    const list = this.pageList(pages)
+    let done = 0
+    let skipped = 0
+    const box = (o: mupdf.PDFObject): Rect4 | null => {
+      if (!o.isArray() || o.length < 4) return null
+      const v = [0, 1, 2, 3].map((i) => o.get(i).asNumber())
+      return [Math.min(v[0], v[2]), Math.min(v[1], v[3]), Math.max(v[0], v[2]), Math.max(v[1], v[3])]
+    }
+    const round = (r: Rect4) => r.map((v) => Math.round(v * 100) / 100)
+    let margins: number[] | null = null
+    if (rect) {
+      const b = this.pageBounds(from)
+      margins = [rect[0] - b[0], rect[1] - b[1], b[2] - rect[2], b[3] - rect[3]].map((v) => Math.max(0, v))
+    }
+    this.pageOp(rect ? "裁剪页面" : "恢复页面大小", () => {
+      for (const i of list) {
+        const page = this.doc.loadPage(i)
+        const obj = page.getObject()
+        const media = box(obj.getInheritable("MediaBox"))
+        if (!media) {
+          skipped++
+          continue
+        }
+        if (!margins) {
+          obj.put("CropBox", round(media))
+          done++
+          continue
+        }
+        const b = this.pageBounds(i)
+        const keep: Rect4 = [b[0] + margins[0], b[1] + margins[1], b[2] - margins[2], b[3] - margins[3]]
+        if (keep[2] - keep[0] < 10 || keep[3] - keep[1] < 10) {
+          skipped++
+          continue
+        }
+        // 显示坐标 → PDF 坐标，并限制在 MediaBox 内
+        const r = transformRect(keep, mupdf.Matrix.invert(page.getTransform()))
+        const c: Rect4 = [Math.max(r[0], media[0]), Math.max(r[1], media[1]), Math.min(r[2], media[2]), Math.min(r[3], media[3])]
+        if (c[2] - c[0] < 10 || c[3] - c[1] < 10) {
+          skipped++
+          continue
+        }
+        obj.put("CropBox", round(c))
+        done++
+      }
+      if (!done) throw new Error(rect ? "裁剪区域太小，或所选页面比这个区域小，没有页面被裁剪" : "没有可恢复的页面")
+    })
+    return { done, skipped }
+  }
+
+  /** 加水印（可撤销） */
+  async watermark(pages: number[], spec: WatermarkSpec, image?: Uint8Array) {
+    const list = this.pageList(pages)
+    const assets = await prepareWatermark(spec, this.fonts, image)
+    this.pageOp("添加水印", () => stampWatermark(this.doc, list, spec, assets))
+  }
+
+  /** 加页码 / 页眉页脚（可撤销） */
+  async headerFooter(pages: number[], spec: HeaderFooterSpec) {
+    const list = this.pageList(pages)
+    const shaper = await prepareHeaderFooter(spec, this.fonts)
+    this.pageOp("添加页码 / 页眉页脚", () => stampHeaderFooter(this.doc, list, spec, shaper))
+  }
+
+  /** 预览：把一页复制到临时文档，加上水印或页眉页脚后渲染成 PNG（不改当前文档） */
+  async stampPreview(pageIndex: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, scale: number, image?: Uint8Array, k = 0) {
+    return stampPreview(this.doc, pageIndex, kind, spec, this.fonts, scale, image, k)
+  }
+
+  /** 把选中的页提取为一个新的 PDF 文件（不改当前文档） */
+  extractPages(pages: number[]): Uint8Array {
+    const list = this.pageList(pages)
+    const out = new mupdf.PDFDocument()
+    try {
+      const map = out.newGraftMap()
+      for (const i of list) map.graftPage(-1, this.doc, i)
+      return out.saveToBuffer("garbage,compress").asUint8Array().slice()
+    } finally {
+      out.destroy()
+    }
+  }
+
   /** 书签目录，展开成带层级的列表 */
   outline(): OutlineEntry[] {
-    const out: OutlineEntry[] = []
-    type Item = NonNullable<ReturnType<mupdf.PDFDocument["loadOutline"]>>[number]
-    const walk = (items: Item[] | null | undefined, depth: number) => {
-      for (const it of items ?? []) {
-        let page = it.page
-        if (page === undefined && it.uri) {
-          try {
-            page = this.doc.resolveLink(it.uri)
-          } catch {
-            page = undefined
-          }
-        }
-        out.push({ title: (it.title ?? "").trim() || "（无标题）", page: page ?? -1, depth, hasChildren: !!it.down?.length })
-        walk(it.down, depth + 1)
+    const out: OutlineEntry[] = flatOutline(this.doc).map((o) => ({ ...o, ref: 0 }))
+    // 对应的书签对象（按同样的顺序遍历 /Outlines），编辑时用来沿用原来的跳转位置
+    const refs: number[] = []
+    const seen = new Set<number>()
+    const walkObj = (first: mupdf.PDFObject) => {
+      for (let it = first; it.isDictionary() && refs.length <= out.length; it = it.get("Next")) {
+        const num = it.asIndirect()
+        if (!num || seen.has(num)) break // 损坏的书签链（循环引用）
+        seen.add(num)
+        refs.push(num)
+        walkObj(it.get("First"))
       }
     }
-    walk(this.doc.loadOutline(), 0)
+    const outlines = this.doc.getTrailer().get("Root").get("Outlines")
+    if (outlines.isDictionary()) walkObj(outlines.get("First"))
+    if (refs.length === out.length) out.forEach((o, i) => (o.ref = refs[i]))
     return out
+  }
+
+  /**
+   * 按编辑后的书签列表（带层级）重写整个书签目录。ref 不为 0 的书签沿用原对象的跳转位置
+   * （/Dest 或 /A）和颜色、样式；其余的跳到 page 页顶部。记入撤销记录。
+   */
+  setOutline(items: OutlineEntry[]) {
+    this.pageOp("编辑书签", () =>
+      writeOutline(
+        this.doc,
+        items.map((e) => ({ ...e, src: e.ref > 0 ? this.doc.newIndirect(e.ref).resolve() : undefined })),
+      ),
+    )
   }
 
   /** 在一页中搜索，返回每处结果的矩形（一处可能跨行，有多个矩形） */
@@ -1252,6 +1479,8 @@ export interface OutlineEntry {
   page: number // -1 表示没有对应页面（例如外部链接）
   depth: number
   hasChildren: boolean
+  ref: number // 书签对象的编号（新建或改了目标页的书签为 0）；保存时沿用原书签的跳转位置
+  open: boolean // 在阅读器里默认展开
 }
 
 function quadRect(q: number[]): Rect4 {
@@ -1288,6 +1517,145 @@ function emptyReport(): EditReport {
   return {
     applied: true, extraLines: 0, compressScale: null, compressed: 1, lines: 0, overflow: false, shrink: 1,
     moved: 0, movedBy: 0, shiftBlocked: "", fonts: [], synthBold: false, missingChars: "",
+  }
+}
+
+/** 文档的书签，展开成带层级的列表（不含对象编号） */
+export function flatOutline(doc: mupdf.PDFDocument): Omit<OutlineEntry, "ref">[] {
+  const out: Omit<OutlineEntry, "ref">[] = []
+  type Item = NonNullable<ReturnType<mupdf.PDFDocument["loadOutline"]>>[number]
+  const walk = (items: Item[] | null | undefined, depth: number) => {
+    for (const it of items ?? []) {
+      let page = it.page
+      if (page === undefined && it.uri) {
+        try {
+          page = doc.resolveLink(it.uri)
+        } catch {
+          page = undefined
+        }
+      }
+      out.push({ title: (it.title ?? "").trim() || "（无标题）", page: page ?? -1, depth, hasChildren: !!it.down?.length, open: it.open })
+      walk(it.down, depth + 1)
+    }
+  }
+  let items: Item[] | null = null
+  try {
+    items = doc.loadOutline()
+  } catch {
+    items = null // 损坏的书签不影响其他功能
+  }
+  walk(items, 0)
+  return out
+}
+
+/** 要写入的书签：src 为原书签对象时沿用它的跳转位置（/Dest 或 /A）和颜色、样式 */
+export interface OutlineWrite {
+  title: string
+  page: number
+  depth: number
+  open: boolean
+  src?: mupdf.PDFObject
+}
+
+/** 按带层级的列表重写整个书签目录（空列表表示删除全部书签） */
+export function writeOutline(doc: mupdf.PDFDocument, items: OutlineWrite[]) {
+  const root = doc.getTrailer().get("Root")
+  if (!items.length) {
+    root.delete("Outlines")
+    return
+  }
+  // 按层级建树
+  type Node = { e: OutlineWrite; kids: Node[]; obj?: mupdf.PDFObject }
+  const top: Node[] = []
+  const stack: Node[] = []
+  for (const e of items) {
+    const n: Node = { e, kids: [] }
+    const depth = Math.min(Math.max(0, e.depth), stack.length)
+    stack.length = depth
+    ;(depth ? stack[depth - 1].kids : top).push(n)
+    stack.push(n)
+  }
+  const pages = doc.countPages()
+  const write = (list: Node[], parent: mupdf.PDFObject): number => {
+    let visible = 0
+    list.forEach((n) => {
+      const o = doc.addObject(doc.newDictionary())
+      n.obj = o
+      o.put("Title", doc.newString(n.e.title))
+      o.put("Parent", parent)
+      const old = n.e.src
+      if (old?.isDictionary() && (!old.get("Dest").isNull() || !old.get("A").isNull())) {
+        for (const k of ["Dest", "A", "C", "F", "SE"]) if (!old.get(k).isNull()) o.put(k, old.get(k))
+      } else if (n.e.page >= 0 && n.e.page < pages) {
+        const dest = doc.newArray()
+        dest.push(doc.findPage(n.e.page))
+        dest.push(doc.newName("XYZ"))
+        dest.push(doc.newNull())
+        dest.push(doc.newNull())
+        dest.push(doc.newNull())
+        o.put("Dest", dest)
+      }
+    })
+    list.forEach((n, i) => {
+      const o = n.obj!
+      if (i > 0) o.put("Prev", list[i - 1].obj!)
+      if (i < list.length - 1) o.put("Next", list[i + 1].obj!)
+      if (n.kids.length) {
+        const below = write(n.kids, o)
+        o.put("First", n.kids[0].obj!)
+        o.put("Last", n.kids[n.kids.length - 1].obj!)
+        // Count：展开时为可见的子孙数，折叠时为负数
+        o.put("Count", n.e.open ? below : -below)
+        if (n.e.open) visible += below
+      }
+      visible++
+    })
+    return visible
+  }
+  let outlines = root.get("Outlines")
+  if (!outlines.isDictionary()) {
+    outlines = doc.addObject(doc.newDictionary())
+    outlines.put("Type", doc.newName("Outlines"))
+    root.put("Outlines", outlines)
+  }
+  const count = write(top, outlines)
+  outlines.put("First", top[0].obj!)
+  outlines.put("Last", top[top.length - 1].obj!)
+  outlines.put("Count", count)
+}
+
+/**
+ * 预览水印 / 页眉页脚：复制一页到临时文档上加，渲染成 PNG。
+ * k：这一页在应用范围里是第几页（预览页码用）
+ */
+export async function stampPreview(
+  doc: mupdf.PDFDocument,
+  pageIndex: number,
+  kind: "watermark" | "hf",
+  spec: WatermarkSpec | HeaderFooterSpec,
+  fonts: FontResolver,
+  scale: number,
+  image?: Uint8Array,
+  k = 0,
+): Promise<Uint8Array> {
+  const out = new mupdf.PDFDocument()
+  try {
+    out.graftPage(0, doc, pageIndex)
+    if (kind === "watermark") {
+      const s = spec as WatermarkSpec
+      stampWatermark(out, [0], s, await prepareWatermark(s, fonts, image))
+    } else {
+      // 预览范围里第 k 页：页码顺延（总页数由界面按范围算好放在 spec.total 里）
+      const s = { ...(spec as HeaderFooterSpec) }
+      s.start += k
+      stampHeaderFooter(out, [0], s, await prepareHeaderFooter(s, fonts))
+    }
+    const pix = out.loadPage(0).toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true)
+    const png = pix.asPNG().slice()
+    pix.destroy()
+    return png
+  } finally {
+    out.destroy()
   }
 }
 

@@ -1,6 +1,8 @@
 // PDF 引擎 Worker：所有 mupdf 操作都在这里执行，界面线程不卡。
-import { EditorDoc, type EditMode } from "./editor.ts"
+import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
+import * as toolbox from "./toolbox.ts"
+import type { HeaderFooterSpec, WatermarkSpec } from "./stamp.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -124,6 +126,69 @@ const methods = {
     const n = d.redact(areas)
     return { count: n, ...state(d) }
   },
+  deletePages(id: number, pages: number[]) {
+    const d = get(id)
+    d.deletePages(pages)
+    return state(d)
+  },
+  rotatePages(id: number, pages: number[], delta: number) {
+    const d = get(id)
+    d.rotatePages(pages, delta)
+    return state(d)
+  },
+  movePages(id: number, pages: number[], to: number) {
+    const d = get(id)
+    const at = d.movePages(pages, to)
+    return { at, ...state(d) }
+  },
+  insertBlank(id: number, at: number, size: [number, number], count = 1) {
+    const d = get(id)
+    d.insertBlank(at, size, count)
+    return state(d)
+  },
+  /** 插入另一个 PDF；需要密码而没给或密码不对时 needPassword 为 true */
+  insertPDF(id: number, at: number, bytes: ArrayBuffer, password = "") {
+    const d = get(id)
+    try {
+      const count = d.insertPDF(at, new Uint8Array(bytes), password)
+      return { count, needPassword: false, wrong: false, ...state(d) }
+    } catch (e) {
+      const m = (e as Error).message
+      if (m === "NEED_PASSWORD" || m === "密码不正确") return { count: 0, needPassword: true, wrong: m !== "NEED_PASSWORD", ...state(d) }
+      throw e
+    }
+  },
+  insertImages(id: number, at: number, files: ArrayBuffer[]) {
+    const d = get(id)
+    d.insertImages(at, files.map((b) => new Uint8Array(b)))
+    return state(d)
+  },
+  cropPages(id: number, pages: number[], from: number, rect: Rect4 | null) {
+    const d = get(id)
+    const r = d.cropPages(pages, from, rect)
+    return { ...r, ...state(d) }
+  },
+  async watermark(id: number, pages: number[], spec: WatermarkSpec, image?: ArrayBuffer) {
+    const d = get(id)
+    await d.watermark(pages, spec, image ? new Uint8Array(image) : undefined)
+    return state(d)
+  },
+  async headerFooter(id: number, pages: number[], spec: HeaderFooterSpec) {
+    const d = get(id)
+    await d.headerFooter(pages, spec)
+    return state(d)
+  },
+  async stampPreview(id: number, page: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, scale: number, image?: ArrayBuffer, k = 0) {
+    return { bytes: await get(id).stampPreview(page, kind, spec, scale, image ? new Uint8Array(image) : undefined, k) }
+  },
+  extractPages(id: number, pages: number[]) {
+    return { bytes: get(id).extractPages(pages) }
+  },
+  setOutline(id: number, items: OutlineEntry[]) {
+    const d = get(id)
+    d.setOutline(items)
+    return state(d)
+  },
   outline(id: number) {
     return get(id).outline()
   },
@@ -132,6 +197,43 @@ const methods = {
   },
   select(id: number, page: number, a: [number, number], b: [number, number]) {
     return get(id).select(page, a, b)
+  },
+  // ---- 工具箱 ----
+  tbOpen(bytes: ArrayBuffer) {
+    return toolbox.openFile(new Uint8Array(bytes))
+  },
+  tbAuth(fid: number, password: string) {
+    return toolbox.authFile(fid, password)
+  },
+  tbClose(fid: number) {
+    toolbox.closeFile(fid)
+  },
+  tbParts(fid: number, plan: toolbox.SplitPlan) {
+    return toolbox.splitParts(fid, plan).map((p) => ({ label: p.label, pages: p.pages.length }))
+  },
+  tbMerge(list: { fid: number; name: string }[], fileBookmarks: boolean) {
+    return toolbox.merge(list, fileBookmarks)
+  },
+  tbSplit(fid: number, plan: toolbox.SplitPlan) {
+    return { parts: toolbox.split(fid, plan) }
+  },
+  tbAuthOwner(fid: number, password: string) {
+    return toolbox.authOwner(fid, password)
+  },
+  tbCompress(fid: number, opts: { dpi: number; quality: number }) {
+    return toolbox.compress(fid, opts)
+  },
+  tbProtect(fid: number, opts: toolbox.ProtectOptions) {
+    return toolbox.protect(fid, opts)
+  },
+  tbUnprotect(fid: number) {
+    return toolbox.unprotect(fid)
+  },
+  async tbPreview(fid: number, page: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, scale: number, image?: ArrayBuffer, k = 0) {
+    return { bytes: await toolbox.preview(fid, page, kind, spec, await fonts(), scale, image ? new Uint8Array(image) : undefined, k) }
+  },
+  async tbStamp(fid: number, pages: number[], kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, image?: ArrayBuffer) {
+    return toolbox.stamp(fid, pages, kind, spec, await fonts(), image ? new Uint8Array(image) : undefined)
   },
   close(id: number) {
     docs.get(id)?.doc.destroy()
@@ -145,9 +247,10 @@ self.onmessage = async (e: MessageEvent) => {
   try {
     const result = await (methods[method] as (...a: unknown[]) => unknown)(...args)
     const transfer: Transferable[] = []
-    const r = result as { data?: Uint8ClampedArray; bytes?: Uint8Array } | undefined
+    const r = result as { data?: Uint8ClampedArray; bytes?: Uint8Array; parts?: { bytes: Uint8Array }[] } | undefined
     if (r?.data?.buffer) transfer.push(r.data.buffer as ArrayBuffer)
     if (r?.bytes?.buffer) transfer.push(r.bytes.buffer as ArrayBuffer)
+    for (const p of r?.parts ?? []) if (p.bytes?.buffer) transfer.push(p.bytes.buffer as ArrayBuffer)
     ;(self as unknown as Worker).postMessage({ seq, result }, transfer)
   } catch (err) {
     ;(self as unknown as Worker).postMessage({ seq, error: err instanceof Error ? err.message : String(err) })

@@ -158,3 +158,72 @@ export function httpFontProvider(base = ""): FontProvider {
     },
   }
 }
+
+// MuPDF 的 addFont 在每个文档里按字体缓存引用；撤销加字体的操作后缓存不清，再加同一个字体会拿到已不存在的对象。
+// 所以先检查拿到的对象确实是字体；不是的话，从一个专用的临时文档里复制一份字体对象过来。
+const fontSources = new WeakMap<mupdf.Font, { doc: mupdf.PDFDocument; ref: mupdf.PDFObject }>()
+export function isLiveFont(ref: mupdf.PDFObject | undefined): boolean {
+  if (!ref) return false
+  const o = ref.resolve()
+  return o.isDictionary() && o.get("Type").isName() && o.get("Type").asName() === "Font"
+}
+export function embedFont(doc: mupdf.PDFDocument, font: mupdf.Font): mupdf.PDFObject {
+  const ref = doc.addFont(font)
+  if (isLiveFont(ref)) return ref
+  let src = fontSources.get(font)
+  if (!src) {
+    const d = new mupdf.PDFDocument()
+    src = { doc: d, ref: d.addFont(font) }
+    fontSources.set(font, src)
+  }
+  return doc.graftObject(src.ref)
+}
+
+// MuPDF 为部分字体（如 AR PL UMing、文泉驿）生成的 ToUnicode 把英文、数字映射错了（复制出来是乱码），
+// 所以由我们记下写入的每个字形对应的字，给字体对象写一份自己的 ToUnicode。
+const glyphText = new WeakMap<mupdf.PDFDocument, Map<number, Map<number, string>>>()
+export function noteGlyphs(doc: mupdf.PDFDocument, fontRef: mupdf.PDFObject, pairs: Iterable<[number, string]>) {
+  if (!fontRef.isIndirect()) return
+  let byFont = glyphText.get(doc)
+  if (!byFont) glyphText.set(doc, (byFont = new Map()))
+  const num = fontRef.asIndirect()
+  let m = byFont.get(num)
+  if (!m) byFont.set(num, (m = new Map()))
+  let changed = false
+  for (const [gid, ch] of pairs) {
+    if (gid && m.get(gid) !== ch) {
+      m.set(gid, ch)
+      changed = true
+    }
+  }
+  const font = fontRef.resolve()
+  if (!changed && !font.get("ToUnicode").isNull()) return
+  const hex = (s: string) => [...s].map((c) => {
+    const cp = c.codePointAt(0)!
+    if (cp < 0x10000) return cp.toString(16).padStart(4, "0")
+    const v = cp - 0x10000
+    return ((0xd800 + (v >> 10)).toString(16) + (0xdc00 + (v & 0x3ff)).toString(16)).padStart(8, "0")
+  }).join("")
+  const entries = [...m.entries()].sort((a, b) => a[0] - b[0]).map(([g, c]) => `<${g.toString(16).padStart(4, "0")}> <${hex(c)}>`)
+  const blocks: string[] = []
+  for (let i = 0; i < entries.length; i += 100) {
+    const part = entries.slice(i, i + 100)
+    blocks.push(`${part.length} beginbfchar\n${part.join("\n")}\nendbfchar`)
+  }
+  const cmap = `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+${blocks.join("\n")}
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+`
+  font.put("ToUnicode", doc.addStream(cmap, {}))
+}

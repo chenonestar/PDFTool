@@ -21,12 +21,7 @@ func NewApp() *App { return &App{} }
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	fitWindow(ctx)
-	// 拖进窗口的文件：把 PDF 路径交给前端打开
-	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) {
-		if files := pdfArgs(paths); len(files) > 0 {
-			runtime.EventsEmit(ctx, "files-dropped", files)
-		}
-	})
+	// 拖进窗口的文件由前端用 Wails 的 OnFileDrop 直接取得路径（见 frontend/src/lib/backend.ts）
 }
 
 // beforeClose 在关闭窗口前调用：有未保存的修改时阻止关闭，让前端询问用户。
@@ -80,6 +75,29 @@ var imageFilter = []runtime.FileFilter{{DisplayName: "图片 (*.png;*.jpg;*.jpeg
 func (a *App) OpenImageDialog() (string, error) {
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择图片", Filters: imageFilter})
 }
+
+// OpenImagesDialog 选择多张图片（插入图片页用）。
+func (a *App) OpenImagesDialog(title string) ([]string, error) {
+	return runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: imageFilter})
+}
+
+// PickPDFDialog 选择一个 PDF（插入其他 PDF 的页面用），返回空字符串表示取消。
+func (a *App) PickPDFDialog(title string) (string, error) {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: pdfFilter})
+}
+
+// SavePDFDialog 保存一个新的 PDF（提取页面、工具箱输出等），返回空字符串表示取消。
+func (a *App) SavePDFDialog(title, defaultName string) (string, error) {
+	return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{Title: title, DefaultFilename: defaultName, Filters: pdfFilter})
+}
+
+// PickFolderDialog 选择文件夹（工具箱的输出位置），返回空字符串表示取消。
+func (a *App) PickFolderDialog(title string) (string, error) {
+	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: title})
+}
+
+// RevealInFolder 在文件管理器中显示文件。
+func (a *App) RevealInFolder(path string) error { return revealInFolder(path) }
 
 // SaveImageDialog 导出图片的保存位置，返回空字符串表示取消。
 func (a *App) SaveImageDialog(defaultName string) (string, error) {

@@ -29,9 +29,13 @@ export function createEngine(): Engine {
             new Promise((resolve, reject) => {
               const s = ++seq
               pending.set(s, { resolve, reject })
-              const transfer = args.filter((a): a is ArrayBuffer => a instanceof ArrayBuffer)
+              // 文件内容（ArrayBuffer，或一组 ArrayBuffer）直接转交给 Worker，不复制
+              const isBuffers = (a: unknown): a is ArrayBuffer[] => Array.isArray(a) && a.length > 0 && a.every((x) => x instanceof ArrayBuffer)
+              const transfer = args.flatMap((a) => (a instanceof ArrayBuffer ? [a] : isBuffers(a) ? a : []))
               // 界面里的 $state 对象是代理，不能直接发给 Worker，先转成普通对象
-              const plain = args.map((a) => (a && typeof a === "object" && !(a instanceof ArrayBuffer) && !ArrayBuffer.isView(a) ? JSON.parse(JSON.stringify(a)) : a))
+              const plain = args.map((a) =>
+                a && typeof a === "object" && !(a instanceof ArrayBuffer) && !ArrayBuffer.isView(a) && !isBuffers(a) ? JSON.parse(JSON.stringify(a)) : a,
+              )
               worker.postMessage({ seq: s, method, args: plain }, transfer)
             }),
         )

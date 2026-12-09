@@ -23,9 +23,11 @@
     imageOps: ImageOps
     marks: Rect4[]
     onmark: (page: number, r: Rect4 | null, remove?: number) => void
+    crop?: Rect4 | null // 裁剪工具：本页上拖出的保留区域
+    oncrop?: (page: number, r: Rect4) => void
     root?: HTMLElement | null // 懒加载用的滚动容器
   }
-  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, root = null }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null }: Props = $props()
 
   let el: HTMLDivElement
   let inner: HTMLDivElement
@@ -48,6 +50,7 @@
   const canEdit = $derived(tool === "edit" && rotate === 0)
   const canAdd = $derived(tool === "add" && rotate === 0)
   const canRedact = $derived(tool === "redact" && rotate === 0)
+  const canCrop = $derived(tool === "crop" && rotate === 0)
 
   onMount(() => {
     const io = new IntersectionObserver((es) => (visible = es[0].isIntersecting), { root, rootMargin: "600px 0px" })
@@ -102,11 +105,12 @@
   let pending = false
   let last: [number, number] | null = null
   function down(e: MouseEvent) {
-    if (canEdit || tool === "image" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact)) return
+    if (canEdit || tool === "image" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact) || (tool === "crop" && !canCrop)) return
     if ((e.target as HTMLElement).closest(".editor,.mark")) return
     e.preventDefault()
     if (canAdd) return startBox(e, "add")
     if (canRedact) return startBox(e, "redact")
+    if (canCrop) return startBox(e, "crop")
     dragFrom = toPage(e)
     onselect(null)
     window.addEventListener("mousemove", move)
@@ -115,11 +119,13 @@
 
   // ---- 添加文字：点一下（宽度到右边距）或拖出一个框 ----
   let draft: Rect4 | null = $state(null)
-  function startBox(e: MouseEvent, kind: "add" | "redact") {
+  function startBox(e: MouseEvent, kind: "add" | "redact" | "crop") {
     const a = toPage(e)
     draft = [a[0], a[1], a[0], a[1]]
     const mv = (ev: MouseEvent) => {
       const b = toPage(ev)
+      // 裁剪框限制在页面内
+      if (kind === "crop") b.splice(0, 2, Math.min(Math.max(b[0], bounds[0]), bounds[2]), Math.min(Math.max(b[1], bounds[1]), bounds[3]))
       draft = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]
     }
     window.addEventListener("mousemove", mv)
@@ -131,6 +137,10 @@
         draft = null
         if (kind === "redact") {
           if (d[2] - d[0] > 2 && d[3] - d[1] > 2) onmark(index, d)
+          return
+        }
+        if (kind === "crop") {
+          if (d[2] - d[0] > 10 && d[3] - d[1] > 10) oncrop?.(index, d)
           return
         }
         const right = bounds[2] - 54 // 默认到右边距（约 1.9 厘米）
@@ -165,7 +175,7 @@
 
 <div class="page" bind:this={el} style="width:{outerW}px;height:{outerH}px" data-page={index}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="inner" bind:this={inner} style={innerStyle} class:selectable={tool === "select"} class:adding={canAdd} class:redacting={canRedact} onmousedown={down}>
+  <div class="inner" bind:this={inner} style={innerStyle} class:selectable={tool === "select"} class:adding={canAdd} class:redacting={canRedact || canCrop} onmousedown={down}>
     <canvas bind:this={canvas} style="width:{w}px;height:{h}px"></canvas>
     {#each hits as hit, hi (hi)}
       {#each hit as r, ri (ri)}
@@ -177,8 +187,16 @@
         <div class="sel" style={box(r)}></div>
       {/each}
     {/if}
+    {#if crop && !draft}
+      <!-- 裁剪：保留区域以外调暗 -->
+      <div class="shade" style="left:0;top:0;width:{w}px;height:{(crop[1] - bounds[1]) * zoom}px"></div>
+      <div class="shade" style="left:0;top:{(crop[3] - bounds[1]) * zoom}px;width:{w}px;bottom:0"></div>
+      <div class="shade" style="left:0;top:{(crop[1] - bounds[1]) * zoom}px;width:{(crop[0] - bounds[0]) * zoom}px;height:{(crop[3] - crop[1]) * zoom}px"></div>
+      <div class="shade" style="left:{(crop[2] - bounds[0]) * zoom}px;top:{(crop[1] - bounds[1]) * zoom}px;right:0;height:{(crop[3] - crop[1]) * zoom}px"></div>
+      <div class="cropbox" style={box(crop)} data-testid="crop-box"></div>
+    {/if}
     {#if draft}
-      <div class="draft" class:red={tool === "redact"} style={box(draft)}></div>
+      <div class="draft" class:red={tool === "redact"} class:crop={tool === "crop"} style={box(draft)}></div>
     {/if}
     {#each marks as m, mi (mi)}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -247,6 +265,17 @@
   .draft.red {
     border-color: #c0392b;
     background: rgba(192, 57, 43, 0.12);
+  }
+  .shade {
+    position: absolute;
+    background: rgb(0 0 0 / 0.38);
+    pointer-events: none;
+  }
+  .cropbox,
+  .draft.crop {
+    position: absolute;
+    border: 1.5px dashed var(--accent);
+    pointer-events: none;
   }
   .mark {
     position: absolute;
