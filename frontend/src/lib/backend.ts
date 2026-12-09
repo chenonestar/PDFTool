@@ -17,6 +17,8 @@ interface WailsApp {
 }
 interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
+  OnFileDrop(cb: (x: number, y: number, paths: string[]) => void, useDropTarget: boolean): void
+  OnFileDropOff(): void
 }
 const wails = (): WailsApp | undefined => (window as unknown as { go?: { main?: { App?: WailsApp } } }).go?.main?.App
 const runtime = (): WailsRuntime | undefined => (window as unknown as { runtime?: WailsRuntime }).runtime
@@ -104,9 +106,24 @@ export function confirmQuit() {
   else window.close()
 }
 
-/** 订阅 Go 端事件（close-requested、files-dropped）。浏览器模式下没有这些事件。 */
+/** 订阅 Go 端事件（close-requested）。浏览器模式下没有这些事件。 */
 export function onEvent(name: string, cb: (...data: unknown[]) => void): () => void {
   return runtime()?.EventsOn(name, cb) ?? (() => {})
+}
+
+/**
+ * 拖进窗口的文件的完整路径（只有 Windows 版有）。
+ * 必须由页面调用 Wails 的 OnFileDrop：它在 drop 事件里把文件交给 WebView2 取得路径，
+ * 不注册的话 Go 端收不到任何拖放消息。
+ */
+export function onFileDrop(cb: (paths: string[]) => void): () => void {
+  const rt = runtime()
+  if (!rt?.OnFileDrop) return () => {}
+  rt.OnFileDrop((_x, _y, paths) => {
+    const pdfs = (paths ?? []).filter((p) => /\.pdf$/i.test(p))
+    if (pdfs.length) cb(pdfs)
+  }, false)
+  return () => rt.OnFileDropOff()
 }
 
 export async function copyText(text: string) {

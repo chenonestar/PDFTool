@@ -7,6 +7,7 @@
     getSettings,
     inWails,
     onEvent,
+    onFileDrop,
     pickImage,
     pickImages,
     pickImageSavePath,
@@ -856,7 +857,8 @@
   }
 
   // 拖文件进窗口：
-  // - Windows 版由 Wails 把文件的完整路径通过 files-dropped 事件发过来，按路径打开（能记入最近文件、能直接保存）
+  // - Windows 版由 Wails 取得文件的完整路径（onFileDrop），按路径打开（能记入最近文件、能直接保存）；
+  //   工具箱开着时加入工具箱的文件列表
   // - 浏览器开发模式拿不到路径，只能按内容打开
   // Windows 版里如果 1 秒内没等到路径，也退回按内容打开，并提示保存时需要选位置
   let lastPathDrop = 0
@@ -879,7 +881,8 @@
       if (got) return
     }
     for (const f of files) {
-      if (await openBytes(await f.arrayBuffer(), f.name, "") && inWails()) say(`已打开「${f.name}」`, "没能获得拖入文件的路径，保存时需要选择位置")
+      if (toolboxOpen) await toolbox?.addBytes(await f.arrayBuffer(), f.name)
+      else if (await openBytes(await f.arrayBuffer(), f.name, "") && inWails()) say(`已打开「${f.name}」`, "没能获得拖入文件的路径，保存时需要选择位置")
     }
   }
 
@@ -902,11 +905,11 @@
         const q = new URLSearchParams(location.search).getAll("open")
         openPaths(q.length ? q : await startupFiles())
       })
-    const offDrop = onEvent("files-dropped", (paths) => {
+    const offDrop = onFileDrop((paths) => {
       lastPathDrop = Date.now()
       waitPathDrop?.(true)
-      if (toolboxOpen) toolbox?.addPaths(paths as string[])
-      else openPaths(paths as string[])
+      if (toolboxOpen) toolbox?.addPaths(paths)
+      else openPaths(paths)
     })
     const offClose = onEvent("close-requested", () => {
       const dirty = tabs.filter((t) => t.hist.dirty)

@@ -668,23 +668,26 @@ console.log("== 工具箱：合并、拆分")
   const TB = path.join(OUT, "toolbox")
   fs.rmSync(TB, { recursive: true, force: true })
   fs.mkdirSync(TB, { recursive: true })
+  // 模拟 Windows 版的拖放：Wails 运行时把拖入文件的路径交给页面注册的 OnFileDrop 回调
+  await page.addInitScript(() => {
+    window.runtime = { OnFileDrop: (cb) => (window.__fileDrop = cb), OnFileDropOff() {}, EventsOn: () => () => {} }
+  })
   await page.goto(BASE)
   await page.getByTestId("empty-toolbox").click()
   await page.getByTestId("toolbox").waitFor()
-  // 开发模式下"添加文件""选择文件夹"用输入框给路径
-  const queue = [S("01-通知-混合字体.pdf"), S("07-大文件-600页.pdf"), S("06-加密-密码1234.pdf")]
-  page.on("dialog", (d) => d.accept(d.message().includes("文件夹") ? TB : queue.shift()))
   const rows = page.getByTestId("tb-row")
   const names = () => rows.locator("b").allInnerTexts()
-  for (let i = 0; i < 3; i++) {
-    await page.getByTestId("tb-add").click()
-    if (i === 2) {
-      await page.getByTestId("password").fill("1234")
-      await page.keyboard.press("Enter")
-    }
-    await rows.nth(i).waitFor()
-  }
-  check((await rows.count()) === 3 && (await rows.nth(2).innerText()).includes("1 页"), "添加 3 个文件（加密文件输入密码后加入）")
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [S("01-通知-混合字体.pdf"), path.join(ROOT, "build/appicon.png"), S("07-大文件-600页.pdf")])
+  await rows.nth(1).waitFor()
+  check((await page.locator("[data-page]").count()) === 0 && (await names()).join("|") === "01-通知-混合字体.pdf|07-大文件-600页.pdf", "工具箱开着时，拖入的 PDF 加入列表（不是打开为文档），其他文件忽略")
+  // 开发模式下"添加文件""选择文件夹"用输入框给路径
+  const queue = [S("06-加密-密码1234.pdf")]
+  page.on("dialog", (d) => d.accept(d.message().includes("文件夹") ? TB : queue.shift()))
+  await page.getByTestId("tb-add").click()
+  await page.getByTestId("password").fill("1234")
+  await page.keyboard.press("Enter")
+  await rows.nth(2).waitFor()
+  check((await rows.count()) === 3 && (await rows.nth(2).innerText()).includes("1 页"), "添加文件（加密文件输入密码后加入）")
   await rows.nth(2).getByTestId("tb-up").click()
   check((await names()).join("|") === "01-通知-混合字体.pdf|06-加密-密码1234.pdf|07-大文件-600页.pdf", "↑ 调整顺序")
   // 拖动第 1 个到最后
@@ -712,6 +715,9 @@ console.log("== 工具箱：合并、拆分")
   await page.getByTestId("tb-open").click()
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
   check(!(await page.getByTestId("toolbox").isVisible()), "打开合并结果")
+  await page.evaluate((p) => window.__fileDrop(10, 10, [p]), S("02-表格.pdf"))
+  await page.waitForFunction(() => document.querySelectorAll(".tab").length === 2 || document.querySelectorAll("[data-testid=tab]").length === 2)
+  check(true, "工具箱关着时，拖入的 PDF 打开为文档")
   await page.getByTestId("toolbox-btn").click()
   check((await rows.count()) === 3, "回到工具箱，文件列表还在")
 

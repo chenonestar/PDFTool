@@ -21,12 +21,7 @@ func NewApp() *App { return &App{} }
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	fitWindow(ctx)
-	// 拖进窗口的文件：把 PDF 路径交给前端打开
-	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) {
-		if files := pdfArgs(paths); len(files) > 0 {
-			runtime.EventsEmit(ctx, "files-dropped", files)
-		}
-	})
+	// 拖进窗口的文件由前端用 Wails 的 OnFileDrop 直接取得路径（见 frontend/src/lib/backend.ts）
 }
 
 // beforeClose 在关闭窗口前调用：有未保存的修改时阻止关闭，让前端询问用户。
