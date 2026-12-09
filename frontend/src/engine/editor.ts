@@ -1,4 +1,5 @@
 // 文档编辑核心：在 Worker 中运行，也可以在 Node 中直接测试。
+import { annotList, addMarkup, deleteAnnots, setAnnotStyle, viewOf, MARKUP_LABELS, type AnnotStyle, type AnnotView, type MarkupKind } from "./annots.ts"
 import * as mupdf from "mupdf"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
@@ -1429,6 +1430,38 @@ export class EditorDoc {
       } else rects.push([...c.bbox] as Rect4)
     })
     return { rects, text }
+  }
+
+  // ---- 批注（都记入撤销记录） ----
+
+  private annotOp<T>(pageIndex: number, name: string, fn: (page: mupdf.PDFPage) => T): T {
+    this.doc.beginOperation(name)
+    try {
+      const r = fn(this.doc.loadPage(pageIndex))
+      this.doc.endOperation()
+      return r
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.imageCache.delete(pageIndex) // 图片列表里含批注里的图片
+    }
+  }
+
+  annots(i: number): AnnotView[] {
+    return annotList(this.doc.loadPage(i)).map(viewOf)
+  }
+
+  addMarkup(i: number, kind: MarkupKind, rects: Rect4[], style: AnnotStyle, author = ""): number {
+    return this.annotOp(i, "添加" + MARKUP_LABELS[kind], (p) => addMarkup(p, kind, rects, style, author))
+  }
+
+  setAnnotStyle(i: number, id: number, style: AnnotStyle) {
+    this.annotOp(i, "修改批注", (p) => setAnnotStyle(p, id, style))
+  }
+
+  deleteAnnots(i: number, ids: number[]) {
+    this.annotOp(i, "删除批注", (p) => deleteAnnots(p, ids))
   }
 
   get dirty() {

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte"
   import type { Engine } from "./engine"
+  import AnnotLayer from "./AnnotLayer.svelte"
+  import type { AnnotOps, AnnotSub } from "./annot.svelte"
   import ImageLayer from "./ImageLayer.svelte"
   import type { CharStyle, EditTarget, ImageOps, NewBlock, ParaView, Rect4, Selection, Tool } from "./types"
 
@@ -26,8 +28,10 @@
     crop?: Rect4 | null // 裁剪工具：本页上拖出的保留区域
     oncrop?: (page: number, r: Rect4) => void
     root?: HTMLElement | null // 懒加载用的滚动容器
+    annotOps: AnnotOps
+    annotSub: AnnotSub
   }
-  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null, annotOps, annotSub }: Props = $props()
 
   let el: HTMLDivElement
   let inner: HTMLDivElement
@@ -105,7 +109,7 @@
   let pending = false
   let last: [number, number] | null = null
   function down(e: MouseEvent) {
-    if (canEdit || tool === "image" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact) || (tool === "crop" && !canCrop)) return
+    if (canEdit || tool === "image" || tool === "annot" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact) || (tool === "crop" && !canCrop)) return
     if ((e.target as HTMLElement).closest(".editor,.mark")) return
     e.preventDefault()
     if (canAdd) return startBox(e, "add")
@@ -225,6 +229,9 @@
         onexport={(id) => imageOps.exportImage(index, id)}
         ondelete={(id) => imageOps.remove(index, id)}
       />
+    {/if}
+    {#if tool === "annot" && visible}
+      <AnnotLayer {engine} {docId} {index} {bounds} {zoom} {version} sub={annotSub} ops={annotOps} {toPage} {onselect} />
     {/if}
     {#if canEdit}
       {#each paras as p (p.id)}

@@ -3,6 +3,7 @@ import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
 import * as toolbox from "./toolbox.ts"
 import type { HeaderFooterSpec, WatermarkSpec } from "./stamp.ts"
+import type { AnnotStyle, MarkupKind } from "./annots.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -105,6 +106,24 @@ const methods = {
   },
   exportImage(id: number, page: number, imageId: number) {
     return { bytes: get(id).exportImage(page, imageId) }
+  },
+  annots(id: number, page: number) {
+    return get(id).annots(page)
+  },
+  addMarkup(id: number, page: number, kind: MarkupKind, rects: Rect4[], style: AnnotStyle, author = "") {
+    const d = get(id)
+    const annot = d.addMarkup(page, kind, rects, style, author)
+    return { annot, ...state(d) }
+  },
+  setAnnotStyle(id: number, page: number, annot: number, style: AnnotStyle) {
+    const d = get(id)
+    d.setAnnotStyle(page, annot, style)
+    return state(d)
+  },
+  deleteAnnots(id: number, page: number, annots: number[]) {
+    const d = get(id)
+    d.deleteAnnots(page, annots)
+    return state(d)
   },
   deleteImage(id: number, page: number, imageId: number) {
     const d = get(id)

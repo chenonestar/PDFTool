@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { AnnotOps, AnnotSub } from "./annot.svelte"
   import { onMount, tick } from "svelte"
   import type { Engine } from "./engine"
   import Page from "./Page.svelte"
@@ -23,8 +24,10 @@
     onmark: (page: number, r: Rect4 | null, remove?: number) => void
     crop?: { page: number; rect: Rect4 } | null
     oncrop?: (page: number, r: Rect4) => void
+    annotOps: AnnotOps
+    annotSub: AnnotSub
   }
-  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop, annotOps, annotSub }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -47,6 +50,7 @@
     ro.observe(scroller)
     // 切换回这个标签时恢复滚动位置
     requestAnimationFrame(() => {
+      if (!scroller) return // 标签刚打开就关掉了
       scroller.scrollTop = tab.scrollTop
       scroller.scrollLeft = tab.scrollLeft
     })
@@ -158,6 +162,8 @@
           crop={crop && crop.page === i ? crop.rect : null}
           {oncrop}
           root={scroller}
+          {annotOps}
+          {annotSub}
         />
         {#if editing && editing.page === i && tab.rotate === 0}
           <div class="overlay" style="width:{(tab.bounds[i][2] - tab.bounds[i][0]) * tab.zoom}px">

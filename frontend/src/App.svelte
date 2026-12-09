@@ -30,6 +30,9 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
+  import AnnotBar from "./lib/AnnotBar.svelte"
+  import { annotForm, styleOf, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
+  import type { AnnotStyle, AnnotView } from "./engine/annots.ts"
   import Toolbox from "./lib/Toolbox.svelte"
   import StampForm from "./lib/StampForm.svelte"
   import StampPreview from "./lib/StampPreview.svelte"
@@ -377,6 +380,75 @@
     },
   }
 
+  // ---------- 批注 ----------
+
+  let annotSel: (AnnotView & { page: number }) | null = $state(null)
+
+  async function annotAction(
+    label: string,
+    page: number,
+    run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean } | null>,
+    after?: () => void,
+  ) {
+    const t = tab
+    if (!t || busy) return
+    busy = true
+    try {
+      const h = await run(t)
+      if (h) {
+        t.hist = { canUndo: h.canUndo, canRedo: h.canRedo, dirty: h.dirty }
+        bump(t, page)
+        after?.()
+        say(label)
+      }
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  const annotOps: AnnotOps = {
+    get selected() {
+      return annotSel
+    },
+    get busy() {
+      return busy
+    },
+    select(page, view) {
+      annotSel = view ? { ...view, page } : null
+    },
+    addMarkup(page, kind, rects) {
+      annotSel = null
+      annotAction("已添加" + ({ highlight: "高亮", underline: "下划线", strike: "删除线", squiggly: "波浪线" } as const)[kind], page, (t) =>
+        engine.addMarkup(t.docId, page, kind, rects, styleOf(kind)),
+      )
+    },
+    notice(msg) {
+      say("", msg)
+    },
+  }
+
+  function styleAnnot(s: AnnotStyle) {
+    const sel = annotSel
+    if (!sel) return
+    annotAction("已修改批注", sel.page, (t) => engine.setAnnotStyle(t.docId, sel.page, sel.id, s), () => {
+      if (annotSel?.id === sel.id) annotSel = { ...annotSel, ...(s.color ? { color: s.color } : {}), ...(s.opacity !== undefined ? { opacity: s.opacity } : {}) }
+    })
+  }
+
+  function deleteAnnot() {
+    const sel = annotSel
+    if (!sel || sel.locked) return
+    annotAction(`已删除${sel.label}`, sel.page, (t) => engine.deleteAnnots(t.docId, sel.page, [sel.id]), () => (annotSel = null))
+  }
+
+  function setAnnotSub(s: AnnotSub) {
+    annotForm.sub = s
+    annotSel = null
+    selection = null
+  }
+
   // ---------- 涂黑 ----------
 
   let redactWord = $state("")
@@ -473,10 +545,11 @@
     tool = t
     cropDraft = null
     imageSel = null
+    annotSel = null
     editing = null
     selection = null
     fitAsk = null
-    if (tab?.rotate && t !== "select") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
+    if (tab?.rotate && t !== "select" && t !== "annot") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
   }
 
   async function history(kind: "undo" | "redo") {
@@ -484,6 +557,7 @@
     if (!t || busy) return
     if (kind === "undo" ? !t.hist.canUndo : !t.hist.canRedo) return
     editing = null
+    annotSel = null
     t.hist = kind === "undo" ? await engine.undo(t.docId) : await engine.redo(t.docId)
     // 撤销的可能是页面操作（页数、页面大小、方向会变），重新读取页面信息
     await refreshDoc(t)
@@ -911,9 +985,12 @@
       goPage(k === "home" ? 0 : tab.bounds.length - 1)
     } else if ((k === "delete" || k === "backspace") && imageSel && tool === "image") {
       imageOps.remove(imageSel.page, imageSel.id)
+    } else if ((k === "delete" || k === "backspace") && annotSel && tool === "annot") {
+      deleteAnnot()
     } else if (k === "escape") {
       if (selection) selection = null
       else if (imageSel) imageSel = null
+      else if (annotSel) annotSel = null
       else return
     } else return
     e.preventDefault()
@@ -1108,6 +1185,7 @@
       <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
       <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
       <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
+      <button class:on={tool === "annot"} onclick={() => setTool("annot")} title="批注：高亮、下划线、删除线、波浪线等，可修改颜色、删除" data-testid="tool-annot">批注</button>
       <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
@@ -1174,6 +1252,8 @@
               fitAsk = null
             }}
             onselect={(s) => (selection = s)}
+            {annotOps}
+            annotSub={annotForm.sub}
           />
         {/key}
         {#if tool === "crop" && tab}
@@ -1197,6 +1277,9 @@
             <button onclick={() => (cropDraft = null)} disabled={!cropDraft}>清除框</button>
             <button class="primary" onclick={() => applyCrop(true)} disabled={busy || !cropDraft} data-testid="crop-apply">裁剪</button>
           </div>
+        {/if}
+        {#if tool === "annot"}
+          <AnnotBar selected={annotSel} {busy} onstyle={styleAnnot} ondelete={deleteAnnot} onsub={setAnnotSub} />
         {/if}
         {#if tool === "redact"}
           <div class="redact-bar" data-testid="redact-bar">

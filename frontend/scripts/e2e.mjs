@@ -878,6 +878,74 @@ console.log("== 压缩、加密 / 解密")
   page.removeAllListeners("dialog")
 }
 
+console.log("== 批注：文字标记")
+{
+  const mupdf = await import("mupdf")
+  const src = path.join(OUT, `批注-${Date.now()}.pdf`)
+  fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
+  await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("tool-annot").click()
+  await page.getByTestId("annot-bar").waitFor()
+  const pb = await page.locator('[data-page="0"]').boundingBox()
+  const k = pb.width / 612
+  const at = (x, y) => [pb.x + x * k, pb.y + y * k]
+  async function drag(a, b) {
+    await page.mouse.move(...at(...a))
+    await page.mouse.down()
+    await page.mouse.move(...at(...b), { steps: 8 })
+    await page.mouse.up()
+  }
+  const slots = (type) => page.locator(`[data-page="0"] [data-testid="annot-layer"] .slot[data-type="${type}"]`)
+  // 高亮：拖过第一段第一行
+  await page.getByTestId("annot-highlight").click()
+  await act(() => drag([100, 118], [420, 118]), /已添加高亮/)
+  await slots("Highlight").waitFor()
+  check((await slots("Highlight").count()) === 1, "拖选文字后添加高亮")
+  // 下划线、波浪线
+  await page.getByTestId("annot-underline").click()
+  await act(() => drag([100, 162], [500, 162]), /已添加下划线/)
+  await page.getByTestId("annot-squiggly").click()
+  await page.locator('[data-testid="annot-color"][data-color="#7c3aed"]').click()
+  await act(() => drag([100, 226], [300, 226]), /已添加波浪线/)
+  await page.getByTestId("annot-strike").click()
+  await act(() => drag([150, 300], [450, 300]), /已添加删除线/)
+  await page.screenshot({ path: path.join(OUT, "17-文字标记.png") })
+  // 点选高亮，改成红色、半透明
+  await page.getByTestId("annot-pointer").click()
+  await page.mouse.click(...at(200, 118))
+  await page.getByTestId("annot-selected").waitFor()
+  check((await page.getByTestId("annot-hint").innerText()).includes("已选中：高亮"), "点选已有的高亮")
+  await act(() => page.locator('[data-testid="annot-color"][data-color="#e02020"]').click(), /已修改批注/)
+  await act(() => page.getByTestId("annot-opacity").selectOption("50"), /已修改批注/)
+  check((await page.getByTestId("annot-opacity").inputValue()) === "50", "工具条显示选中批注的不透明度")
+  // 选中删除线，按 Delete 删除，再撤销
+  await page.mouse.click(...at(300, 300))
+  check((await page.getByTestId("annot-hint").innerText()).includes("已选中：删除线"), "点选删除线")
+  await act(() => page.keyboard.press("Delete"), /已删除删除线/)
+  await page.waitForFunction(() => !document.querySelector('[data-page="0"] .slot[data-type="StrikeOut"]'))
+  check(true, "按 Delete 删除批注")
+  await act(() => page.keyboard.press("Control+z"), /已撤销/)
+  await slots("StrikeOut").waitFor()
+  check(true, "撤销后删除线回来了")
+  // 在空白处点一下取消选中
+  await page.mouse.click(...at(300, 700))
+  check(!(await page.getByTestId("annot-selected").isVisible()), "点空白处取消选中")
+  await page.screenshot({ path: path.join(OUT, "18-批注选中.png") })
+  // 保存后用 MuPDF 检查
+  await act(() => page.keyboard.press("Control+s"), /已保存/)
+  const d = new mupdf.PDFDocument(fs.readFileSync(src))
+  const list = d.loadPage(0).getAnnotations()
+  const by = (t) => list.find((a) => a.getType() === t)
+  const hl = by("Highlight")
+  check(list.length === 4 && hl && hl.getColor()[0] > 0.8 && hl.getColor()[1] < 0.2 && Math.abs(hl.getOpacity() - 0.5) < 0.01, "保存后：高亮为红色、50% 不透明")
+  const sq = by("Squiggly")
+  check(sq && Math.abs(sq.getColor()[0] - 0x7c / 255) < 0.01 && by("Underline") && by("StrikeOut"), "保存后：下划线、波浪线（紫色）、删除线都在")
+  // 再选高亮工具时，上次选的紫色还在波浪线工具上
+  await page.getByTestId("annot-squiggly").click()
+  check(await page.locator('[data-testid="annot-color"][data-color="#7c3aed"]').evaluate((e) => e.classList.contains("on")), "各工具的颜色分别记住")
+}
+
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

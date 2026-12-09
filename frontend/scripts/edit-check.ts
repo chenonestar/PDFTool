@@ -545,5 +545,42 @@ console.log("== 压缩、加密 / 解密")
   for (const f of [scan, big, enc, doc, r]) toolbox.closeFile(f.fid)
 }
 
+console.log("== 批注：文字标记")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  d.ready()
+  const sel = d.select(0, [100, 118], [420, 118])
+  check(sel.rects.length === 1 && sel.text.startsWith("为贯彻"), "选取第一段第一行")
+  const hl = d.addMarkup(0, "highlight", sel.rects, { color: [1, 0.83, 0], opacity: 1 }, "测试")
+  const two = d.select(0, [100, 162], [200, 182])
+  const ul = d.addMarkup(0, "underline", two.rects, { color: [0, 0, 1] })
+  let list = d.annots(0)
+  const v = list.find((a) => a.id === hl)!
+  const near = (a: number[], b: number[], tol = 3) => a.every((x, i) => Math.abs(x - b[i]) < tol)
+  check(list.length === 2 && v.type === "Highlight" && v.label === "高亮" && v.author === "测试" && near(v.bbox, sel.rects[0]), "高亮的范围和选中的文字一致")
+  check(list.find((a) => a.id === ul)!.quads.length === two.rects.length && two.rects.length === 2, "跨两行的下划线有两段")
+  d.setAnnotStyle(0, hl, { color: [1, 0, 0], opacity: 0.5 })
+  const v2 = d.annots(0).find((a) => a.id === hl)!
+  check(near(v2.color!, [1, 0, 0], 0.01) && Math.abs(v2.opacity - 0.5) < 0.01, "改颜色、不透明度")
+  d.deleteAnnots(0, [ul])
+  check(d.annots(0).length === 1, "删除批注")
+  d.undo()
+  check(d.annots(0).length === 2, "撤销删除")
+  d.undo()
+  check(near(d.annots(0).find((a) => a.id === hl)!.color!, [1, 0.83, 0], 0.01), "撤销修改颜色")
+  d.redo()
+  const d2 = new EditorDoc(d.save(), fonts)
+  d2.ready()
+  list = d2.annots(0)
+  check(list.length === 2 && list.some((a) => a.type === "Highlight" && near(a.color!, [1, 0, 0], 0.01)), "保存后批注都在")
+  check(pageText(d2.doc, 0) === pageText(new mupdf.PDFDocument(fs.readFileSync(S + "01-通知-混合字体.pdf")), 0), "加批注不改正文文字")
+
+  // 已有批注的文件：图章批注能列出来，链接不算
+  const red = new EditorDoc(fs.readFileSync(S + "10-红章.pdf"), fonts)
+  red.ready()
+  const types = Array.from({ length: red.pageCount }, (_, i) => red.annots(i).map((a) => a.type)).flat()
+  check(types.includes("Stamp") && !types.includes("Link") && !types.includes("Popup"), `已有批注：${types.join("、")}`)
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)
