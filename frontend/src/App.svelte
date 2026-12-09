@@ -31,6 +31,9 @@
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
   import Toolbox from "./lib/Toolbox.svelte"
+  import StampForm from "./lib/StampForm.svelte"
+  import StampPreview from "./lib/StampPreview.svelte"
+  import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./lib/stamp.svelte"
   import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
@@ -780,6 +783,71 @@
     }
   }
 
+  // ---------- 水印、页码 / 页眉页脚（当前文档，可撤销） ----------
+
+  let addOpen = $state(false)
+  let stampAsk: "watermark" | "hf" | null = $state(null)
+  let stampScope: "all" | "current" | "range" = $state("all")
+  let stampRange = $state("")
+  let stampPv = $state(0) // 预览范围里的第几页
+  let stampErr = $state("")
+
+  function openStamp(kind: "watermark" | "hf") {
+    addOpen = false
+    if (!tab) return
+    stampAsk = kind
+    stampErr = ""
+    stampPv = 0
+  }
+  /** 要加的页；范围不对时返回错误文字 */
+  function stampTargets(t: Tab, kind: "watermark" | "hf"): number[] | string {
+    const n = t.bounds.length
+    let pages: number[] =
+      stampScope === "current" ? [t.page] : stampScope === "range" ? (parseRange(stampRange, n) ?? []) : Array.from({ length: n }, (_, i) => i)
+    if (stampScope === "range" && !pages.length) return stampRange.trim() ? `页码范围「${stampRange}」不对` : "请输入页码范围"
+    if (kind === "hf") pages = hfPages(pages)
+    return pages.length ? pages : "范围里没有页面"
+  }
+  const stampTgt = $derived(tab && stampAsk ? stampTargets(tab, stampAsk) : [])
+  const stampPvPage = $derived(typeof stampTgt === "string" || !stampTgt.length ? -1 : stampTgt[Math.min(stampPv, stampTgt.length - 1)])
+  const stampKey = $derived(JSON.stringify([stampAsk, tab?.key, stampPvPage, stampAsk === "watermark" ? wmForm : hfForm, typeof stampTgt === "string" ? stampTgt : stampTgt.length]))
+
+  async function renderStampPreview(): Promise<Uint8Array | null> {
+    const t = tab
+    const kind = stampAsk
+    if (!t || !kind) return null
+    if (typeof stampTgt === "string") throw new Error(stampTgt)
+    const k = Math.min(stampPv, stampTgt.length - 1)
+    const b = t.bounds[stampTgt[k]]
+    const scale = Math.min(380 / (b[2] - b[0]), 460 / (b[3] - b[1])) * 1.5
+    const spec = kind === "hf" ? hfSpec(t.name, stampTgt.length) : wmSpec()
+    return (await engine.stampPreview(t.docId, stampTgt[k], kind, spec, scale, await wmImage(), k)).bytes
+  }
+
+  async function applyStamp() {
+    const t = tab
+    const kind = stampAsk
+    if (!t || !kind || busy) return
+    const pages = stampTargets(t, kind)
+    if (typeof pages === "string") return (stampErr = pages)
+    busy = true
+    stampErr = ""
+    try {
+      say(kind === "hf" ? "正在添加页码 / 页眉页脚…" : "正在添加水印…")
+      if (kind === "hf") await engine.headerFooter(t.docId, pages, hfSpec(t.name, pages.length))
+      else await engine.watermark(t.docId, pages, wmSpec(), await wmImage())
+      rememberForms()
+      stampAsk = null
+      await refreshDoc(t)
+      say(`已${kind === "hf" ? "添加页码 / 页眉页脚" : "添加水印"}：第 ${rangeText(pages)} 页（可撤销）`)
+    } catch (e) {
+      stampErr = (e as Error).message
+      say("")
+    } finally {
+      busy = false
+    }
+  }
+
   // ---------- 设置 ----------
 
   function openSettings() {
@@ -1001,6 +1069,17 @@
         </div>
       {/if}
     </div>
+    <div class="menu-wrap">
+      <button onclick={() => (addOpen = !addOpen)} disabled={!tab || busy} title="给当前文档加水印、页码、页眉页脚" data-testid="add-btn">添加 ▾</button>
+      {#if addOpen && tab}
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+        <div class="menu-bg" onclick={() => (addOpen = false)}></div>
+        <div class="menu small" data-testid="add-menu">
+          <button class="mi" onclick={() => openStamp("watermark")} data-testid="add-watermark"><span class="ck"></span>水印…</button>
+          <button class="mi" onclick={() => openStamp("hf")} data-testid="add-hf"><span class="ck"></span>页码 / 页眉页脚…</button>
+        </div>
+      {/if}
+    </div>
     {#if tab}
       <span class="pager">
         <button onclick={() => goPage(tab.page - 1)} disabled={tab.page <= 0} title="上一页">‹</button>
@@ -1050,6 +1129,7 @@
           {engine}
           {askPassword}
           openFiles={tabs.filter((t) => t.path).map((t) => t.path)}
+          {fonts}
           onopen={(p) => {
             toolboxOpen = false
             openPath(p)
@@ -1262,6 +1342,42 @@
         <button class="ghost" onclick={() => resolveClose(false)} data-testid="close-discard">不保存</button>
         <!-- svelte-ignore a11y_autofocus -->
         <button class="primary" autofocus onclick={() => resolveClose(true)} data-testid="close-save">{closeAsk.tabs.length > 1 ? "全部保存" : "保存"}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if stampAsk && tab}
+  <div class="modal-bg">
+    <div class="modal stampdlg" data-testid="stamp-dialog">
+      <h3>{stampAsk === "watermark" ? "添加水印" : "添加页码 / 页眉页脚"}<span class="sub">「{tab.name}」</span></h3>
+      <div class="stampbody">
+        <div class="stampform">
+          <StampForm kind={stampAsk} {fonts} disabled={busy} />
+          <div class="sline">
+            <span class="slab">应用到</span>
+            <label><input type="radio" bind:group={stampScope} value="all" /> 全部页面</label>
+            <label><input type="radio" bind:group={stampScope} value="current" /> 当前页</label>
+            <label><input type="radio" bind:group={stampScope} value="range" data-testid="stamp-range-on" /> 指定页码</label>
+            {#if stampScope === "range"}<input class="range" placeholder="如 1-3,5" bind:value={stampRange} data-testid="stamp-range" />{/if}
+          </div>
+        </div>
+        <div class="stamppv">
+          <StampPreview render={renderStampPreview} key={stampKey} />
+          {#if typeof stampTgt !== "string" && stampTgt.length > 1}
+            <div class="pvnav">
+              <button onclick={() => (stampPv = Math.max(0, stampPv - 1))} disabled={stampPv <= 0}>‹</button>
+              <span>预览第 {stampPvPage + 1} 页（范围内第 {Math.min(stampPv, stampTgt.length - 1) + 1} / {stampTgt.length} 页）</span>
+              <button onclick={() => (stampPv = Math.min(stampTgt.length - 1, stampPv + 1))} disabled={stampPv >= stampTgt.length - 1} data-testid="stamp-pv-next">›</button>
+            </div>
+          {/if}
+        </div>
+      </div>
+      {#if stampErr}<p class="err" data-testid="stamp-err">⚠ {stampErr}</p>{/if}
+      <div class="row">
+        <span class="hint">添加后可以撤销（Ctrl+Z）；保存后写入文件</span>
+        <button class="ghost" onclick={() => (stampAsk = null)} disabled={busy}>取消</button>
+        <button class="primary" onclick={applyStamp} disabled={busy || typeof stampTgt === "string"} data-testid="stamp-apply">添加</button>
       </div>
     </div>
   </div>
@@ -1688,6 +1804,66 @@
     border-radius: 8px;
     width: 320px;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  }
+  .modal.stampdlg {
+    width: min(920px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+  }
+  .stampdlg h3 .sub {
+    font-weight: 400;
+    color: var(--muted);
+    font-size: 13px;
+    margin-left: 8px;
+  }
+  .stampbody {
+    display: flex;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .stampform {
+    flex: 1 1 400px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .stamppv {
+    flex: 1 1 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pvnav {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .sline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sline label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .slab {
+    width: 64px;
+    color: var(--muted);
+  }
+  .sline .range {
+    width: 110px;
+  }
+  .row .hint {
+    flex: 1;
+    color: var(--muted);
+    font-size: 12px;
+    align-self: center;
   }
   .modal.wide {
     width: 460px;

@@ -1,8 +1,9 @@
 // 文档编辑核心：在 Worker 中运行，也可以在 Node 中直接测试。
 import * as mupdf from "mupdf"
-import { FontResolver } from "./fonts.ts"
+import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
+import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
@@ -519,12 +520,13 @@ export class EditorDoc {
   }
 
   private fontRef(rs: RunStyle): mupdf.PDFObject {
+    // 撤销可能把之前加入的字体对象去掉了，所以每次都检查一下
     let ref = this.fontRefs.get(rs.face.id)
-    if (!ref) {
-      ref = this.doc.addFont(rs.font)
+    if (!isLiveFont(ref)) {
+      ref = embedFont(this.doc, rs.font)
       this.fontRefs.set(rs.face.id, ref)
     }
-    return ref
+    return ref!
   }
 
   private writeLines(pageIndex: number, para: Paragraph, lines: ReturnType<typeof layoutParagraph>, runStyles: RunStyle[], baselines: number[]) {
@@ -599,10 +601,9 @@ export class EditorDoc {
         const rs = runStyles[ri]
         const x = x0 + line.chars[k].x + k * spacing
         const m = mupdf.Matrix.concat([1, 0, 0, -1, x, baseline], inv)
-        const hex = line.chars
-          .slice(k, e)
-          .map((c) => rs.font.encodeCharacter(c.ch.codePointAt(0)!).toString(16).padStart(4, "0"))
-          .join("")
+        const gids = line.chars.slice(k, e).map((c) => rs.font.encodeCharacter(c.ch.codePointAt(0)!))
+        const hex = gids.map((g) => g.toString(16).padStart(4, "0")).join("")
+        noteGlyphs(this.doc, this.fontRef(rs), gids.map((g, j) => [g, line.chars[k + j].ch] as [number, string]))
         const [r, g, b] = rs.color
         if (rs.synthBold) out.push(`q /${boldGs(rs.size)} gs ${f(r)} ${f(g)} ${f(b)} RG`)
         out.push("BT")
@@ -1301,6 +1302,25 @@ export class EditorDoc {
     return { done, skipped }
   }
 
+  /** 加水印（可撤销） */
+  async watermark(pages: number[], spec: WatermarkSpec, image?: Uint8Array) {
+    const list = this.pageList(pages)
+    const assets = await prepareWatermark(spec, this.fonts, image)
+    this.pageOp("添加水印", () => stampWatermark(this.doc, list, spec, assets))
+  }
+
+  /** 加页码 / 页眉页脚（可撤销） */
+  async headerFooter(pages: number[], spec: HeaderFooterSpec) {
+    const list = this.pageList(pages)
+    const shaper = await prepareHeaderFooter(spec, this.fonts)
+    this.pageOp("添加页码 / 页眉页脚", () => stampHeaderFooter(this.doc, list, spec, shaper))
+  }
+
+  /** 预览：把一页复制到临时文档，加上水印或页眉页脚后渲染成 PNG（不改当前文档） */
+  async stampPreview(pageIndex: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, scale: number, image?: Uint8Array, k = 0) {
+    return stampPreview(this.doc, pageIndex, kind, spec, this.fonts, scale, image, k)
+  }
+
   /** 把选中的页提取为一个新的 PDF 文件（不改当前文档） */
   extractPages(pages: number[]): Uint8Array {
     const list = this.pageList(pages)
@@ -1602,6 +1622,41 @@ export function writeOutline(doc: mupdf.PDFDocument, items: OutlineWrite[]) {
   outlines.put("First", top[0].obj!)
   outlines.put("Last", top[top.length - 1].obj!)
   outlines.put("Count", count)
+}
+
+/**
+ * 预览水印 / 页眉页脚：复制一页到临时文档上加，渲染成 PNG。
+ * k：这一页在应用范围里是第几页（预览页码用）
+ */
+export async function stampPreview(
+  doc: mupdf.PDFDocument,
+  pageIndex: number,
+  kind: "watermark" | "hf",
+  spec: WatermarkSpec | HeaderFooterSpec,
+  fonts: FontResolver,
+  scale: number,
+  image?: Uint8Array,
+  k = 0,
+): Promise<Uint8Array> {
+  const out = new mupdf.PDFDocument()
+  try {
+    out.graftPage(0, doc, pageIndex)
+    if (kind === "watermark") {
+      const s = spec as WatermarkSpec
+      stampWatermark(out, [0], s, await prepareWatermark(s, fonts, image))
+    } else {
+      // 预览范围里第 k 页：页码顺延（总页数由界面按范围算好放在 spec.total 里）
+      const s = { ...(spec as HeaderFooterSpec) }
+      s.start += k
+      stampHeaderFooter(out, [0], s, await prepareHeaderFooter(s, fonts))
+    }
+    const pix = out.loadPage(0).toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true)
+    const png = pix.asPNG().slice()
+    pix.destroy()
+    return png
+  } finally {
+    out.destroy()
+  }
 }
 
 function transformRect(r: Rect4 | number[], m: mupdf.Matrix): Rect4 {

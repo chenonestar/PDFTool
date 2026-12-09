@@ -2,6 +2,7 @@
 import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
 import * as toolbox from "./toolbox.ts"
+import type { HeaderFooterSpec, WatermarkSpec } from "./stamp.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -167,6 +168,19 @@ const methods = {
     const r = d.cropPages(pages, from, rect)
     return { ...r, ...state(d) }
   },
+  async watermark(id: number, pages: number[], spec: WatermarkSpec, image?: ArrayBuffer) {
+    const d = get(id)
+    await d.watermark(pages, spec, image ? new Uint8Array(image) : undefined)
+    return state(d)
+  },
+  async headerFooter(id: number, pages: number[], spec: HeaderFooterSpec) {
+    const d = get(id)
+    await d.headerFooter(pages, spec)
+    return state(d)
+  },
+  async stampPreview(id: number, page: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, scale: number, image?: ArrayBuffer, k = 0) {
+    return { bytes: await get(id).stampPreview(page, kind, spec, scale, image ? new Uint8Array(image) : undefined, k) }
+  },
   extractPages(id: number, pages: number[]) {
     return { bytes: get(id).extractPages(pages) }
   },
@@ -202,6 +216,12 @@ const methods = {
   },
   tbSplit(fid: number, plan: toolbox.SplitPlan) {
     return { parts: toolbox.split(fid, plan) }
+  },
+  async tbPreview(fid: number, page: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, scale: number, image?: ArrayBuffer, k = 0) {
+    return { bytes: await toolbox.preview(fid, page, kind, spec, await fonts(), scale, image ? new Uint8Array(image) : undefined, k) }
+  },
+  async tbStamp(fid: number, pages: number[], kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, image?: ArrayBuffer) {
+    return toolbox.stamp(fid, pages, kind, spec, await fonts(), image ? new Uint8Array(image) : undefined)
   },
   close(id: number) {
     docs.get(id)?.doc.destroy()

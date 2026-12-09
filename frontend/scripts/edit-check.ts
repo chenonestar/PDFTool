@@ -370,5 +370,115 @@ console.log("== 工具箱：合并、拆分")
   for (const f of [a, b, c]) toolbox.closeFile(f.fid)
 }
 
+console.log("== 水印、页码 / 页眉页脚")
+{
+  // 用 IPAGothic：AR PL UMing 里空格、数字和一些扩展汉字共用字形，复制出来的文字不对（Windows 的宋体没有这个问题）
+  const cjk = fonts.choices().find((f) => /^IPAGothic$/.test(f.family)) ?? fonts.choices().find((f) => f.cjk)!
+  const latin = fonts.choices().find((f) => !f.cjk && /dejavu sans$|liberation sans$|arial$/i.test(f.family))
+  const wm = { type: "text" as const, text: "内部资料 CONFIDENTIAL", fontId: cjk.id, size: 48, color: [0.8, 0, 0] as [number, number, number], imageWidth: 0.4, opacity: 0.3, angle: 45, tile: false, behind: false }
+  const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  d.ready()
+  const before = d.render(0, 1)
+  const size0 = d.save().length
+  await d.watermark([0], wm)
+  const raw = (i: number) => {
+    const c = d.doc.loadPage(i).getObject().get("Contents")
+    const parts: string[] = []
+    if (c.isArray()) c.forEach((v) => parts.push(v.readStream().asString()))
+    else parts.push(c.readStream().asString())
+    return parts.join("\n")
+  }
+  check(/\/Artifact <<\/Type \/Pagination \/Subtype \/Watermark>> BDC/.test(raw(0)), "水印内容带 Artifact / Watermark 标记")
+  // 页面中心附近的颜色：红色半透明叠在白底上 → 偏红的浅色
+  const after = d.render(0, 1)
+  let changed = 0
+  let reddish = 0
+  for (let k = 0; k < after.data.length; k += 4) {
+    if (after.data[k] !== before.data[k] || after.data[k + 1] !== before.data[k + 1]) {
+      changed++
+      if (after.data[k] > 200 && after.data[k + 1] < 200 && after.data[k + 1] > 120) reddish++
+    }
+  }
+  check(changed > 3000 && reddish > 1000, `水印画在页面上（${changed} 个像素变化，其中 ${reddish} 个是半透明的红色）`)
+  png(d, 0, "watermark-text.png")
+  d.undo()
+  check(!raw(0).includes("Watermark"), "撤销后水印去掉")
+  await d.watermark([0], { ...wm, size: 36, text: "内部资料", tile: true, behind: true })
+  const tiles = (raw(0).match(/ Tj/g) ?? []).length
+  check(tiles >= 6 && raw(0).indexOf("Watermark") < raw(0).indexOf("\nQ\n"), `平铺 ${tiles} 个，放在原内容下方`)
+  png(d, 0, "watermark-tile.png")
+  const saved = d.save()
+  check(saved.length - size0 < 120 * 1024, `保存后字体只嵌入用到的字：增加 ${((saved.length - size0) / 1024).toFixed(0)} KB`)
+  // 图片水印
+  await d.watermark([0], { ...wm, type: "image" }, fs.readFileSync("../build/appicon.png"))
+  check(/PTWI\d+ Do/.test(raw(0)), "图片水印")
+  png(d, 0, "watermark-image.png")
+  // 缺字时用后备字体：英文字体写中文
+  if (latin) {
+    await d.watermark([0], { ...wm, fontId: latin.id, text: "ABC 机密", tile: false })
+    check(pageText(d, 0).includes("机密"), `「${latin.family}」没有中文，自动用中文字体补上`)
+  }
+
+  // 页码：跳过封面，从第 2 页开始编号为 1；旋转过的页也是正的
+  const big = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+  big.ready()
+  big.rotatePages([2], 90)
+  const hf = {
+    slots: ["{文件名}", "", "{日期}", "", "第 {页码} 页 共 {总页数} 页", ""],
+    fontId: cjk.id,
+    size: 10.5,
+    color: [0, 0, 0] as [number, number, number],
+    marginV: 42.5,
+    marginH: 70,
+    start: 1,
+    fileName: "大文件",
+    date: "2026-12-09",
+  }
+  const pages = Array.from({ length: 599 }, (_, k) => k + 1)
+  let t = Date.now()
+  await big.headerFooter(pages, hf)
+  check(pageText(big, 1).includes("第1页共599页") && pageText(big, 599).includes("第599页共599页") && !pageText(big, 0).includes("共599页"), `页码：第 2 页标为第 1 页，封面不加（599 页 ${Date.now() - t} ms）`)
+  check(pageText(big, 1).includes("大文件") && pageText(big, 1).replace(/[\u00ad-]/g, "").includes("20261209"), "页眉：文件名、日期")
+  const where = (i: number, needle: string) => {
+    const st = JSON.parse(big.doc.loadPage(i).toStructuredText("").asJSON())
+    for (const b of st.blocks) for (const l of b.lines ?? []) if (l.text.replace(/\s/g, "").includes(needle)) return { bbox: l.bbox, dir: l.wmode ?? 0, line: l }
+    return null
+  }
+  for (const i of [1, 2]) {
+    const bnd = big.pageBounds(i)
+    const w = where(i, "共599页")
+    const cx = w ? w.bbox.x + w.bbox.w / 2 : 0
+    check(!!w && Math.abs(cx - (bnd[0] + bnd[2]) / 2) < 3 && bnd[3] - (w.bbox.y + w.bbox.h) < 50 && w.bbox.w > w.bbox.h * 3, `第 ${i + 1} 页${i === 2 ? "（转过 90°）" : ""}：页码在下边居中、横排（${w ? `${Math.round(cx)}, ${Math.round(w.bbox.y)}` : "没找到"}，页面 ${Math.round(bnd[2])}×${Math.round(bnd[3])}）`)
+  }
+  png(big, 2, "pagenumber-rotated.png")
+  const prev = await big.stampPreview(5, "hf", { ...hf, start: 1, total: 599 }, 1, undefined, 4)
+  check(prev.length > 1000 && Buffer.from(prev.subarray(1, 4)).toString() === "PNG", `预览图（${(prev.length / 1024).toFixed(0)} KB）`)
+
+  // AR PL UMing：MuPDF 自己生成的 ToUnicode 把数字、空格映射错，我们写的 ToUnicode 要能正确复制出来；
+  // 600 页共用一个资源字典，字体只登记一次
+  const uming = fonts.choices().find((f) => /UMing CN/.test(f.family))
+  if (uming) {
+    const u = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
+    u.ready()
+    await u.headerFooter([0, 1, 2], { ...hf, fontId: uming.id, slots: ["", "", "", "", "- {页码} / {总页数} -", ""] })
+    const ud = new mupdf.PDFDocument(u.save())
+    const fontKeys: string[] = []
+    ud.loadPage(1).getObject().getInheritable("Resources").get("Font").forEach((_v, k) => fontKeys.push(String(k)))
+    check(pageText(ud, 1).includes("-2/3-"), `UMing 写的页码复制出来正确（${pageText(ud, 1).slice(-12)}）`)
+    check(fontKeys.filter((k) => k.startsWith("PTHF")).length === 1, `共用的资源字典里只登记一次字体（${fontKeys.join(",")}）`)
+  }
+
+  // 工具箱：加密文件加水印，生成的新文件没有密码，列表里的文件不变
+  const enc = toolbox.openFile(fs.readFileSync(S + "06-加密-密码1234.pdf"))
+  toolbox.authFile(enc.fid, "1234")
+  const r = await toolbox.stamp(enc.fid, [0], "watermark", wm, fonts)
+  const out = new mupdf.PDFDocument(r.bytes)
+  check(r.encrypted && !out.needsPassword() && pageText(out, 0).includes("内部资料"), "工具箱：加密文件加水印，新文件没有密码")
+  const r2 = await toolbox.stamp(enc.fid, [0], "hf", { ...hf, start: 7 }, fonts)
+  const out2 = new mupdf.PDFDocument(r2.bytes)
+  check(pageText(out2, 0).includes("第7页共7页") && !pageText(out2, 0).includes("内部资料"), "工具箱：再加页码时不带上一次的水印")
+  toolbox.closeFile(enc.fid)
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

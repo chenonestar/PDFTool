@@ -3,6 +3,11 @@
   // 文件列表在各个功能之间共用；组件关闭后保持挂载，列表和选项都还在。
   import { dirName, fileName, joinPath, pickFolder, pickPDFs, readFile, revealInFolder, writeNewFile, inWails } from "./backend"
   import type { Engine } from "./engine"
+  import { parseRange } from "./print"
+  import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./stamp.svelte"
+  import StampForm from "./StampForm.svelte"
+  import StampPreview from "./StampPreview.svelte"
+  import type { FontChoice } from "./types"
 
   interface Props {
     engine: Engine
@@ -12,10 +17,11 @@
     onclose: () => void
     /** 当前打开的标签页里有路径的文件，可以一键加入 */
     openFiles: string[]
+    fonts: FontChoice[]
   }
-  let { engine, askPassword, onopen, onclose, openFiles }: Props = $props()
+  let { engine, askPassword, onopen, onclose, openFiles, fonts }: Props = $props()
 
-  type ToolId = "merge" | "split"
+  type ToolId = "merge" | "split" | "watermark" | "hf"
   interface Row {
     key: number
     path: string // 拖入但拿不到路径时为空
@@ -28,13 +34,13 @@
   const TOOLS: { id: ToolId | string; name: string; hint: string; ready: boolean }[] = [
     { id: "merge", name: "合并", hint: "把多个 PDF 按顺序合成一个", ready: true },
     { id: "split", name: "拆分", hint: "按页码范围、每 N 页或书签拆成多个文件", ready: true },
-    { id: "watermark", name: "水印", hint: "即将推出", ready: false },
-    { id: "pagenum", name: "页码 / 页眉页脚", hint: "即将推出", ready: false },
+    { id: "watermark", name: "水印", hint: "文字或图片水印，可设透明度、角度、平铺", ready: true },
+    { id: "hf", name: "页码 / 页眉页脚", hint: "页码格式、位置、起始页码，页眉页脚文字", ready: true },
     { id: "compress", name: "压缩", hint: "即将推出", ready: false },
     { id: "encrypt", name: "加密 / 解密", hint: "即将推出", ready: false },
   ]
 
-  let tool: ToolId = $state("merge")
+  let tool = $state<ToolId>("merge")
   let rows: Row[] = $state([])
   let nextKey = 1
   let selKey = $state(-1)
@@ -282,6 +288,75 @@
     }
   }
 
+  // ---------- 水印、页码 / 页眉页脚 ----------
+  let stampScope: "all" | "range" = $state("all")
+  let stampRange = $state("")
+  const isStamp = $derived(tool === "watermark" || tool === "hf")
+  /** 这个文件要加的页（从 0 开始）；页码范围不对时返回错误文字 */
+  function stampPages(r: Row): number[] | string {
+    let pages = Array.from({ length: r.pages }, (_, k) => k)
+    if (stampScope === "range") {
+      const p = parseRange(stampRange, r.pages)
+      if (!p) return stampRange.trim() ? `页码范围「${stampRange}」不对` : "请输入页码范围"
+      pages = p
+    }
+    if (tool === "hf") pages = hfPages(pages)
+    return pages.length ? pages : "范围里没有页面"
+  }
+  const pvRow = $derived(rows.find((r) => r.key === selKey) ?? rows[0])
+  const pvKey = $derived(
+    JSON.stringify([tool, pvRow?.fid, stampScope, stampRange, tool === "watermark" ? wmForm : hfForm]),
+  )
+  async function renderPreview(): Promise<Uint8Array | null> {
+    const r = pvRow
+    if (!r || !isStamp) return null
+    const pages = stampPages(r)
+    if (typeof pages === "string") throw new Error(pages)
+    const spec = tool === "hf" ? hfSpec(r.name, pages.length) : wmSpec()
+    return (await engine.tbPreview(r.fid, pages[0], tool as "watermark" | "hf", spec, 0.8, await wmImage())).bytes
+  }
+
+  async function runStamp() {
+    error = ""
+    results = []
+    const kind = tool as "watermark" | "hf"
+    const todo = rows.map((r) => ({ r, pages: stampPages(r) }))
+    const bad = todo.find((x) => typeof x.pages === "string")
+    if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    busy = true
+    const t0 = performance.now()
+    let encrypted = 0
+    try {
+      for (const [k, { r, pages }] of todo.entries()) {
+        progress = rows.length > 1 ? `正在处理第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在处理「${r.name}」…`
+        const list = pages as number[]
+        const spec = kind === "hf" ? hfSpec(r.name, list.length) : wmSpec()
+        const out = await engine.tbStamp(r.fid, list, kind, spec, await wmImage())
+        if (out.encrypted) encrypted++
+        const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_${kind === "hf" ? "页码" : "水印"}.pdf`), out.bytes)
+        results.push({ path, pages: r.pages })
+      }
+      rememberForms()
+      progress =
+        `完成：生成 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` + (encrypted ? `（${encrypted} 个原文件有密码，生成的文件没有密码）` : "")
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
+  const HEAD: Record<ToolId, [string, string]> = {
+    merge: ["合并 PDF", "按列表顺序把文件合成一个新文件。拖动或用 ↑↓ 调整顺序。"],
+    split: ["拆分 PDF", "列表里的每个文件都按下面的方式拆分，每份生成一个新文件。原文件不会改动。"],
+    watermark: ["加水印", "给列表里的每个文件加上同样的水印，生成新文件。原文件不会改动。"],
+    hf: ["页码 / 页眉页脚", "给列表里的每个文件加页码和页眉页脚，生成新文件。原文件不会改动。"],
+  }
+  const RUN: Record<ToolId, string> = { merge: "合并", split: "拆分", watermark: "加水印", hf: "加页码 / 页眉页脚" }
+
   const totalPages = $derived(rows.reduce((s, r) => s + r.pages, 0))
   const canRun = $derived(!busy && (tool === "merge" ? rows.length >= 2 : rows.length >= 1))
   const addable = $derived(openFiles.filter((p) => !rows.some((r) => r.path.toLowerCase() === p.toLowerCase())))
@@ -313,12 +388,8 @@
 
   <section class="work">
     <div class="head">
-      <h2>{tool === "merge" ? "合并 PDF" : "拆分 PDF"}</h2>
-      <p class="muted">
-        {tool === "merge"
-          ? "按列表顺序把文件合成一个新文件。拖动或用 ↑↓ 调整顺序。"
-          : "列表里的每个文件都按下面的方式拆分，每份生成一个新文件。原文件不会改动。"}
-      </p>
+      <h2>{HEAD[tool][0]}</h2>
+      <p class="muted">{HEAD[tool][1]}</p>
     </div>
 
     <div class="files">
@@ -399,6 +470,33 @@
           <span class="dir" title={mergeDir}>{mergeDir || "（请选择）"}</span>
           <button class="ghost" onclick={chooseMergeDir} disabled={busy} data-testid="tb-merge-dir">更改…</button>
         </div>
+      {:else if isStamp}
+        <div class="stamp">
+          <div class="sform">
+            <StampForm kind={tool as "watermark" | "hf"} {fonts} disabled={busy} />
+            <div class="line">
+              <span class="lab">应用到</span>
+              <label><input type="radio" bind:group={stampScope} value="all" disabled={busy} /> 全部页面</label>
+              <label><input type="radio" bind:group={stampScope} value="range" disabled={busy} data-testid="tb-stamp-range-on" /> 指定页码</label>
+              {#if stampScope === "range"}<input class="n2" placeholder="如 1-3,5" bind:value={stampRange} data-testid="tb-stamp-range" />{/if}
+            </div>
+            <div class="line">
+              <span class="lab">保存到</span>
+              <span class="dir" title={splitDir}>{splitDir || "和原文件同一个文件夹"}</span>
+              <button class="ghost" onclick={chooseSplitDir} disabled={busy} data-testid="tb-stamp-dir">更改…</button>
+              {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
+            </div>
+            <p class="muted small">文件名为「原文件名_{tool === "hf" ? "页码" : "水印"}.pdf」；已有同名文件时自动加编号，不会覆盖。</p>
+          </div>
+          <div class="spv">
+            {#if pvRow}
+              <span class="muted small">预览：{pvRow.name}（点列表里的文件切换）</span>
+              <StampPreview render={renderPreview} key={pvKey} />
+            {:else}
+              <span class="muted small">加入文件后在这里预览</span>
+            {/if}
+          </div>
+        </div>
       {:else}
         <div class="line">
           <span class="lab">拆分方式</span>
@@ -428,8 +526,8 @@
         <p class="muted small">文件名为「原文件名_第1-3页.pdf」这样的格式；已有同名文件时自动加编号，不会覆盖。</p>
       {/if}
       <div class="run">
-        <button class="primary" onclick={tool === "merge" ? runMerge : runSplit} disabled={!canRun} data-testid="tb-run">
-          {tool === "merge" ? "合并" : "拆分"}
+        <button class="primary" onclick={tool === "merge" ? runMerge : tool === "split" ? runSplit : runStamp} disabled={!canRun} data-testid="tb-run">
+          {RUN[tool]}
         </button>
         {#if tool === "merge" && rows.length === 1}<span class="muted">再加一个文件才能合并</span>{/if}
         {#if progress}<span class="progress" data-testid="tb-progress">{progress}</span>{/if}
@@ -681,6 +779,30 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .stamp {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .sform {
+    flex: 1 1 380px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .spv {
+    flex: 0 1 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  input.n2 {
+    width: 110px;
+    font: inherit;
+    padding: 3px 5px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
   }
   .run {
     display: flex;

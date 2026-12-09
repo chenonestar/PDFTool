@@ -1,7 +1,9 @@
 // 工具箱的批量处理：合并、拆分等。输入文件在 Worker 里保持打开（加密文件只需输入一次密码），
 // 处理结果以新 PDF 的字节返回，由界面写到磁盘。
 import * as mupdf from "mupdf"
-import { flatOutline, writeOutline, type OutlineWrite } from "./editor.ts"
+import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
+import type { FontResolver } from "./fonts.ts"
+import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 
 // locked：加密文件还没输入正确的密码（mupdf 的 needsPassword() 在认证后仍为 true，要自己记）
 const files = new Map<number, { doc: mupdf.PDFDocument; locked: boolean }>()
@@ -142,4 +144,43 @@ export function split(fid: number, plan: SplitPlan): { label: string; pages: num
       out.destroy()
     }
   })
+}
+
+/** 预览：文件的某一页加上水印 / 页眉页脚后的样子 */
+export function preview(fid: number, page: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, fonts: FontResolver, scale: number, image?: Uint8Array, k = 0) {
+  return stampPreview(file(fid), page, kind, spec, fonts, scale, image, k)
+}
+
+/**
+ * 加水印 / 页眉页脚，生成新文件（列表里的文件不变，可以反复调整后再生成）。
+ * 原文件有密码时，生成的文件没有密码。
+ */
+export async function stamp(
+  fid: number,
+  pages: number[],
+  kind: "watermark" | "hf",
+  spec: WatermarkSpec | HeaderFooterSpec,
+  fonts: FontResolver,
+  image?: Uint8Array,
+): Promise<{ bytes: Uint8Array; pages: number; encrypted: boolean }> {
+  const f = entry(fid)
+  if (f.locked) throw new Error("需要密码")
+  const n = f.doc.countPages()
+  const list = [...new Set(pages)].filter((p) => p >= 0 && p < n).sort((a, b) => a - b)
+  if (!list.length) throw new Error("页码范围里没有页面")
+  // 先准备字体 / 图片，出错时不必复制文档
+  const assets = kind === "watermark" ? await prepareWatermark(spec as WatermarkSpec, fonts, image) : null
+  const shaper = kind === "hf" ? await prepareHeaderFooter(spec as HeaderFooterSpec, fonts) : null
+  const encrypted = !f.doc.getTrailer().get("Encrypt").isNull()
+  const buf = f.doc.saveToBuffer("encrypt=none")
+  const copy = new mupdf.PDFDocument(buf)
+  try {
+    if (assets) stampWatermark(copy, list, spec as WatermarkSpec, assets)
+    else stampHeaderFooter(copy, list, spec as HeaderFooterSpec, shaper!)
+    copy.subsetFonts()
+    return { bytes: copy.saveToBuffer(SAVE).asUint8Array().slice(), pages: list.length, encrypted }
+  } finally {
+    copy.destroy()
+    buf.destroy()
+  }
 }
