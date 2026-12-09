@@ -480,5 +480,70 @@ console.log("== 水印、页码 / 页眉页脚")
   toolbox.closeFile(enc.fid)
 }
 
+console.log("== 压缩、加密 / 解密")
+{
+  const open = (bytes: Uint8Array, pw = "") => {
+    const f = toolbox.openFile(bytes)
+    return f.needsPassword ? toolbox.authFile(f.fid, pw) : f
+  }
+  const scan = open(fs.readFileSync(S + "04-扫描件.pdf"))!
+  let t = Date.now()
+  const c = toolbox.compress(scan.fid, { dpi: 150, quality: 75 })
+  const cd = new mupdf.PDFDocument(c.bytes)
+  check(c.after < c.before * 0.7 && cd.countPages() === scan.pages && c.images > 0, `扫描件 150 DPI：${(c.before / 1024).toFixed(0)} KB → ${(c.after / 1024).toFixed(0)} KB，重新编码 ${c.images} 张图（${Date.now() - t} ms）`)
+  // 压缩后看起来差不多：渲染成小图比较
+  const small = (d: mupdf.PDFDocument) => d.loadPage(0).toPixmap(mupdf.Matrix.scale(0.3, 0.3), mupdf.ColorSpace.DeviceGray, false).getPixels()
+  const a = small(new mupdf.PDFDocument(fs.readFileSync(S + "04-扫描件.pdf")))
+  const b = small(cd)
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i])
+  check(a.length === b.length && diff / a.length < 6, `压缩后页面看起来基本一样（平均差 ${(diff / a.length).toFixed(1)}）`)
+  fs.writeFileSync(OUT + "compressed-scan.pdf", c.bytes)
+  const c2 = toolbox.compress(scan.fid, { dpi: 72, quality: 50 })
+  check(c2.after < c.after, `72 DPI 更小：${(c2.after / 1024).toFixed(0)} KB`)
+  const big = open(fs.readFileSync(S + "07-大文件-600页.pdf"))!
+  t = Date.now()
+  const c3 = toolbox.compress(big.fid, { dpi: 0, quality: 75 })
+  check(new mupdf.PDFDocument(c3.bytes).countPages() === 600 && c3.after <= c3.before, `不处理图片（只清理结构）：600 页 ${(c3.before / 1024).toFixed(0)} KB → ${(c3.after / 1024).toFixed(0)} KB（${Date.now() - t} ms）`)
+  const enc = open(fs.readFileSync(S + "06-加密-密码1234.pdf"), "1234")!
+  const c4 = new mupdf.PDFDocument(toolbox.compress(enc.fid, { dpi: 150, quality: 75 }).bytes)
+  check(c4.needsPassword() && c4.authenticatePassword("1234") > 0 && enc.openPassword, "压缩加密文件后保留原来的密码")
+
+  // 加密：打开密码 + 权限密码，只允许打印
+  const doc = open(fs.readFileSync(S + "01-通知-混合字体.pdf"))!
+  const p1 = toolbox.protect(doc.fid, { userPassword: "u1", ownerPassword: "o1", print: true, copy: false, edit: false, annotate: false, method: "aes-256" }).bytes
+  const e1 = new mupdf.PDFDocument(p1)
+  const u = e1.needsPassword() && e1.authenticatePassword("u1") === 2
+  check(u && e1.hasPermission("print") && !e1.hasPermission("copy") && !e1.hasPermission("edit"), "设置打开密码和权限密码：用打开密码打开只能打印")
+  const e1o = new mupdf.PDFDocument(p1)
+  check((e1o.authenticatePassword("o1") & 4) !== 0 && e1o.hasPermission("copy"), "用权限密码打开有全部权限")
+  const err = (fn: () => unknown) => {
+    try {
+      fn()
+      return ""
+    } catch (x) {
+      return (x as Error).message
+    }
+  }
+  const base = { userPassword: "", ownerPassword: "", print: true, copy: true, edit: true, annotate: true, method: "aes-256" as const }
+  check(err(() => toolbox.protect(doc.fid, base)).includes("至少") && err(() => toolbox.protect(doc.fid, { ...base, userPassword: "x", copy: false })).includes("权限密码"), "没设密码、限制权限却没有权限密码时提示")
+  for (const method of ["aes-128", "rc4-128"] as const) {
+    const e = new mupdf.PDFDocument(toolbox.protect(doc.fid, { ...base, userPassword: "abc", method }).bytes)
+    check(e.needsPassword() && e.authenticatePassword("abc") > 0 && pageText(e, 0).includes("通知"), `${method} 加密后能用密码打开`)
+  }
+
+  // 只有权限限制的文件：不输密码就能打开，但移除限制要权限密码
+  const r = toolbox.openFile(toolbox.protect(doc.fid, { ...base, ownerPassword: "o2", copy: false }).bytes)
+  check(!r.needsPassword && r.restricted && !r.owner, "只有权限限制的文件：能打开，标出有限制")
+  check(err(() => toolbox.unprotect(r.fid)).includes("权限密码") && toolbox.authOwner(r.fid, "错的") === null, "移除限制要权限密码，错的不行")
+  check(toolbox.authOwner(r.fid, "o2")?.owner === true, "输入权限密码后可以移除")
+  const plain = new mupdf.PDFDocument(toolbox.unprotect(r.fid).bytes)
+  check(plain.getTrailer().get("Encrypt").isNull() && plain.hasPermission("copy"), "移除限制后没有加密")
+  // 有打开密码的文件：输入密码后移除
+  const d2 = new mupdf.PDFDocument(toolbox.unprotect(enc.fid).bytes)
+  check(!d2.needsPassword() && d2.getTrailer().get("Encrypt").isNull(), "有打开密码的文件输入密码后移除加密")
+  for (const f of [scan, big, enc, doc, r]) toolbox.closeFile(f.fid)
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

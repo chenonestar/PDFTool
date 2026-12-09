@@ -2,11 +2,19 @@
 // 处理结果以新 PDF 的字节返回，由界面写到磁盘。
 import * as mupdf from "mupdf"
 import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
+import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } from "./compress.ts"
 import type { FontResolver } from "./fonts.ts"
 import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 
 // locked：加密文件还没输入正确的密码（mupdf 的 needsPassword() 在认证后仍为 true，要自己记）
-const files = new Map<number, { doc: mupdf.PDFDocument; locked: boolean }>()
+// password：输入过的密码（压缩时保留原来的加密要用）；owner：已用权限密码认证（或文件没有权限限制）
+interface ToolFile {
+  doc: mupdf.PDFDocument
+  locked: boolean
+  password: string
+  owner: boolean
+}
+const files = new Map<number, ToolFile>()
 let nextFid = 1
 
 function entry(fid: number) {
@@ -23,12 +31,31 @@ export interface ToolFileInfo {
   needsPassword: boolean
   pages: number
   bookmarks: number // 第一级书签数（按书签拆分用）
+  encrypted: boolean // 文件有加密（打开密码或权限密码）
+  openPassword: boolean // 有打开密码
+  restricted: boolean // 有权限限制（不能打印、复制等）
+  owner: boolean // 已输入权限密码，或没有权限限制
+  size: number // 文件字节数
 }
 
+const PERMS = ["print", "copy", "edit", "annotate", "form", "accessibility", "assemble", "print-hq"] as const
+const sizes = new Map<number, number>()
+
 function info(fid: number): ToolFileInfo {
-  const { doc: d, locked } = entry(fid)
-  if (locked) return { fid, needsPassword: true, pages: 0, bookmarks: 0 }
-  return { fid, needsPassword: false, pages: d.countPages(), bookmarks: flatOutline(d).filter((o) => o.depth === 0 && o.page >= 0).length }
+  const f = entry(fid)
+  const d = f.doc
+  const encrypted = !d.getTrailer().get("Encrypt").isNull()
+  const base = { fid, encrypted, openPassword: f.locked || f.password !== "", size: sizes.get(fid) ?? 0 }
+  if (f.locked) return { ...base, needsPassword: true, pages: 0, bookmarks: 0, restricted: false, owner: false }
+  const restricted = encrypted && PERMS.some((p) => !d.hasPermission(p))
+  return {
+    ...base,
+    needsPassword: false,
+    pages: d.countPages(),
+    bookmarks: flatOutline(d).filter((o) => o.depth === 0 && o.page >= 0).length,
+    restricted,
+    owner: f.owner || !restricted,
+  }
 }
 
 export function openFile(bytes: Uint8Array): ToolFileInfo {
@@ -39,21 +66,38 @@ export function openFile(bytes: Uint8Array): ToolFileInfo {
     throw new Error("无法读取，不是有效的 PDF 文件")
   }
   const fid = nextFid++
-  files.set(fid, { doc: d, locked: d.needsPassword() })
+  files.set(fid, { doc: d, locked: d.needsPassword(), password: "", owner: false })
+  sizes.set(fid, bytes.length)
   return info(fid)
 }
 
 /** 输入密码；成功后返回文件信息，密码不对返回 null */
 export function authFile(fid: number, password: string): ToolFileInfo | null {
   const f = entry(fid)
-  if (!f.doc.authenticatePassword(password)) return null
+  const r = f.doc.authenticatePassword(password)
+  if (!r) return null
   f.locked = false
+  f.password = password
+  if (r & 4) f.owner = true // 打开密码和权限密码相同
+  return info(fid)
+}
+
+/** 输入权限密码（移除限制、重新加密前要用）；成功返回文件信息，密码不对返回 null */
+export function authOwner(fid: number, password: string): ToolFileInfo | null {
+  const f = entry(fid)
+  const r = f.doc.authenticatePassword(password)
+  if (!(r & 4)) {
+    f.doc.authenticatePassword(f.password) // 认证失败可能清掉之前的认证，用原来的密码再认证一次
+    return null
+  }
+  f.owner = true
   return info(fid)
 }
 
 export function closeFile(fid: number) {
   files.get(fid)?.doc.destroy()
   files.delete(fid)
+  sizes.delete(fid)
 }
 
 const SAVE = "garbage,compress"
@@ -183,4 +227,77 @@ export async function stamp(
     copy.destroy()
     buf.destroy()
   }
+}
+
+/** 复制一份可以修改的文档（保留原来的加密，用输入过的密码打开） */
+function workingCopy(f: ToolFile): mupdf.PDFDocument {
+  const buf = f.doc.saveToBuffer("")
+  const copy = new mupdf.PDFDocument(buf)
+  buf.destroy()
+  if (copy.needsPassword()) copy.authenticatePassword(f.password)
+  return copy
+}
+
+/** 压缩：生成新文件；原文件有密码的保留原来的密码和权限 */
+export function compress(fid: number, opts: CompressOptions): { bytes: Uint8Array; before: number; after: number; images: number; skipped: number } {
+  const f = entry(fid)
+  if (f.locked) throw new Error("需要密码")
+  const copy = workingCopy(f)
+  try {
+    const r = compressImages(copy, opts)
+    dropThumbnails(copy)
+    copy.subsetFonts()
+    const bytes = copy.saveToBuffer(COMPRESS_SAVE).asUint8Array().slice()
+    return { bytes, before: sizes.get(fid) ?? 0, after: bytes.length, ...r }
+  } finally {
+    copy.destroy()
+  }
+}
+
+export interface ProtectOptions {
+  userPassword: string // 打开密码，可空
+  ownerPassword: string // 权限密码，可空（有权限限制时必须有）
+  print: boolean
+  copy: boolean
+  edit: boolean
+  annotate: boolean // 批注、填写表单
+  method: "aes-256" | "aes-128" | "rc4-128"
+}
+
+/** 权限位（PDF 规范 表 22）：没列出的位按规范保留为 1 */
+export function permissionBits(o: Pick<ProtectOptions, "print" | "copy" | "edit" | "annotate">): number {
+  let p = -3904 // 0xFFFFF0C0：第 3–6、9–12 位为 0
+  if (o.print) p |= 4 | 2048
+  if (o.edit) p |= 8 | 1024
+  if (o.copy) p |= 16 | 512
+  if (o.annotate) p |= 32 | 256
+  return p
+}
+
+const optValue = (v: string) => {
+  if (/[,=]/.test(v)) throw new Error("密码里不能有逗号和等号")
+  return v
+}
+
+/** 加密：生成设置了新密码 / 权限的文件 */
+export function protect(fid: number, o: ProtectOptions): { bytes: Uint8Array } {
+  const f = entry(fid)
+  if (f.locked) throw new Error("需要密码")
+  if (!info(fid).owner) throw new Error("需要权限密码")
+  if (!o.userPassword && !o.ownerPassword) throw new Error("打开密码和权限密码至少要设一个")
+  const limited = !(o.print && o.copy && o.edit && o.annotate)
+  if (limited && !o.ownerPassword) throw new Error("限制权限时必须设置权限密码")
+  if (o.userPassword && o.userPassword === o.ownerPassword) throw new Error("权限密码不能和打开密码相同")
+  const parts = [`encrypt=${o.method}`, `permissions=${permissionBits(o)}`]
+  if (o.userPassword) parts.push(`user-password=${optValue(o.userPassword)}`)
+  if (o.ownerPassword) parts.push(`owner-password=${optValue(o.ownerPassword)}`)
+  return { bytes: f.doc.saveToBuffer(`${SAVE},${parts.join(",")}`).asUint8Array().slice() }
+}
+
+/** 移除密码和权限限制 */
+export function unprotect(fid: number): { bytes: Uint8Array } {
+  const f = entry(fid)
+  if (f.locked) throw new Error("需要密码")
+  if (!info(fid).owner) throw new Error("需要权限密码")
+  return { bytes: f.doc.saveToBuffer(`${SAVE},encrypt=none`).asUint8Array().slice() }
 }

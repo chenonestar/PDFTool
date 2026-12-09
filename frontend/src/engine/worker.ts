@@ -217,6 +217,18 @@ const methods = {
   tbSplit(fid: number, plan: toolbox.SplitPlan) {
     return { parts: toolbox.split(fid, plan) }
   },
+  tbAuthOwner(fid: number, password: string) {
+    return toolbox.authOwner(fid, password)
+  },
+  tbCompress(fid: number, opts: { dpi: number; quality: number }) {
+    return toolbox.compress(fid, opts)
+  },
+  tbProtect(fid: number, opts: toolbox.ProtectOptions) {
+    return toolbox.protect(fid, opts)
+  },
+  tbUnprotect(fid: number) {
+    return toolbox.unprotect(fid)
+  },
   async tbPreview(fid: number, page: number, kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, scale: number, image?: ArrayBuffer, k = 0) {
     return { bytes: await toolbox.preview(fid, page, kind, spec, await fonts(), scale, image ? new Uint8Array(image) : undefined, k) }
   },

@@ -11,7 +11,7 @@
 
   interface Props {
     engine: Engine
-    askPassword: (name: string, error?: string) => Promise<string | null>
+    askPassword: (name: string, error?: string, owner?: boolean) => Promise<string | null>
     /** 打开结果文件（在标签页里） */
     onopen: (path: string) => void
     onclose: () => void
@@ -21,7 +21,7 @@
   }
   let { engine, askPassword, onopen, onclose, openFiles, fonts }: Props = $props()
 
-  type ToolId = "merge" | "split" | "watermark" | "hf"
+  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt"
   interface Row {
     key: number
     path: string // 拖入但拿不到路径时为空
@@ -29,6 +29,11 @@
     fid: number
     pages: number
     bookmarks: number
+    size: number
+    encrypted: boolean
+    openPassword: boolean
+    restricted: boolean
+    owner: boolean
     parts?: number | string // 拆分预览：份数，或错误提示
   }
   const TOOLS: { id: ToolId | string; name: string; hint: string; ready: boolean }[] = [
@@ -36,8 +41,8 @@
     { id: "split", name: "拆分", hint: "按页码范围、每 N 页或书签拆成多个文件", ready: true },
     { id: "watermark", name: "水印", hint: "文字或图片水印，可设透明度、角度、平铺", ready: true },
     { id: "hf", name: "页码 / 页眉页脚", hint: "页码格式、位置、起始页码，页眉页脚文字", ready: true },
-    { id: "compress", name: "压缩", hint: "即将推出", ready: false },
-    { id: "encrypt", name: "加密 / 解密", hint: "即将推出", ready: false },
+    { id: "compress", name: "压缩", hint: "图片降低分辨率、清理冗余、字体子集化", ready: true },
+    { id: "encrypt", name: "加密 / 解密", hint: "设置打开密码、权限密码，或移除密码", ready: true },
   ]
 
   let tool = $state<ToolId>("merge")
@@ -47,7 +52,7 @@
   let busy = $state(false)
   let progress = $state("")
   let error = $state("")
-  let results: { path: string; pages: number }[] = $state([])
+  let results: { path: string; pages: number; note?: string }[] = $state([])
 
   // 合并选项
   let fileBookmarks = $state(true)
@@ -106,7 +111,8 @@
         err = "密码不正确，请重试"
       }
     }
-    const row: Row = { key: nextKey++, path, name, fid: info.fid, pages: info.pages, bookmarks: info.bookmarks }
+    const { fid, pages, bookmarks, size, encrypted, openPassword, restricted, owner } = info
+    const row: Row = { key: nextKey++, path, name, fid, pages, bookmarks, size, encrypted, openPassword, restricted, owner }
     rows.push(row)
     results = []
   }
@@ -349,13 +355,150 @@
     }
   }
 
+  // ---------- 压缩 ----------
+  const LEVELS = [
+    { id: "high", name: "清晰", hint: "图片 150 DPI（推荐，打印、屏幕看都清楚）", dpi: 150, quality: 80 },
+    { id: "mid", name: "较小", hint: "图片 100 DPI（适合屏幕阅读、发邮件）", dpi: 100, quality: 65 },
+    { id: "low", name: "最小", hint: "图片 72 DPI（体积最小，放大会模糊）", dpi: 72, quality: 50 },
+    { id: "none", name: "不处理图片", hint: "只清理冗余对象、字体子集化，内容完全不变", dpi: 0, quality: 80 },
+  ]
+  let level = $state("high")
+  const fmtSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
+
+  async function runCompress() {
+    error = ""
+    results = []
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    const lv = LEVELS.find((l) => l.id === level)!
+    busy = true
+    const t0 = performance.now()
+    let before = 0
+    let after = 0
+    let skipped = 0
+    try {
+      for (const [k, r] of rows.entries()) {
+        progress = rows.length > 1 ? `正在压缩第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在压缩「${r.name}」…`
+        const out = await engine.tbCompress(r.fid, { dpi: lv.dpi, quality: lv.quality })
+        if (out.after >= out.before * 0.98) {
+          skipped++
+          continue // 没变小就不生成
+        }
+        before += out.before
+        after += out.after
+        const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_压缩.pdf`), out.bytes)
+        results.push({ path, pages: r.pages, note: `${fmtSize(out.before)} → ${fmtSize(out.after)}，减少 ${Math.round((1 - out.after / out.before) * 100)}%` })
+      }
+      const t = ((performance.now() - t0) / 1000).toFixed(1)
+      progress = results.length
+        ? `完成：${results.length} 个文件共 ${fmtSize(before)} → ${fmtSize(after)}，减少 ${Math.round((1 - after / before) * 100)}%，用时 ${t} 秒` +
+          (skipped ? `；${skipped} 个文件压缩不了（已经很小），没有生成` : "")
+        : `这些文件已经很小，压缩后没有变小，没有生成新文件`
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
+  // ---------- 加密 / 解密 ----------
+  let encMode: "protect" | "unprotect" = $state("protect")
+  let userPw = $state("")
+  let userPw2 = $state("")
+  let ownerPw = $state("")
+  let ownerPw2 = $state("")
+  let permPrint = $state(true)
+  let permCopy = $state(false)
+  let permEdit = $state(false)
+  let permAnnot = $state(false)
+  let encMethod: "aes-256" | "aes-128" | "rc4-128" = $state("aes-256")
+  let showPw = $state(false)
+  const limited = $derived(!(permPrint && permCopy && permEdit && permAnnot))
+
+  function protectError(): string {
+    if (!userPw && !ownerPw) return "打开密码和权限密码至少要设一个"
+    if (userPw !== userPw2) return "两次输入的打开密码不一样"
+    if (ownerPw !== ownerPw2) return "两次输入的权限密码不一样"
+    if (limited && !ownerPw) return "限制了权限，需要设置权限密码（否则谁都能解除限制）"
+    if (userPw && userPw === ownerPw) return "权限密码不能和打开密码相同"
+    if (/[,=]/.test(userPw + ownerPw)) return "密码里不能有逗号和等号"
+    return ""
+  }
+
+  /** 有权限限制、还没输入过权限密码的文件，先问权限密码；用户取消返回 false */
+  async function ensureOwner(r: Row): Promise<boolean> {
+    if (r.owner) return true
+    let err = ""
+    for (;;) {
+      const p = await askPassword(r.name, err, true)
+      if (p === null) return false
+      const info = await engine.tbAuthOwner(r.fid, p)
+      if (info) {
+        r.owner = true
+        return true
+      }
+      err = "权限密码不正确，请重试"
+    }
+  }
+
+  async function runEncrypt() {
+    error = ""
+    results = []
+    if (encMode === "protect") {
+      const e = protectError()
+      if (e) return (error = e)
+    }
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    busy = true
+    let notEncrypted = 0
+    let cancelled = 0
+    try {
+      for (const [k, r] of rows.entries()) {
+        progress = rows.length > 1 ? `正在处理第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在处理「${r.name}」…`
+        if (encMode === "unprotect" && !r.encrypted) {
+          notEncrypted++
+          continue
+        }
+        if (!(await ensureOwner(r))) {
+          cancelled++
+          continue
+        }
+        const out =
+          encMode === "protect"
+            ? await engine.tbProtect(r.fid, {
+                userPassword: userPw,
+                ownerPassword: ownerPw,
+                print: permPrint,
+                copy: permCopy,
+                edit: permEdit,
+                annotate: permAnnot,
+                method: encMethod,
+              })
+            : await engine.tbUnprotect(r.fid)
+        const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_${encMode === "protect" ? "加密" : "解密"}.pdf`), out.bytes)
+        results.push({ path, pages: r.pages, note: encMode === "protect" ? (userPw ? "需要打开密码" : "打开不要密码，有权限限制") : "没有密码和限制" })
+      }
+      const extra = [notEncrypted ? `${notEncrypted} 个文件本来就没有加密` : "", cancelled ? `${cancelled} 个文件没输入权限密码，跳过` : ""].filter(Boolean).join("；")
+      progress = `完成：生成 ${results.length} 个文件` + (extra ? `（${extra}）` : "")
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
   const HEAD: Record<ToolId, [string, string]> = {
     merge: ["合并 PDF", "按列表顺序把文件合成一个新文件。拖动或用 ↑↓ 调整顺序。"],
     split: ["拆分 PDF", "列表里的每个文件都按下面的方式拆分，每份生成一个新文件。原文件不会改动。"],
     watermark: ["加水印", "给列表里的每个文件加上同样的水印，生成新文件。原文件不会改动。"],
     hf: ["页码 / 页眉页脚", "给列表里的每个文件加页码和页眉页脚，生成新文件。原文件不会改动。"],
+    compress: ["压缩 PDF", "降低图片分辨率、去掉冗余数据、只保留用到的字形，生成更小的新文件。原文件不会改动。"],
+    encrypt: ["加密 / 解密", "给文件设置打开密码、权限限制，或者移除它们，生成新文件。原文件不会改动。"],
   }
-  const RUN: Record<ToolId, string> = { merge: "合并", split: "拆分", watermark: "加水印", hf: "加页码 / 页眉页脚" }
+  const RUN: Record<ToolId, string> = { merge: "合并", split: "拆分", watermark: "加水印", hf: "加页码 / 页眉页脚", compress: "压缩", encrypt: "加密" }
 
   const totalPages = $derived(rows.reduce((s, r) => s + r.pages, 0))
   const canRun = $derived(!busy && (tool === "merge" ? rows.length >= 2 : rows.length >= 1))
@@ -434,7 +577,9 @@
             <span class="num">{i + 1}</span>
             <span class="fname" title={r.path || r.name}><b>{r.name}</b><small>{r.path ? dirName(r.path) : "（拖入的文件，不知道原位置）"}</small></span>
             <span class="meta">
-              {r.pages} 页{r.bookmarks ? ` · ${r.bookmarks} 个书签` : ""}
+              {r.pages} 页{r.bookmarks ? ` · ${r.bookmarks} 个书签` : ""}{tool === "compress" ? ` · ${fmtSize(r.size)}` : ""}
+              {#if r.openPassword}<span class="badge" title="打开时要输入密码">有打开密码</span>{/if}
+              {#if r.restricted}<span class="badge" title="不能打印、复制或修改等">{r.owner ? "有权限限制（已输入权限密码）" : "有权限限制"}</span>{/if}
               {#if tool === "split" && r.parts !== undefined}
                 <em class:bad={typeof r.parts === "string"} data-testid="tb-parts">{typeof r.parts === "string" ? r.parts : `→ ${r.parts} 份`}</em>
               {/if}
@@ -497,6 +642,70 @@
             {/if}
           </div>
         </div>
+      {:else if tool === "compress"}
+        <div class="levels">
+          {#each LEVELS as l (l.id)}
+            <label class="lv" class:on={level === l.id}>
+              <input type="radio" bind:group={level} value={l.id} disabled={busy} data-testid={"tb-level-" + l.id} />
+              <b>{l.name}</b><span>{l.hint}</span>
+            </label>
+          {/each}
+        </div>
+        <p class="muted small">带透明背景的图片（如红章）、黑白扫描图不处理；原来就很小、压缩后没有变小的文件不生成。原文件有密码的，压缩后保留原来的密码。</p>
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={splitDir}>{splitDir || "和原文件同一个文件夹"}</span>
+          <button class="ghost" onclick={chooseSplitDir} disabled={busy} data-testid="tb-compress-dir">更改…</button>
+          {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
+        </div>
+        <p class="muted small">文件名为「原文件名_压缩.pdf」；已有同名文件时自动加编号，不会覆盖。</p>
+      {:else if tool === "encrypt"}
+        <div class="line">
+          <span class="lab">操作</span>
+          <label><input type="radio" bind:group={encMode} value="protect" disabled={busy} data-testid="tb-enc-protect" /> 设置密码</label>
+          <label><input type="radio" bind:group={encMode} value="unprotect" disabled={busy} data-testid="tb-enc-unprotect" /> 移除密码和权限限制</label>
+        </div>
+        {#if encMode === "protect"}
+          <div class="pwgrid">
+            <span class="lab">打开密码</span>
+            <input type={showPw ? "text" : "password"} bind:value={userPw} placeholder="打开文件时要输入；可不设" autocomplete="new-password" disabled={busy} data-testid="tb-user-pw" />
+            <input type={showPw ? "text" : "password"} bind:value={userPw2} placeholder="再输入一次" autocomplete="new-password" disabled={busy} data-testid="tb-user-pw2" />
+            <span class="lab">权限密码</span>
+            <input type={showPw ? "text" : "password"} bind:value={ownerPw} placeholder="解除下面的限制时要输入" autocomplete="new-password" disabled={busy} data-testid="tb-owner-pw" />
+            <input type={showPw ? "text" : "password"} bind:value={ownerPw2} placeholder="再输入一次" autocomplete="new-password" disabled={busy} data-testid="tb-owner-pw2" />
+          </div>
+          <div class="line">
+            <span class="lab"></span>
+            <label><input type="checkbox" bind:checked={showPw} /> 显示密码</label>
+          </div>
+          <div class="line">
+            <span class="lab">允许</span>
+            <label><input type="checkbox" bind:checked={permPrint} disabled={busy} data-testid="tb-perm-print" /> 打印</label>
+            <label><input type="checkbox" bind:checked={permCopy} disabled={busy} data-testid="tb-perm-copy" /> 复制文字和图片</label>
+            <label><input type="checkbox" bind:checked={permEdit} disabled={busy} data-testid="tb-perm-edit" /> 修改内容、增删页面</label>
+            <label><input type="checkbox" bind:checked={permAnnot} disabled={busy} data-testid="tb-perm-annot" /> 批注、填写表单</label>
+          </div>
+          <div class="line">
+            <span class="lab">加密方式</span>
+            <select bind:value={encMethod} disabled={busy}>
+              <option value="aes-256">AES 256 位（推荐，Acrobat 9 / 福昕 / WPS 及以后都能打开）</option>
+              <option value="aes-128">AES 128 位（兼容 Acrobat 7 以后）</option>
+              <option value="rc4-128">RC4 128 位（兼容很老的软件，安全性较弱）</option>
+            </select>
+          </div>
+          <p class="muted small">
+            权限限制要靠阅读软件遵守，并不能真正阻止别人复制，打开密码才是真正的加密。{limited ? "限制了权限时必须设权限密码。" : ""}请记住密码：忘记了就打不开，本程序也无法找回。
+          </p>
+        {:else}
+          <p class="muted small">有打开密码的文件在加入列表时已经输入过密码；只有权限限制的文件，处理时会要求输入权限密码。没有加密的文件会跳过。</p>
+        {/if}
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={splitDir}>{splitDir || "和原文件同一个文件夹"}</span>
+          <button class="ghost" onclick={chooseSplitDir} disabled={busy} data-testid="tb-enc-dir">更改…</button>
+          {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
+        </div>
+        <p class="muted small">文件名为「原文件名_{encMode === "protect" ? "加密" : "解密"}.pdf」；已有同名文件时自动加编号，不会覆盖。</p>
       {:else}
         <div class="line">
           <span class="lab">拆分方式</span>
@@ -526,8 +735,8 @@
         <p class="muted small">文件名为「原文件名_第1-3页.pdf」这样的格式；已有同名文件时自动加编号，不会覆盖。</p>
       {/if}
       <div class="run">
-        <button class="primary" onclick={tool === "merge" ? runMerge : tool === "split" ? runSplit : runStamp} disabled={!canRun} data-testid="tb-run">
-          {RUN[tool]}
+        <button class="primary" onclick={tool === "merge" ? runMerge : tool === "split" ? runSplit : tool === "compress" ? runCompress : tool === "encrypt" ? runEncrypt : runStamp} disabled={!canRun} data-testid="tb-run">
+          {tool === "encrypt" && encMode === "unprotect" ? "移除密码" : RUN[tool]}
         </button>
         {#if tool === "merge" && rows.length === 1}<span class="muted">再加一个文件才能合并</span>{/if}
         {#if progress}<span class="progress" data-testid="tb-progress">{progress}</span>{/if}
@@ -540,7 +749,7 @@
         <h4>生成的文件</h4>
         {#each results as r (r.path)}
           <div class="res" data-testid="tb-result">
-            <span class="fname" title={r.path}><b>{fileName(r.path)}</b><small>{r.pages} 页 · {dirName(r.path)}</small></span>
+            <span class="fname" title={r.path}><b>{fileName(r.path)}</b><small>{r.pages} 页{r.note ? ` · ${r.note}` : ""} · {dirName(r.path)}</small></span>
             <button class="ghost" onclick={() => onopen(r.path)} data-testid="tb-open">打开</button>
             {#if inWails()}<button class="ghost" onclick={() => revealInFolder(r.path)}>在文件夹中显示</button>{/if}
           </div>
@@ -803,6 +1012,55 @@
     padding: 3px 5px;
     border: 1px solid var(--line);
     border-radius: 4px;
+  }
+  .badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-size: 12px;
+    background: #fff4e5;
+    color: var(--warn);
+  }
+  .levels {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .lv {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .lv.on {
+    border-color: var(--accent);
+    background: rgba(31, 111, 235, 0.05);
+  }
+  .lv b {
+    width: 80px;
+    font-weight: 500;
+  }
+  .lv span {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .pwgrid {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 220px) minmax(0, 220px);
+    gap: 6px 10px;
+    align-items: center;
+  }
+  .pwgrid input,
+  .opts select {
+    font: inherit;
+    padding: 4px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    min-width: 0;
   }
   .run {
     display: flex;

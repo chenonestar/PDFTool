@@ -66,7 +66,7 @@
   let searchBar: SearchBar | null = $state(null)
 
   // 对话框
-  let pw: { resolve: (v: string | null) => void; error: string; name: string } | null = $state(null)
+  let pw: { resolve: (v: string | null) => void; error: string; name: string; owner: boolean } | null = $state(null)
   let pwValue = $state("")
   let fitAsk: { rich: RichChar[]; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
   let closeAsk: { tabs: Tab[]; quit: boolean } | null = $state(null)
@@ -96,9 +96,10 @@
     statusSeq++
   }
 
-  function askPassword(name: string, error = ""): Promise<string | null> {
+  /** owner：问的是权限密码（移除限制、重新加密时） */
+  function askPassword(name: string, error = "", owner = false): Promise<string | null> {
     pwValue = ""
-    return new Promise((resolve) => (pw = { resolve, error, name }))
+    return new Promise((resolve) => (pw = { resolve, error, name, owner }))
   }
 
   // ---------- 打开 / 关闭 ----------
@@ -1501,9 +1502,10 @@
         pw = null
       }}
     >
-      <h3>「{pw.name}」有密码保护</h3>
+      <h3>「{pw.name}」{pw.owner ? "有权限限制" : "有密码保护"}</h3>
+      {#if pw.owner}<p class="pwhint">修改它的密码或移除限制，需要输入权限密码（也叫所有者密码）。</p>{/if}
       <!-- svelte-ignore a11y_autofocus -->
-      <input class="pw" type="password" bind:value={pwValue} placeholder="请输入打开密码" autofocus data-testid="password" />
+      <input class="pw" type="password" bind:value={pwValue} placeholder={pw.owner ? "请输入权限密码" : "请输入打开密码"} autofocus data-testid="password" />
       {#if pw.error}<p class="err">{pw.error}</p>{/if}
       <div class="row">
         <button
@@ -1864,6 +1866,10 @@
     color: var(--muted);
     font-size: 12px;
     align-self: center;
+  }
+  .pwhint {
+    font-size: 13px;
+    color: var(--muted);
   }
   .modal.wide {
     width: 460px;
