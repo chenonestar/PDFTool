@@ -3,6 +3,9 @@ import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
 import * as toolbox from "./toolbox.ts"
 import type { HeaderFooterSpec, WatermarkSpec } from "./stamp.ts"
+import type { AnnotStyle, MarkupKind, Point, ShapeGeom, ShapeKind } from "./annots.ts"
+import type { TextBoxSpec } from "./textbox.ts"
+import type { PlaceKind, Placement, StampSpec } from "./placed.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -105,6 +108,72 @@ const methods = {
   },
   exportImage(id: number, page: number, imageId: number) {
     return { bytes: get(id).exportImage(page, imageId) }
+  },
+  annots(id: number, page: number) {
+    return get(id).annots(page)
+  },
+  addMarkup(id: number, page: number, kind: MarkupKind, rects: Rect4[], style: AnnotStyle, author = "") {
+    const d = get(id)
+    const annot = d.addMarkup(page, kind, rects, style, author)
+    return { annot, ...state(d) }
+  },
+  addShape(id: number, page: number, kind: ShapeKind, geom: ShapeGeom, style: AnnotStyle, author = "") {
+    const d = get(id)
+    const annot = d.addShape(page, kind, geom, style, author)
+    return { annot, ...state(d) }
+  },
+  async moveAnnot(id: number, page: number, annot: number, to: Rect4) {
+    const d = get(id)
+    await d.moveAnnot(page, annot, to)
+    return state(d)
+  },
+  async setAnnotStyle(id: number, page: number, annot: number, style: AnnotStyle) {
+    const d = get(id)
+    await d.setAnnotStyle(page, annot, style)
+    return state(d)
+  },
+  async setAnnotContents(id: number, page: number, annot: number, text: string) {
+    const d = get(id)
+    await d.setAnnotContents(page, annot, text)
+    return state(d)
+  },
+  addNote(id: number, page: number, at: Point, text: string, style: AnnotStyle, author = "") {
+    const d = get(id)
+    const annot = d.addNote(page, at, text, style, author)
+    return { annot, ...state(d) }
+  },
+  async addTextBox(id: number, page: number, rect: Rect4, text: string, spec: TextBoxSpec, author = "") {
+    const d = get(id)
+    const annot = await d.addTextBox(page, rect, text, spec, author)
+    return { annot, ...state(d) }
+  },
+  allAnnots(id: number) {
+    return get(id).allAnnots()
+  },
+  flattenAnnots(id: number, pages: number[], ids?: number[]) {
+    const d = get(id)
+    const r = d.flattenAnnots(pages, ids)
+    return { ...r, ...state(d) }
+  },
+  addPicture(id: number, page: number, kind: PlaceKind, place: Placement, bytes: ArrayBuffer, opacity = 1, author = "", name = "") {
+    const d = get(id)
+    const annot = d.addPicture(page, kind, place, new Uint8Array(bytes), opacity, author, name)
+    return { annot, ...state(d) }
+  },
+  async addStamp(id: number, page: number, place: Placement, spec: StampSpec, opacity = 1, author = "") {
+    const d = get(id)
+    const annot = await d.addStamp(page, place, spec, opacity, author)
+    return { annot, ...state(d) }
+  },
+  async editTextBox(id: number, page: number, annot: number, patch: { text?: string; spec?: Partial<TextBoxSpec>; rect?: Rect4 }) {
+    const d = get(id)
+    await d.editTextBox(page, annot, patch)
+    return state(d)
+  },
+  deleteAnnots(id: number, page: number, annots: number[]) {
+    const d = get(id)
+    d.deleteAnnots(page, annots)
+    return state(d)
   },
   deleteImage(id: number, page: number, imageId: number) {
     const d = get(id)

@@ -13,6 +13,7 @@ type Server struct {
 	Store        *Store
 	Fonts        *FontIndex
 	StartupFiles []string
+	Version      string // 程序版本（“关于”里显示）
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -32,6 +33,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.settings(w, r)
 	case "/api/recent":
 		s.recent(w, r)
+	case "/api/lib":
+		s.library(w, r)
+	case "/api/lib/file":
+		s.libraryFile(w, r)
+	case "/api/about":
+		writeJSON(w, s.about())
 	case "/api/startup":
 		files := s.StartupFiles
 		if files == nil {

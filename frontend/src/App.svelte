@@ -16,6 +16,8 @@
     pickPDFs,
     pickSavePath,
     readFile,
+    libFile,
+    fileName,
     recentFiles,
     removeRecent,
     saveFile,
@@ -30,6 +32,14 @@
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
+  import AnnotBar from "./lib/AnnotBar.svelte"
+  import { annotForm, ensureAnnotFont, rememberAnnot, rgbOf, styleOf, type AnnotEdit, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
+  import SignPad from "./lib/SignPad.svelte"
+  import About from "./lib/About.svelte"
+  import { addToLibrary, cleanImage, decodeImageFile, hasAlpha, today } from "./lib/library.svelte"
+  import type { AnnotEntry, AnnotStyle, AnnotView } from "./engine/annots.ts"
+  import type { AnnotListOps } from "./lib/AnnotList.svelte"
+  import type { TextBoxSpec } from "./engine/textbox.ts"
   import Toolbox from "./lib/Toolbox.svelte"
   import StampForm from "./lib/StampForm.svelte"
   import StampPreview from "./lib/StampPreview.svelte"
@@ -377,6 +387,268 @@
     },
   }
 
+  // ---------- 批注 ----------
+
+  let annotSel: (AnnotView & { page: number }) | null = $state(null)
+  let annotEdit: AnnotEdit | null = $state(null)
+
+  /** 执行批注操作；成功后重新读取选中批注的最新属性（外框、颜色、文本框样式等） */
+  async function annotAction(
+    label: string,
+    page: number,
+    run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean; annot?: number } | null>,
+    selectNew = false,
+  ) {
+    const t = tab
+    if (!t || busy) return
+    busy = true
+    try {
+      const h = await run(t)
+      if (h) {
+        t.hist = { canUndo: h.canUndo, canRedo: h.canRedo, dirty: h.dirty }
+        bump(t, page)
+        const want = selectNew && h.annot !== undefined ? h.annot : annotSel?.page === page ? annotSel.id : null
+        if (want !== null) {
+          const v = (await engine.annots(t.docId, page)).find((a) => a.id === want)
+          annotSel = v ? { ...v, page } : null
+        }
+        say(label)
+      }
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  const annotOps: AnnotOps = {
+    get selected() {
+      return annotSel
+    },
+    get busy() {
+      return busy
+    },
+    get editing() {
+      return annotEdit
+    },
+    select(page, view) {
+      annotSel = view ? { ...view, page } : null
+    },
+    addMarkup(page, kind, rects) {
+      annotSel = null
+      annotAction("已添加" + ({ highlight: "高亮", underline: "下划线", strike: "删除线", squiggly: "波浪线" } as const)[kind], page, (t) =>
+        engine.addMarkup(t.docId, page, kind, rects, styleOf(kind)),
+      )
+    },
+    addShape(page, kind, geom) {
+      annotSel = null
+      annotAction("已添加" + ({ square: "矩形", circle: "椭圆", line: "直线", arrow: "箭头", ink: "画笔" } as const)[kind], page, (t) =>
+        engine.addShape(t.docId, page, kind, geom, styleOf(kind)),
+      )
+    },
+    move(page, id, to) {
+      annotAction("已移动批注", page, (t) => engine.moveAnnot(t.docId, page, id, to))
+    },
+    place(page, kind, p) {
+      annotSel = null
+      const op = annotForm.styles[kind].opacity / 100
+      if (kind === "image") {
+        annotAction(
+          "已插入图片",
+          page,
+          async (t) => {
+            const path = await pickImage()
+            if (!path) return null
+            return engine.addPicture(t.docId, page, "image", p, await readFile(path), op)
+          },
+          true,
+        )
+      } else if (kind === "signature") {
+        const name = annotForm.pick.signature
+        if (!name) {
+          signPad = true
+          return say("", "签名库还是空的，先新建一个签名")
+        }
+        annotAction("已添加签名", page, async (t) => engine.addPicture(t.docId, page, "signature", p, await libFile("signatures", name), op, "", name), true)
+      } else {
+        const s = annotForm.pick.stamp
+        if ("text" in s) {
+          const spec = { text: s.text, sub: annotForm.pick.date ? today() : "", color: rgbOf(annotForm.styles.stamp.color), fontId: stampFont() }
+          annotAction("已添加图章", page, (t) => engine.addStamp(t.docId, page, p, spec, op), true)
+        } else {
+          const name = s.image
+          annotAction("已添加图章", page, async (t) => engine.addPicture(t.docId, page, "stamp", p, await libFile("stamps", name), op, "", name), true)
+        }
+      }
+    },
+    notice(msg) {
+      say("", msg)
+    },
+    edit(e) {
+      annotEdit = e
+    },
+    commit(text) {
+      const e = annotEdit
+      annotEdit = null
+      if (!e) return
+      const page = e.page
+      if (e.id !== null) {
+        const id = e.id
+        if (text === e.text) return
+        if (e.kind === "textbox" && !text.trim()) return deleteAnnotById(page, id, "已删除文本框")
+        annotAction(e.kind === "textbox" ? "已修改文本框" : e.kind === "note" ? "已修改便签" : "已修改备注", page, (t) => engine.setAnnotContents(t.docId, page, id, text))
+        return
+      }
+      if (!text.trim()) return
+      if (e.kind === "textbox" && e.rect && e.spec) {
+        const rect = e.rect
+        const spec = e.spec
+        annotAction("已添加文本框", page, (t) => engine.addTextBox(t.docId, page, rect, text, spec), true)
+      } else if (e.kind === "note" && e.at) {
+        const at = e.at
+        annotAction("已添加便签", page, (t) => engine.addNote(t.docId, page, at, text, styleOf("note")), true)
+      }
+    },
+    cancel() {
+      annotEdit = null
+    },
+    fontFamily(id) {
+      return fonts.find((f) => f.id === id)?.family ?? ""
+    },
+  }
+
+  $effect(() => ensureAnnotFont(fonts))
+
+  /** 文字图章的字体：黑体（笔画粗，像印章），没有就用文本框的字体 */
+  function stampFont() {
+    const f = fonts.find((x) => /^(黑体|SimHei)$/i.test(x.name) || /^SimHei$/i.test(x.family))
+    return f?.id ?? annotForm.styles.textbox.fontId ?? ""
+  }
+
+  // ---------- 批注列表、固化 ----------
+
+  /** 在列表里点了一个批注：切到批注工具，跳到那里并选中 */
+  function focusAnnot(a: AnnotEntry) {
+    if (tool !== "annot") setTool("annot")
+    annotEdit = null
+    annotSel = a
+    viewer?.scrollToPage(a.page, a.bbox)
+  }
+
+  const annotListOps: AnnotListOps = {
+    get busy() {
+      return busy
+    },
+    get selected() {
+      return annotSel
+    },
+    pick: focusAnnot,
+    edit(a) {
+      focusAnnot(a)
+      editAnnot()
+    },
+    remove(a) {
+      deleteAnnotById(a.page, a.id, `已删除${a.label}`)
+    },
+    flatten: openFlatten,
+  }
+
+  let flattenAsk: { scope: "selected" | "page" | "all" } | null = $state(null)
+  function openFlatten() {
+    if (!tab || busy) return
+    flattenAsk = { scope: annotSel ? "selected" : "page" }
+  }
+
+  async function doFlatten() {
+    const t = tab
+    const ask = flattenAsk
+    if (!t || !ask || busy) return
+    flattenAsk = null
+    const sel = ask.scope === "selected" ? annotSel : null
+    const pages = ask.scope === "all" ? t.bounds.map((_, i) => i) : sel ? [sel.page] : [t.page]
+    annotSel = null
+    annotEdit = null
+    busy = true
+    try {
+      const r = await engine.flattenAnnots(t.docId, pages, sel ? [sel.id] : undefined)
+      t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
+      bump(t)
+      say(`已固化 ${r.done} 个批注${r.skipped ? `（${r.skipped} 个没有外观，未处理）` : ""}`)
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  // ---------- 签名库、图章库、关于 ----------
+
+  let signPad = $state(false)
+  let aboutOpen = $state(false)
+
+  function signSaved(name: string) {
+    signPad = false
+    annotForm.pick.signature = name
+    rememberAnnot()
+    if (tool === "annot" && annotForm.sub !== "signature") setAnnotSub("signature")
+    say("已保存到签名库，在页面上点一下放签名")
+  }
+
+  async function importStamp() {
+    const path = await pickImage()
+    if (!path) return
+    try {
+      const img = await decodeImageFile(path)
+      const png = await cleanImage(img, !hasAlpha(img))
+      const base = (fileName(path).replace(/\.[^.]+$/, "") || "图章").replace(/^\.+/, "")
+      const name = await addToLibrary("stamps", `${base}.png`, png)
+      annotForm.pick.stamp = { image: name }
+      rememberAnnot()
+      say(`已加到图章库：${name}`)
+    } catch (e) {
+      say("", (e as Error).message)
+    }
+  }
+
+  function styleAnnot(s: AnnotStyle) {
+    const sel = annotSel
+    if (!sel) return
+    annotAction("已修改批注", sel.page, (t) => engine.setAnnotStyle(t.docId, sel.page, sel.id, s))
+  }
+
+  function styleBox(spec: Partial<TextBoxSpec>) {
+    const sel = annotSel
+    if (!sel?.box) return
+    annotAction("已修改文本框", sel.page, (t) => engine.editTextBox(t.docId, sel.page, sel.id, { spec }))
+  }
+
+  /** 工具条上的“编辑文字 / 编辑内容 / 备注” */
+  function editAnnot() {
+    const sel = annotSel
+    if (!sel || sel.locked) return
+    if (sel.box) annotEdit = { page: sel.page, kind: "textbox", id: sel.id, rect: sel.bbox, text: sel.contents, spec: sel.box }
+    else annotEdit = { page: sel.page, kind: sel.type === "Text" ? "note" : "comment", id: sel.id, anchor: sel.bbox, text: sel.contents, label: sel.label }
+  }
+
+  function deleteAnnotById(page: number, id: number, label: string) {
+    annotAction(label, page, (t) => engine.deleteAnnots(t.docId, page, [id])).then(() => {
+      if (annotSel?.id === id) annotSel = null
+    })
+  }
+
+  function deleteAnnot() {
+    const sel = annotSel
+    if (!sel || sel.locked) return
+    deleteAnnotById(sel.page, sel.id, `已删除${sel.label}`)
+  }
+
+  function setAnnotSub(s: AnnotSub) {
+    annotForm.sub = s
+    annotSel = null
+    annotEdit = null
+    selection = null
+  }
+
   // ---------- 涂黑 ----------
 
   let redactWord = $state("")
@@ -473,10 +745,12 @@
     tool = t
     cropDraft = null
     imageSel = null
+    annotSel = null
+    annotEdit = null
     editing = null
     selection = null
     fitAsk = null
-    if (tab?.rotate && t !== "select") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
+    if (tab?.rotate && t !== "select" && t !== "annot") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
   }
 
   async function history(kind: "undo" | "redo") {
@@ -484,6 +758,8 @@
     if (!t || busy) return
     if (kind === "undo" ? !t.hist.canUndo : !t.hist.canRedo) return
     editing = null
+    annotSel = null
+    annotEdit = null
     t.hist = kind === "undo" ? await engine.undo(t.docId) : await engine.redo(t.docId)
     // 撤销的可能是页面操作（页数、页面大小、方向会变），重新读取页面信息
     await refreshDoc(t)
@@ -869,6 +1145,11 @@
   // ---------- 快捷键 ----------
 
   function onkey(e: KeyboardEvent) {
+    if (signPad || aboutOpen) return // 对话框自己处理按键
+    if (flattenAsk) {
+      if (e.key === "Escape") flattenAsk = null
+      return
+    }
     const target = e.target as HTMLElement
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
@@ -911,9 +1192,12 @@
       goPage(k === "home" ? 0 : tab.bounds.length - 1)
     } else if ((k === "delete" || k === "backspace") && imageSel && tool === "image") {
       imageOps.remove(imageSel.page, imageSel.id)
+    } else if ((k === "delete" || k === "backspace") && annotSel && tool === "annot") {
+      deleteAnnot()
     } else if (k === "escape") {
       if (selection) selection = null
       else if (imageSel) imageSel = null
+      else if (annotSel) annotSel = null
       else return
     } else return
     e.preventDefault()
@@ -1108,6 +1392,7 @@
       <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
       <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
       <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
+      <button class:on={tool === "annot"} onclick={() => setTool("annot")} title="批注：高亮、下划线、删除线、波浪线，矩形、椭圆、直线、箭头、画笔" data-testid="tool-annot">批注</button>
       <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
@@ -1116,6 +1401,7 @@
       >工具箱</button
     >
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
+    <button onclick={() => (aboutOpen = true)} title="关于 PDFTool：版本、数据目录、开源组件" data-testid="about-btn">关于</button>
   </header>
 
   {#if tabs.length}
@@ -1144,7 +1430,7 @@
     {:else if tab}
       {#if showSidebar}
         {#key tab.key}
-          <Sidebar {engine} {tab} {pageOps} onjump={(p) => viewer?.scrollToPage(p)} />
+          <Sidebar {engine} {tab} {pageOps} annotOps={annotListOps} onjump={(p) => viewer?.scrollToPage(p)} />
         {/key}
       {/if}
       <main class="main" {onwheel}>
@@ -1174,6 +1460,8 @@
               fitAsk = null
             }}
             onselect={(s) => (selection = s)}
+            {annotOps}
+            annotSub={annotForm.sub}
           />
         {/key}
         {#if tool === "crop" && tab}
@@ -1197,6 +1485,22 @@
             <button onclick={() => (cropDraft = null)} disabled={!cropDraft}>清除框</button>
             <button class="primary" onclick={() => applyCrop(true)} disabled={busy || !cropDraft} data-testid="crop-apply">裁剪</button>
           </div>
+        {/if}
+        {#if tool === "annot"}
+          <AnnotBar
+            selected={annotSel}
+            {busy}
+            {fonts}
+            onstyle={styleAnnot}
+            onbox={styleBox}
+            ondelete={deleteAnnot}
+            onedit={editAnnot}
+            onsub={setAnnotSub}
+            onnewsig={() => (signPad = true)}
+            onimportstamp={importStamp}
+            onerror={(m) => say("", m)}
+            onflatten={openFlatten}
+          />
         {/if}
         {#if tool === "redact"}
           <div class="redact-bar" data-testid="redact-bar">
@@ -1245,6 +1549,14 @@
     {#if tab && !toolboxOpen}<span class="pos">第 {tab.page + 1} / {tab.bounds.length} 页 · {Math.round(tab.zoom * 100)}%</span>{/if}
   </footer>
 </div>
+
+{#if signPad}
+  <SignPad onsaved={signSaved} onclose={() => (signPad = false)} />
+{/if}
+
+{#if aboutOpen}
+  <About onclose={() => (aboutOpen = false)} />
+{/if}
 
 {#if fitAsk}
   <div class="modal-bg">
@@ -1306,6 +1618,30 @@
           }}
           data-testid="sig-confirm">仍然{sigAsk.label}</button
         >
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if flattenAsk && tab}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="flat-title" data-testid="flatten-dialog">
+      <h3 id="flat-title">固化批注</h3>
+      <p>
+        固化后，批注合并进页面内容，看起来和原来一样，但<b>不能再选中、修改或删除</b>（可以撤销）。便签只留下图标，便签和批注里的备注文字不再保留。
+      </p>
+      <div class="opts">
+        <label class:off={!annotSel}>
+          <input type="radio" bind:group={flattenAsk.scope} value="selected" disabled={!annotSel} data-testid="flatten-selected" />选中的批注{annotSel
+            ? `（第 ${annotSel.page + 1} 页的${annotSel.label}）`
+            : "（没有选中）"}
+        </label>
+        <label><input type="radio" bind:group={flattenAsk.scope} value="page" data-testid="flatten-page" />当前页（第 {tab.page + 1} 页）的全部批注</label>
+        <label><input type="radio" bind:group={flattenAsk.scope} value="all" data-testid="flatten-all" />全部页面的批注</label>
+      </div>
+      <div class="row">
+        <button class="ghost" onclick={() => (flattenAsk = null)} data-testid="flatten-cancel">取消</button>
+        <button class="primary" onclick={doFlatten} data-testid="flatten-ok">固化</button>
       </div>
     </div>
   </div>
@@ -1873,6 +2209,21 @@
   }
   .modal.wide {
     width: 460px;
+  }
+  .opts {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0 0 16px;
+    font-size: 13px;
+  }
+  .opts label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .opts label.off {
+    color: var(--muted);
   }
   .modal h3 {
     margin: 0 0 12px;

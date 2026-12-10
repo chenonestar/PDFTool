@@ -1,9 +1,34 @@
 // 文档编辑核心：在 Worker 中运行，也可以在 Node 中直接测试。
 import * as mupdf from "mupdf"
+import {
+  addMarkup,
+  addNote,
+  addShape,
+  annotList,
+  deleteAnnots,
+  entryOf,
+  findAnnot,
+  flattenAnnots,
+  MARKUP_LABELS,
+  moveAnnot,
+  setAnnotContents,
+  setAnnotStyle,
+  SHAPE_LABELS,
+  viewOf,
+  type AnnotEntry,
+  type AnnotStyle,
+  type AnnotView,
+  type MarkupKind,
+  type Point,
+  type ShapeGeom,
+  type ShapeKind,
+} from "./annots.ts"
+import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from "./textbox.ts"
+import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
-import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
+import { makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
@@ -1429,6 +1454,140 @@ export class EditorDoc {
       } else rects.push([...c.bbox] as Rect4)
     })
     return { rects, text }
+  }
+
+  // ---- 批注（都记入撤销记录） ----
+
+  private annotOp<T>(pageIndex: number, name: string, fn: (page: mupdf.PDFPage) => T): T {
+    this.doc.beginOperation(name)
+    try {
+      const r = fn(this.doc.loadPage(pageIndex))
+      this.doc.endOperation()
+      return r
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.imageCache.delete(pageIndex) // 图片列表里含批注里的图片
+    }
+  }
+
+  annots(i: number): AnnotView[] {
+    return annotList(this.doc.loadPage(i)).map(viewOf)
+  }
+
+  addMarkup(i: number, kind: MarkupKind, rects: Rect4[], style: AnnotStyle, author = ""): number {
+    return this.annotOp(i, "添加" + MARKUP_LABELS[kind], (p) => addMarkup(p, kind, rects, style, author))
+  }
+
+  addShape(i: number, kind: ShapeKind, geom: ShapeGeom, style: AnnotStyle, author = ""): number {
+    return this.annotOp(i, "添加" + SHAPE_LABELS[kind], (p) => addShape(p, kind, geom, style, author))
+  }
+
+  async moveAnnot(i: number, id: number, to: Rect4) {
+    const a = findAnnot(this.doc.loadPage(i), id)
+    if (a.getType() === "FreeText") {
+      const v = viewOf(a)
+      if (v.locked) throw new Error("这个批注已被锁定，不能移动")
+      const b = v.bbox
+      // 只是平移：直接挪外观；大小变了要重新排字
+      if (Math.abs(to[2] - to[0] - (b[2] - b[0])) < 0.5 && Math.abs(to[3] - to[1] - (b[3] - b[1])) < 0.5)
+        return this.annotOp(i, "移动批注", (p) => translateBox(p, findAnnot(p, id), to))
+      return this.editTextBox(i, id, { rect: to }, "调整文本框")
+    }
+    this.annotOp(i, "移动批注", (p) => moveAnnot(this.doc, p, id, to))
+  }
+
+  async setAnnotStyle(i: number, id: number, style: AnnotStyle) {
+    if (findAnnot(this.doc.loadPage(i), id).getType() === "FreeText") {
+      const spec: Partial<TextBoxSpec> = {}
+      if (style.color) spec.color = style.color
+      if (style.opacity !== undefined) spec.opacity = style.opacity
+      if (style.width !== undefined) spec.border = style.width > 0
+      return this.editTextBox(i, id, { spec }, "修改批注")
+    }
+    const stamp = stampSpecOf(findAnnot(this.doc.loadPage(i), id))
+    if (stamp && style.color) {
+      // 文字图章换颜色：重新生成外观
+      const spec = { ...stamp, color: style.color }
+      const shaper = await makeShaper(this.fonts, spec.fontId, [spec.text, spec.sub])
+      return this.annotOp(i, "修改批注", (p) => {
+        setAnnotStyle(this.doc, p, id, style)
+        writeStamp(this.doc, p, findAnnot(p, id), {}, spec, shaper, 1)
+      })
+    }
+    this.annotOp(i, "修改批注", (p) => setAnnotStyle(this.doc, p, id, style))
+  }
+
+  /** 改备注文字；文本框改的是框里的文字 */
+  async setAnnotContents(i: number, id: number, text: string) {
+    if (findAnnot(this.doc.loadPage(i), id).getType() === "FreeText") return this.editTextBox(i, id, { text }, "修改文本框")
+    this.annotOp(i, "修改备注", (p) => setAnnotContents(this.doc, p, id, text))
+  }
+
+  addNote(i: number, at: Point, text: string, style: AnnotStyle, author = ""): number {
+    return this.annotOp(i, "添加便签", (p) => addNote(p, at, text, style, author))
+  }
+
+  /** 文本框：rect 的高度不够时向下加高 */
+  async addTextBox(i: number, rect: Rect4, text: string, spec: TextBoxSpec, author = ""): Promise<number> {
+    if (!text.trim()) throw new Error("文本框是空的")
+    const shaper = await prepareBox(this.fonts, spec, text)
+    return this.annotOp(i, "添加文本框", (p) => writeBox(this.doc, p, null, rect, text, spec, shaper, author).getObject().asIndirect())
+  }
+
+  async editTextBox(i: number, id: number, patch: { text?: string; spec?: Partial<TextBoxSpec>; rect?: Rect4 }, name = "修改文本框") {
+    const a = findAnnot(this.doc.loadPage(i), id)
+    const v = viewOf(a)
+    if (v.locked) throw new Error("这个批注已被锁定，不能修改")
+    const spec = { ...boxSpecOf(a, ""), ...patch.spec }
+    const text = patch.text ?? a.getContents()
+    if (!text.trim()) throw new Error("文本框是空的")
+    const rect = patch.rect ?? v.bbox
+    const shaper = await prepareBox(this.fonts, spec, text)
+    this.annotOp(i, name, (p) => writeBox(this.doc, p, findAnnot(p, id), rect, text, spec, shaper))
+  }
+
+  /** 图片、签名、图片图章：bytes 是图片文件，name 记在批注的内容里（签名库、图章库里的名字） */
+  addPicture(i: number, kind: PlaceKind, place: Placement, bytes: Uint8Array, opacity = 1, author = "", name = ""): number {
+    const img = loadImage(bytes)
+    return this.annotOp(i, "添加" + PLACE_LABELS[kind], (p) => addPicture(this.doc, p, kind, place, img, opacity, author, name).getObject().asIndirect())
+  }
+
+  /** 文字图章 */
+  async addStamp(i: number, place: Placement, spec: StampSpec, opacity = 1, author = ""): Promise<number> {
+    if (!spec.text.trim()) throw new Error("图章文字是空的")
+    const shaper = await makeShaper(this.fonts, spec.fontId, [spec.text, spec.sub])
+    return this.annotOp(i, "添加图章", (p) => writeStamp(this.doc, p, null, place, spec, shaper, opacity, author).getObject().asIndirect())
+  }
+
+  /** 全部页面的批注（批注列表用） */
+  allAnnots(): AnnotEntry[] {
+    const out: AnnotEntry[] = []
+    for (let i = 0; i < this.pageCount; i++) for (const a of annotList(this.doc.loadPage(i))) out.push(entryOf(a, i))
+    return out
+  }
+
+  /** 固化批注：ids 只用于一页（固化选中的批注）；不给时固化这些页上的全部批注 */
+  flattenAnnots(pages: number[], ids?: number[]): { done: number; skipped: number } {
+    const list = this.pageList(pages)
+    if (ids && list.length !== 1) throw new Error("固化选中的批注时只能是一页")
+    return this.pageOp("固化批注", () => {
+      let done = 0
+      let skipped = 0
+      for (const i of list) {
+        const r = flattenAnnots(this.doc, this.doc.loadPage(i), ids)
+        done += r.done
+        skipped += r.skipped
+        this.imageCache.delete(i)
+      }
+      if (!done) throw new Error(skipped ? "这些批注没有外观，无法固化" : "没有可以固化的批注")
+      return { done, skipped }
+    })
+  }
+
+  deleteAnnots(i: number, ids: number[]) {
+    this.annotOp(i, "删除批注", (p) => deleteAnnots(p, ids))
   }
 
   get dirty() {
