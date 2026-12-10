@@ -198,3 +198,55 @@ export function revealInFolder(path: string) {
 export const dirName = (p: string) => p.replace(/[\\/][^\\/]*$/, "")
 export const fileName = (p: string) => p.split(/[\\/]/).pop() || p
 export const joinPath = (dir: string, name: string) => dir + (dir.includes("\\") || /^[a-z]:/i.test(dir) ? "\\" : "/") + name
+
+// ---- 签名库、图章库（data/signatures、data/stamps） ----
+
+export type LibKind = "signatures" | "stamps"
+export interface LibItem {
+  name: string
+  size: number
+  time: number
+}
+
+export async function libList(kind: LibKind): Promise<LibItem[]> {
+  const r = await fetch(`/api/lib?kind=${kind}`)
+  return r.ok ? r.json() : []
+}
+
+/** 库里图片的地址（缩略图直接用） */
+export const libURL = (kind: LibKind, name: string) => `/api/lib/file?kind=${kind}&name=${encodeURIComponent(name)}`
+
+export async function libFile(kind: LibKind, name: string): Promise<ArrayBuffer> {
+  const r = await fetch(libURL(kind, name))
+  if (!r.ok) throw new Error(`读取失败：${name}`)
+  return r.arrayBuffer()
+}
+
+/** 存一张图片，返回实际的文件名（同名时自动编号） */
+export async function libAdd(kind: LibKind, name: string, bytes: Uint8Array | Blob): Promise<string> {
+  const r = await fetch(`/api/lib?kind=${kind}&name=${encodeURIComponent(name)}`, { method: "POST", body: bytes as BodyInit })
+  if (!r.ok) throw new Error(`保存失败：${await r.text()}`)
+  return (await r.json()).name
+}
+
+export async function libDelete(kind: LibKind, name: string): Promise<LibItem[]> {
+  const r = await fetch(`/api/lib?kind=${kind}&name=${encodeURIComponent(name)}`, { method: "DELETE" })
+  if (!r.ok) throw new Error(`删除失败：${await r.text()}`)
+  return r.json()
+}
+
+export interface AboutInfo {
+  version: string
+  commit: string
+  buildTime: string
+  modified: boolean
+  go: string
+  platform: string
+  dataDir: string
+  wails: string
+}
+
+export async function aboutInfo(): Promise<AboutInfo | null> {
+  const r = await fetch("/api/about")
+  return r.ok ? r.json() : null
+}

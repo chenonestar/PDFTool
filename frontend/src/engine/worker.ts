@@ -5,6 +5,7 @@ import * as toolbox from "./toolbox.ts"
 import type { HeaderFooterSpec, WatermarkSpec } from "./stamp.ts"
 import type { AnnotStyle, MarkupKind, Point, ShapeGeom, ShapeKind } from "./annots.ts"
 import type { TextBoxSpec } from "./textbox.ts"
+import type { PlaceKind, Placement, StampSpec } from "./placed.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -144,6 +145,16 @@ const methods = {
   async addTextBox(id: number, page: number, rect: Rect4, text: string, spec: TextBoxSpec, author = "") {
     const d = get(id)
     const annot = await d.addTextBox(page, rect, text, spec, author)
+    return { annot, ...state(d) }
+  },
+  addPicture(id: number, page: number, kind: PlaceKind, place: Placement, bytes: ArrayBuffer, opacity = 1, author = "", name = "") {
+    const d = get(id)
+    const annot = d.addPicture(page, kind, place, new Uint8Array(bytes), opacity, author, name)
+    return { annot, ...state(d) }
+  },
+  async addStamp(id: number, page: number, place: Placement, spec: StampSpec, opacity = 1, author = "") {
+    const d = get(id)
+    const annot = await d.addStamp(page, place, spec, opacity, author)
     return { annot, ...state(d) }
   },
   async editTextBox(id: number, page: number, annot: number, patch: { text?: string; spec?: Partial<TextBoxSpec>; rect?: Rect4 }) {

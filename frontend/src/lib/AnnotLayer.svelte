@@ -4,7 +4,7 @@
   // - 拖动按当前子工具添加新批注：文字标记拖选文字，绘图工具拖出图形
   import type { AnnotView, Point, ShapeGeom } from "../engine/annots.ts"
   import AnnotEditor from "./AnnotEditor.svelte"
-  import { annotForm, boxSpec, isMarkup, isShape, type AnnotOps, type AnnotSub } from "./annot.svelte"
+  import { annotForm, boxSpec, isMarkup, isPlace, isShape, type AnnotOps, type AnnotSub } from "./annot.svelte"
   import type { Engine } from "./engine"
   import type { Rect4, Selection } from "./types"
 
@@ -106,6 +106,7 @@
     if (isMarkup(sub)) return startMarkup(e, a)
     if (isShape(sub)) return startShape(e, a)
     if (sub === "textbox") return startTextBox(e, a)
+    if (isPlace(sub)) return startPlace(e, a)
     if (sub === "note")
       return track(
         e,
@@ -144,6 +145,30 @@
     )
   }
 
+  // ---- 图片、签名、图章：点一下（放在点的位置）或拖出一个框（按比例放进框里） ----
+  function startPlace(e: MouseEvent, a: Point) {
+    const kind = sub
+    if (!isPlace(kind)) return
+    track(
+      e,
+      (p) => {
+        ops.select(index, null)
+        draft = { rect: [Math.min(a[0], p[0]), Math.min(a[1], p[1]), Math.max(a[0], p[0]), Math.max(a[1], p[1])] }
+      },
+      (moved) => {
+        const r = draft?.rect
+        draft = null
+        if (!moved) {
+          if (hit(a)) return clickSelect(a)
+          ops.select(index, null)
+          return ops.place(index, kind, { at: a })
+        }
+        if (!r || r[2] - r[0] < 6 || r[3] - r[1] < 6) return
+        ops.place(index, kind, { box: r })
+      },
+    )
+  }
+
   /** 双击：文本框改文字，便签和其他批注改备注 */
   function dblclick(e: MouseEvent) {
     const h = hit(toPage(e))
@@ -172,8 +197,8 @@
         if (h.includes("e")) x1 = Math.max(from[2] + dx, x0 + min)
         if (h.includes("n")) y0 = Math.min(from[1] + dy, y1 - min)
         if (h.includes("s")) y1 = Math.max(from[3] + dy, y0 + min)
-        // 拖角上的点时按住 Shift 保持比例
-        if (ev.shiftKey && h.length === 2) {
+        // 拖角上的点时保持比例：图片、图章默认保持（按住 Shift 可以自由拉伸），其他按住 Shift 时保持
+        if (h.length === 2 && ev.shiftKey !== v.ratio) {
           const k = Math.max((x1 - x0) / (from[2] - from[0]), (y1 - y0) / (from[3] - from[1]))
           const w = (from[2] - from[0]) * k
           const hh = (from[3] - from[1]) * k
@@ -284,6 +309,7 @@
 
   const draftStyle = $derived(sub !== "pointer" ? annotForm.styles[sub] : null)
   const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
+  const CORNERS = ["nw", "ne", "se", "sw"]
   const handlePos = (h: string, b: Rect4) => {
     const x = h.includes("w") ? px(b[0]) : h.includes("e") ? px(b[2]) : (px(b[0]) + px(b[2])) / 2
     const y = h.includes("n") ? py(b[1]) : h.includes("s") ? py(b[3]) : (py(b[1]) + py(b[3])) / 2
@@ -296,7 +322,7 @@
 <div
   class="annot-layer"
   class:text={isMarkup(sub) && hover === null}
-  class:cross={(isShape(sub) || sub === "textbox" || sub === "note") && hover === null}
+  class:cross={(isShape(sub) || sub === "textbox" || sub === "note" || isPlace(sub)) && hover === null}
   class:point={hover !== null && !overSel}
   class:moving={overSel || !!drag}
   onmousedown={down}
@@ -318,7 +344,7 @@
       {#if !drag}<span class="tag">{selView.label}{selView.locked ? "（已锁定）" : ""}</span>{/if}
     </div>
     {#if canMove && !drag}
-      {#each HANDLES as h (h)}
+      {#each selView.ratio ? CORNERS : HANDLES as h (h)}
         <div class="hd hd-{h}" data-h={h} style={handlePos(h, [selView.bbox[0] - 3 / zoom, selView.bbox[1] - 3 / zoom, selView.bbox[2] + 3 / zoom, selView.bbox[3] + 3 / zoom])} data-testid="annot-handle-{h}"></div>
       {/each}
     {/if}
@@ -331,7 +357,7 @@
       <AnnotEditor edit={ops.editing} {bounds} {zoom} family={ops.fontFamily(ops.editing.spec?.fontId ?? "")} oncommit={ops.commit} oncancel={ops.cancel} />
     {/key}
   {/if}
-  {#if draft?.rect && sub === "textbox"}
+  {#if draft?.rect && (sub === "textbox" || isPlace(sub))}
     <div class="sel" style={box(draft.rect)}></div>
   {:else if draft && draftStyle}
     {@const sw = Math.max(1, (draftStyle.width ?? 2) * zoom)}

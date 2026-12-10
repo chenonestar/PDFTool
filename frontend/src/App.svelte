@@ -16,6 +16,8 @@
     pickPDFs,
     pickSavePath,
     readFile,
+    libFile,
+    fileName,
     recentFiles,
     removeRecent,
     saveFile,
@@ -31,7 +33,10 @@
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
   import AnnotBar from "./lib/AnnotBar.svelte"
-  import { annotForm, ensureAnnotFont, styleOf, type AnnotEdit, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
+  import { annotForm, ensureAnnotFont, rememberAnnot, rgbOf, styleOf, type AnnotEdit, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
+  import SignPad from "./lib/SignPad.svelte"
+  import About from "./lib/About.svelte"
+  import { addToLibrary, cleanImage, decodeImageFile, hasAlpha, today } from "./lib/library.svelte"
   import type { AnnotStyle, AnnotView } from "./engine/annots.ts"
   import type { TextBoxSpec } from "./engine/textbox.ts"
   import Toolbox from "./lib/Toolbox.svelte"
@@ -443,6 +448,38 @@
     move(page, id, to) {
       annotAction("已移动批注", page, (t) => engine.moveAnnot(t.docId, page, id, to))
     },
+    place(page, kind, p) {
+      annotSel = null
+      const op = annotForm.styles[kind].opacity / 100
+      if (kind === "image") {
+        annotAction(
+          "已插入图片",
+          page,
+          async (t) => {
+            const path = await pickImage()
+            if (!path) return null
+            return engine.addPicture(t.docId, page, "image", p, await readFile(path), op)
+          },
+          true,
+        )
+      } else if (kind === "signature") {
+        const name = annotForm.pick.signature
+        if (!name) {
+          signPad = true
+          return say("", "签名库还是空的，先新建一个签名")
+        }
+        annotAction("已添加签名", page, async (t) => engine.addPicture(t.docId, page, "signature", p, await libFile("signatures", name), op, "", name), true)
+      } else {
+        const s = annotForm.pick.stamp
+        if ("text" in s) {
+          const spec = { text: s.text, sub: annotForm.pick.date ? today() : "", color: rgbOf(annotForm.styles.stamp.color), fontId: stampFont() }
+          annotAction("已添加图章", page, (t) => engine.addStamp(t.docId, page, p, spec, op), true)
+        } else {
+          const name = s.image
+          annotAction("已添加图章", page, async (t) => engine.addPicture(t.docId, page, "stamp", p, await libFile("stamps", name), op, "", name), true)
+        }
+      }
+    },
     notice(msg) {
       say("", msg)
     },
@@ -480,6 +517,41 @@
   }
 
   $effect(() => ensureAnnotFont(fonts))
+
+  /** 文字图章的字体：黑体（笔画粗，像印章），没有就用文本框的字体 */
+  function stampFont() {
+    const f = fonts.find((x) => /^(黑体|SimHei)$/i.test(x.name) || /^SimHei$/i.test(x.family))
+    return f?.id ?? annotForm.styles.textbox.fontId ?? ""
+  }
+
+  // ---------- 签名库、图章库、关于 ----------
+
+  let signPad = $state(false)
+  let aboutOpen = $state(false)
+
+  function signSaved(name: string) {
+    signPad = false
+    annotForm.pick.signature = name
+    rememberAnnot()
+    if (tool === "annot" && annotForm.sub !== "signature") setAnnotSub("signature")
+    say("已保存到签名库，在页面上点一下放签名")
+  }
+
+  async function importStamp() {
+    const path = await pickImage()
+    if (!path) return
+    try {
+      const img = await decodeImageFile(path)
+      const png = await cleanImage(img, !hasAlpha(img))
+      const base = (fileName(path).replace(/\.[^.]+$/, "") || "图章").replace(/^\.+/, "")
+      const name = await addToLibrary("stamps", `${base}.png`, png)
+      annotForm.pick.stamp = { image: name }
+      rememberAnnot()
+      say(`已加到图章库：${name}`)
+    } catch (e) {
+      say("", (e as Error).message)
+    }
+  }
 
   function styleAnnot(s: AnnotStyle) {
     const sel = annotSel
@@ -1016,6 +1088,7 @@
   // ---------- 快捷键 ----------
 
   function onkey(e: KeyboardEvent) {
+    if (signPad || aboutOpen) return // 对话框自己处理按键
     const target = e.target as HTMLElement
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
@@ -1267,6 +1340,7 @@
       >工具箱</button
     >
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
+    <button onclick={() => (aboutOpen = true)} title="关于 PDFTool：版本、数据目录、开源组件" data-testid="about-btn">关于</button>
   </header>
 
   {#if tabs.length}
@@ -1352,7 +1426,19 @@
           </div>
         {/if}
         {#if tool === "annot"}
-          <AnnotBar selected={annotSel} {busy} {fonts} onstyle={styleAnnot} onbox={styleBox} ondelete={deleteAnnot} onedit={editAnnot} onsub={setAnnotSub} />
+          <AnnotBar
+            selected={annotSel}
+            {busy}
+            {fonts}
+            onstyle={styleAnnot}
+            onbox={styleBox}
+            ondelete={deleteAnnot}
+            onedit={editAnnot}
+            onsub={setAnnotSub}
+            onnewsig={() => (signPad = true)}
+            onimportstamp={importStamp}
+            onerror={(m) => say("", m)}
+          />
         {/if}
         {#if tool === "redact"}
           <div class="redact-bar" data-testid="redact-bar">
@@ -1401,6 +1487,14 @@
     {#if tab && !toolboxOpen}<span class="pos">第 {tab.page + 1} / {tab.bounds.length} 页 · {Math.round(tab.zoom * 100)}%</span>{/if}
   </footer>
 </div>
+
+{#if signPad}
+  <SignPad onsaved={signSaved} onclose={() => (signPad = false)} />
+{/if}
+
+{#if aboutOpen}
+  <About onclose={() => (aboutOpen = false)} />
+{/if}
 
 {#if fitAsk}
   <div class="modal-bg">

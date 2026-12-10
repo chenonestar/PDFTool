@@ -712,5 +712,126 @@ console.log("== 批注：文本框、便签")
   fs.writeFileSync(path.join(OUT, "图章放大.png"), red.renderImage(0, 1))
 }
 
+console.log("== 批注：图片、签名、图章")
+{
+  const zlib = await import("node:zlib")
+  // 生成测试用 PNG：左半边不透明的红色，右半边全透明
+  const makePNG = (w: number, h: number, px: (x: number, y: number) => number[]) => {
+    const raw = Buffer.alloc((w * 4 + 1) * h)
+    for (let y = 0; y < h; y++) {
+      raw[y * (w * 4 + 1)] = 0
+      for (let x = 0; x < w; x++) raw.set(px(x, y), y * (w * 4 + 1) + 1 + x * 4)
+    }
+    const crcTable = Array.from({ length: 256 }, (_, n) => {
+      let c = n
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      return c >>> 0
+    })
+    const crc = (b: Buffer) => {
+      let c = 0xffffffff
+      for (const x of b) c = crcTable[(c ^ x) & 0xff] ^ (c >>> 8)
+      return (c ^ 0xffffffff) >>> 0
+    }
+    const chunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4)
+      len.writeUInt32BE(data.length)
+      const td = Buffer.concat([Buffer.from(type), data])
+      const c = Buffer.alloc(4)
+      c.writeUInt32BE(crc(td))
+      return Buffer.concat([len, td, c])
+    }
+    const ihdr = Buffer.alloc(13)
+    ihdr.writeUInt32BE(w, 0)
+    ihdr.writeUInt32BE(h, 4)
+    ihdr.set([8, 6, 0, 0, 0], 8)
+    return new Uint8Array(Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]))
+  }
+  const png = makePNG(200, 100, (x) => (x < 100 ? [220, 0, 0, 255] : [0, 0, 255, 0]))
+  const near = (a: number[], b: number[], tol = 1) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < tol)
+  // 页面上某一点（显示坐标）的颜色
+  const pixel = (doc: mupdf.PDFDocument, x: number, y: number) => {
+    const pm = doc.loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true)
+    const i = (Math.round(y) * pm.getWidth() + Math.round(x)) * 3
+    const px = pm.getPixels()
+    return [px[i], px[i + 1], px[i + 2]]
+  }
+  const isRed = (c: number[]) => c[0] > 180 && c[1] < 80 && c[2] < 80
+  const isWhite = (c: number[]) => c.every((v) => v > 235)
+  // 外框左边线附近（几个像素里）有没有某种颜色
+  const edge = (doc: mupdf.PDFDocument, b: number[], test: (c: number[]) => boolean) => [0, 1, 2, 3].some((k) => test(pixel(doc, b[0] + k, (b[1] + b[3]) / 2)))
+
+  const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  d.ready()
+  const v = (id: number) => d.annots(0).find((a) => a.id === id)!
+  const apOf = (doc: EditorDoc, id: number) => doc.doc.loadPage(0).getAnnotations().find((a) => a.getObject().asIndirect() === id)!.getObject().get("AP").get("N")
+  // 插入图片：点一下，按原始大小（96 dpi：200×100 像素 = 150×75 磅）居中放在点的位置
+  const im = d.addPicture(0, "image", { at: [300, 650] }, png)
+  check(v(im).type === "Stamp" && v(im).label === "图片" && v(im).place === "image" && v(im).ratio && v(im).color === null, "插入图片：做成图章批注，标为“图片”，不能改颜色")
+  check(near(v(im).bbox, [225, 612.5, 375, 687.5], 0.5), "图片按原始大小放在点的位置")
+  check(isRed(pixel(d.doc, 260, 650)) && isWhite(pixel(d.doc, 340, 650)), "图片的透明部分是透明的（看得到下面的页面）")
+  // 签名：拖出的框里按比例放
+  const sg = d.addPicture(0, "signature", { box: [80, 560, 280, 700] }, png, 1, "", "签名1.png")
+  check(v(sg).label === "签名" && near(v(sg).bbox, [80, 560, 280, 660], 0.5) && v(sg).contents === "" && apOf(d, sg).isStream(), "签名：在拖出的框里按比例放（宽 200 → 高 100）")
+  // 点一下放签名：宽 120 磅
+  const sg2 = d.addPicture(0, "signature", { at: [500, 740] }, png)
+  check(Math.abs(v(sg2).bbox[2] - v(sg2).bbox[0] - 120) < 0.5 && v(sg2).bbox[3] <= 792 + 0.01, "签名默认宽 120 磅，不超出页面")
+  // 不透明度、移动缩放保留外观
+  const ap0 = apOf(d, sg).asIndirect()
+  await d.setAnnotStyle(0, sg, { opacity: 0.5 })
+  check(apOf(d, sg).get("PTWrap").asIndirect() === ap0 && Math.abs(v(sg).opacity - 0.5) < 0.01, "签名改不透明度")
+  await d.moveAnnot(0, sg, [100, 560, 400, 710])
+  check(apOf(d, sg).get("PTWrap").asIndirect() === ap0 && near(v(sg).bbox, [100, 560, 400, 710], 0.5), "签名移动、放大：外观不变")
+  let bad = ""
+  try {
+    d.addPicture(0, "image", { at: [100, 100] }, new Uint8Array([1, 2, 3]))
+  } catch (e) {
+    bad = (e as Error).message
+  }
+  check(bad.includes("图片无法读取") && !d.annots(0).some((a) => a.id > sg2 && a.place === "image" && a.id !== im), "图片读不了时报错，不加批注")
+
+  // 文字图章
+  const red: [number, number, number] = [0.85, 0.1, 0.1]
+  const stp = await d.addStamp(0, { at: [450, 600] }, { text: "已审核", sub: "2026-12-10", color: red, fontId: "" })
+  check(v(stp).label === "图章" && v(stp).place === "stamp" && v(stp).stamp?.text === "已审核" && near(v(stp).color!, red, 0.01), "文字图章：记下文字和颜色")
+  const sb = v(stp).bbox
+  check(Math.abs((sb[0] + sb[2]) / 2 - 450) < 0.5 && Math.abs((sb[1] + sb[3]) / 2 - 600) < 0.5 && sb[2] - sb[0] > sb[3] - sb[1], "文字图章放在点的位置，横长方形")
+  const stampText = (doc: mupdf.PDFDocument, id: number) =>
+    doc.loadPage(0).getAnnotations().find((a) => a.getObject().asIndirect() === id)!.toDisplayList().toStructuredText("").asText().replace(/\s+/g, "")
+  check(stampText(d.doc, stp) === "已审核2026-12-10", "图章上的字都在（没有缺字）")
+  check(edge(d.doc, sb, isRed), "图章边框是红色")
+  await d.setAnnotStyle(0, stp, { color: [0.1, 0.3, 0.9] })
+  check(near(v(stp).stamp!.color, [0.1, 0.3, 0.9], 0.01) && edge(d.doc, sb, (c) => c[2] > 180 && c[0] < 100), "图章改成蓝色（重新生成外观）")
+  check(stampText(d.doc, stp) === "已审核2026-12-10" && near(v(stp).bbox, sb, 0.5), "改颜色后文字、位置不变")
+  d.undo()
+  check(near(v(stp).stamp!.color, red, 0.01) && edge(d.doc, sb, isRed), "撤销后变回红色")
+  await d.setAnnotStyle(0, stp, { opacity: 0.5 })
+  await d.setAnnotStyle(0, stp, { color: [0, 0.6, 0.2] })
+  check(Math.abs(v(stp).opacity - 0.5) < 0.01 && apOf(d, stp).get("PTWrap").isIndirect(), "半透明的图章换颜色后还是半透明")
+  fs.writeFileSync(path.join(OUT, "图片签名图章.png"), d.renderImage(0, 1.3))
+
+  // 保存后再打开：类型、文字都在
+  const d2 = new EditorDoc(d.save(), fonts)
+  d2.ready()
+  const kinds = d2.annots(0).map((a) => a.place).filter(Boolean).sort().join(",")
+  check(kinds === "image,signature,signature,stamp", `保存后重新打开：${kinds}`)
+  check(d2.annots(0).find((a) => a.place === "stamp")?.stamp?.text === "已审核", "保存后：图章文字")
+
+  // 页面带旋转：图片、图章也是正的
+  const r = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  r.doc.loadPage(0).getObject().put("Rotate", 90)
+  r.ready()
+  const ri = r.addPicture(0, "image", { at: [130, 300] }, png)
+  const rb = r.annots(0).find((a) => a.id === ri)!.bbox
+  check(near(rb, [55, 262.5, 205, 337.5], 0.5), "旋转的页面：图片横着放（显示方向）")
+  check(isRed(pixel(r.doc, 90, 300)) && isWhite(pixel(r.doc, 170, 300)), "旋转的页面：图片方向正确（左红右透明）")
+  const rs = await r.addStamp(0, { at: [130, 450] }, { text: "作废", sub: "", color: red, fontId: "" })
+  const rsb = r.annots(0).find((a) => a.id === rs)!.bbox
+  check(rsb[2] - rsb[0] > rsb[3] - rsb[1], "旋转的页面：图章横着放")
+  const sj = JSON.parse(r.doc.loadPage(0).getAnnotations().find((a) => a.getObject().asIndirect() === rs)!.toDisplayList().toStructuredText("").asJSON())
+  const l0 = sj.blocks.flatMap((b: { lines: { text: string; bbox: { w: number; h: number } }[] }) => b.lines)[0]
+  check(l0.text === "作废" && l0.bbox.w > l0.bbox.h, "旋转的页面：图章文字横排")
+  fs.writeFileSync(path.join(OUT, "图片-旋转页.png"), r.renderImage(0, 1))
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

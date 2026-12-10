@@ -21,10 +21,11 @@ import {
   type ShapeKind,
 } from "./annots.ts"
 import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from "./textbox.ts"
+import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
-import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
+import { makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
@@ -1502,6 +1503,16 @@ export class EditorDoc {
       if (style.width !== undefined) spec.border = style.width > 0
       return this.editTextBox(i, id, { spec }, "修改批注")
     }
+    const stamp = stampSpecOf(findAnnot(this.doc.loadPage(i), id))
+    if (stamp && style.color) {
+      // 文字图章换颜色：重新生成外观
+      const spec = { ...stamp, color: style.color }
+      const shaper = await makeShaper(this.fonts, spec.fontId, [spec.text, spec.sub])
+      return this.annotOp(i, "修改批注", (p) => {
+        setAnnotStyle(this.doc, p, id, style)
+        writeStamp(this.doc, p, findAnnot(p, id), {}, spec, shaper, 1)
+      })
+    }
     this.annotOp(i, "修改批注", (p) => setAnnotStyle(this.doc, p, id, style))
   }
 
@@ -1532,6 +1543,19 @@ export class EditorDoc {
     const rect = patch.rect ?? v.bbox
     const shaper = await prepareBox(this.fonts, spec, text)
     this.annotOp(i, name, (p) => writeBox(this.doc, p, findAnnot(p, id), rect, text, spec, shaper))
+  }
+
+  /** 图片、签名、图片图章：bytes 是图片文件，name 记在批注的内容里（签名库、图章库里的名字） */
+  addPicture(i: number, kind: PlaceKind, place: Placement, bytes: Uint8Array, opacity = 1, author = "", name = ""): number {
+    const img = loadImage(bytes)
+    return this.annotOp(i, "添加" + PLACE_LABELS[kind], (p) => addPicture(this.doc, p, kind, place, img, opacity, author, name).getObject().asIndirect())
+  }
+
+  /** 文字图章 */
+  async addStamp(i: number, place: Placement, spec: StampSpec, opacity = 1, author = ""): Promise<number> {
+    if (!spec.text.trim()) throw new Error("图章文字是空的")
+    const shaper = await makeShaper(this.fonts, spec.fontId, [spec.text, spec.sub])
+    return this.annotOp(i, "添加图章", (p) => writeStamp(this.doc, p, null, place, spec, shaper, opacity, author).getObject().asIndirect())
   }
 
   deleteAnnots(i: number, ids: number[]) {

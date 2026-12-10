@@ -16,6 +16,9 @@ import (
 	"pdftool/internal/backend"
 )
 
+// Version 是程序版本，与 wails.json 的 productVersion 一致。
+const Version = "0.4.0"
+
 //go:embed all:frontend/dist
 var assets embed.FS
 
@@ -49,6 +52,7 @@ func main() {
 		Store:        store,
 		Fonts:        &backend.FontIndex{Dirs: backend.DefaultFontDirs()},
 		StartupFiles: pdfArgs(os.Args[1:]),
+		Version:      Version,
 	}
 	app := NewApp()
 

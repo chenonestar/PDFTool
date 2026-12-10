@@ -1,5 +1,6 @@
 // 批注：列出、添加、修改样式、删除。坐标都是页面坐标（左上角为原点，已含页面旋转和裁剪框）。
 import * as mupdf from "mupdf"
+import { PLACE_LABELS, placeKindOf, stampSpecOf, type PlaceKind, type StampSpec } from "./placed.ts"
 import { boxSpecOf, type TextBoxSpec } from "./textbox.ts"
 import type { Rect4, RGB } from "./types.ts"
 
@@ -64,6 +65,9 @@ export interface AnnotView {
   locked: boolean // 原文件把它设成了锁定 / 只读
   movable: boolean // 能拖动、缩放（文字标记跟着文字，不能移动）
   box: TextBoxSpec | null // 文本框的字体、字号、颜色等
+  place: PlaceKind | null // 我们放的图片、签名、图章
+  stamp: StampSpec | null // 文字图章的文字、颜色
+  ratio: boolean // 缩放时保持宽高比（图片、图章）
 }
 
 // 不在批注层里处理的类型：链接、弹出窗口（属于便签等批注）、表单控件
@@ -112,13 +116,15 @@ export function viewOf(a: mupdf.PDFAnnotation): AnnotView {
   } catch {
     /* 没有颜色 */
   }
+  const place = placeKindOf(a)
+  const stamp = place === "stamp" ? stampSpecOf(a) : null
   return {
     id: a.getObject().asIndirect(),
     type,
-    label: LABELS[type] ?? type,
+    label: place ? PLACE_LABELS[place] : (LABELS[type] ?? type),
     bbox: r4(type === "FreeText" ? a.getRect() : a.getBounds()), // 文本框用 Rect：外观的边框线不算，改大小时不会越改越大
     quads,
-    color,
+    color: place === "image" || place === "signature" ? null : color, // 图片、签名不能改颜色
     opacity: a.getOpacity(),
     width: a.hasBorder() ? a.getBorderWidth() : null,
     contents: a.getContents(),
@@ -126,6 +132,9 @@ export function viewOf(a: mupdf.PDFAnnotation): AnnotView {
     locked: (flags & (FLAG_READONLY | FLAG_LOCKED)) !== 0,
     movable: MOVABLE.has(type),
     box: type === "FreeText" ? boxSpecOf(a, "") : null,
+    place,
+    stamp,
+    ratio: type === "Stamp",
   }
 }
 
@@ -172,7 +181,7 @@ function updateKeeping(doc: mupdf.PDFDocument, a: mupdf.PDFAnnotation, fn: () =>
 }
 
 /** 保留下来的外观：用一层带透明度的外观包住（MuPDF 绘制时不认批注上的 /CA） */
-function bakeOpacity(doc: mupdf.PDFDocument, a: mupdf.PDFAnnotation, opacity: number) {
+export function bakeOpacity(doc: mupdf.PDFDocument, a: mupdf.PDFAnnotation, opacity: number) {
   const o = a.getObject()
   let n = o.get("AP").get("N")
   if (!n.isIndirect() || !n.isStream()) return // 多状态外观，不处理

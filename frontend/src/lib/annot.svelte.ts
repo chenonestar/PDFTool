@@ -1,15 +1,23 @@
 // 批注工具的状态：当前子工具、各工具的颜色 / 透明度 / 线宽。下次打开还是上次的设置。
 import type { AnnotStyle, AnnotView, MarkupKind, Point, ShapeGeom, ShapeKind } from "../engine/annots.ts"
 import type { TextBoxSpec } from "../engine/textbox.ts"
+import type { PlaceKind, Placement } from "../engine/placed.ts"
 import type { FontChoice, Rect4, RGB } from "./types"
 
-export type AnnotSub = "pointer" | MarkupKind | ShapeKind | "textbox" | "note"
+export type AnnotSub = "pointer" | MarkupKind | ShapeKind | "textbox" | "note" | PlaceKind
 export type DrawSub = Exclude<AnnotSub, "pointer">
 
 export const MARKUPS: readonly AnnotSub[] = ["highlight", "underline", "strike", "squiggly"]
 export const SHAPES: readonly AnnotSub[] = ["square", "circle", "line", "arrow", "ink"]
 export const isMarkup = (s: AnnotSub): s is MarkupKind => MARKUPS.includes(s)
 export const isShape = (s: AnnotSub): s is ShapeKind => SHAPES.includes(s)
+export const PLACES: readonly AnnotSub[] = ["image", "signature", "stamp"]
+export const isPlace = (s: AnnotSub): s is PlaceKind => PLACES.includes(s)
+
+/** 预置的文字图章 */
+export const PRESET_STAMPS = ["已审核", "已批准", "已完成", "同意", "不同意", "已阅", "作废", "草稿", "机密", "副本"]
+/** 图章工具选中的图章：预置文字，或图章库里的图片 */
+export type StampPick = { text: string } | { image: string }
 
 export interface SubStyle {
   color: string // #rrggbb
@@ -34,6 +42,9 @@ export const SUBS: { id: AnnotSub; label: string; title: string }[] = [
   { id: "ink", label: "画笔", title: "画笔：按住鼠标自由书写" },
   { id: "textbox", label: "文本框", title: "文本框：点一下或拖出一个框，然后输入文字；双击已有的文本框修改文字" },
   { id: "note", label: "便签", title: "便签：点一下放一个便签图标，输入内容；双击便签查看、修改" },
+  { id: "image", label: "图片", title: "插入图片：点一下或拖出一个框，然后选择图片文件" },
+  { id: "signature", label: "签名", title: "签名：选好签名库里的签名（或新建一个），在页面上点一下或拖出一个框" },
+  { id: "stamp", label: "图章", title: "图章：选好图章，在页面上点一下或拖出一个框" },
 ]
 export const TEXTS: readonly AnnotSub[] = ["textbox", "note"]
 
@@ -61,24 +72,36 @@ const DEFAULTS: Record<DrawSub, SubStyle> = {
   ink: { color: "#1f6feb", opacity: 100, width: 2 },
   textbox: { color: "#e02020", opacity: 100, fontId: "", size: 12, border: true, fill: "" },
   note: { color: "#ffd400", opacity: 100 },
+  image: { color: "#000000", opacity: 100 },
+  signature: { color: "#000000", opacity: 100 },
+  stamp: { color: "#e02020", opacity: 100 },
 }
 
-function load(): { sub: AnnotSub; styles: typeof DEFAULTS } {
+/** 签名、图章工具当前选的是哪个 */
+export interface PlacePick {
+  signature: string // 签名库里的文件名
+  stamp: StampPick
+  date: boolean // 文字图章下面加日期
+}
+
+function load(): { sub: AnnotSub; styles: typeof DEFAULTS; pick: PlacePick } {
   const styles = structuredClone(DEFAULTS)
+  const pick: PlacePick = { signature: "", stamp: { text: PRESET_STAMPS[0] }, date: true }
   try {
     const saved = JSON.parse(localStorage.getItem("pdftool.annot") ?? "{}")
     for (const k of Object.keys(styles) as DrawSub[]) Object.assign(styles[k], saved.styles?.[k] ?? {})
+    if (saved.pick) Object.assign(pick, saved.pick)
   } catch {
     /* 没有保存过 */
   }
-  return { sub: "highlight", styles }
+  return { sub: "highlight", styles, pick }
 }
 
 export const annotForm = $state(load())
 
 export function rememberAnnot() {
   try {
-    localStorage.setItem("pdftool.annot", JSON.stringify({ styles: annotForm.styles }))
+    localStorage.setItem("pdftool.annot", JSON.stringify({ styles: annotForm.styles, pick: annotForm.pick }))
   } catch {
     /* 存不了就算了 */
   }
@@ -132,6 +155,7 @@ export interface AnnotOps {
   addMarkup(page: number, kind: MarkupKind, rects: Rect4[]): void
   addShape(page: number, kind: ShapeKind, geom: ShapeGeom): void
   move(page: number, id: number, to: Rect4): void
+  place(page: number, kind: PlaceKind, p: Placement): void
   notice(msg: string): void
   editing: AnnotEdit | null
   edit(e: AnnotEdit): void

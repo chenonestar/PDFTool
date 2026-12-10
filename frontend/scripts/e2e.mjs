@@ -1121,6 +1121,170 @@ console.log("== 批注：文本框、便签")
   check(apText === (boxText + "（已改）").replace(/\s+/g, ""), "保存后：文本框显示的字和内容一致（没有缺字）")
   check(list.find((a) => a.getType() === "Text")?.getContents() === "日期已核对" && list.find((a) => a.getType() === "Square")?.getContents() === "这块要删", "保存后：便签内容、矩形的备注")
 }
+console.log("== 批注：图片、签名、图章；关于")
+{
+  const mupdf = await import("mupdf")
+  const zlib = await import("node:zlib")
+  // 测试图片：白底红圈（导入图章时白底要去掉）、左红右透明
+  const makePNG = (w, h, px) => {
+    const raw = Buffer.alloc((w * 4 + 1) * h)
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set(px(x, y), y * (w * 4 + 1) + 1 + x * 4)
+    const table = Array.from({ length: 256 }, (_, n) => {
+      let c = n
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      return c >>> 0
+    })
+    const crc = (b) => {
+      let c = 0xffffffff
+      for (const x of b) c = table[(c ^ x) & 0xff] ^ (c >>> 8)
+      return (c ^ 0xffffffff) >>> 0
+    }
+    const chunk = (type, data) => {
+      const td = Buffer.concat([Buffer.from(type), data])
+      const head = Buffer.alloc(4)
+      head.writeUInt32BE(data.length)
+      const tail = Buffer.alloc(4)
+      tail.writeUInt32BE(crc(td))
+      return Buffer.concat([head, td, tail])
+    }
+    const ihdr = Buffer.alloc(13)
+    ihdr.writeUInt32BE(w, 0)
+    ihdr.writeUInt32BE(h, 4)
+    ihdr.set([8, 6, 0, 0, 0], 8)
+    return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))])
+  }
+  const sealPath = path.join(OUT, "测试印章.png")
+  fs.writeFileSync(sealPath, makePNG(160, 160, (x, y) => (Math.abs(Math.hypot(x - 80, y - 80) - 60) < 8 ? [210, 20, 20, 255] : [255, 255, 255, 255])))
+  const picPath = path.join(OUT, "测试图片.png")
+  fs.writeFileSync(picPath, makePNG(200, 100, (x) => (x < 100 ? [30, 120, 220, 255] : [0, 0, 0, 0])))
+  // 清空签名库、图章库
+  for (const kind of ["signatures", "stamps"]) {
+    const items = await (await fetch(`${BASE}/api/lib?kind=${kind}`)).json()
+    for (const it of items) await fetch(`${BASE}/api/lib?kind=${kind}&name=${encodeURIComponent(it.name)}`, { method: "DELETE" })
+  }
+  const answer = (value) => page.once("dialog", (d) => d.accept(value))
+
+  const src = path.join(OUT, `签名-${Date.now()}.pdf`)
+  fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
+  await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("tool-annot").click()
+  await page.getByTestId("zoom").selectOption("fit-page")
+  await page.waitForTimeout(300)
+  const pb = await page.locator('[data-page="0"]').boundingBox()
+  const k = pb.width / 612
+  const at = (x, y) => [pb.x + x * k, pb.y + y * k]
+  const stamps = () => page.locator('[data-page="0"] [data-testid="annot-layer"] .slot[data-type="Stamp"]')
+  const hint = () => page.getByTestId("annot-hint").innerText()
+  const stampCount = async (n) => {
+    await page.waitForFunction((n) => document.querySelectorAll('[data-page="0"] [data-testid="annot-layer"] .slot[data-type="Stamp"]').length === n, n, { timeout: 5000 }).catch(() => {})
+    return (await stamps().count()) === n
+  }
+
+  // 签名：库是空的 → 新建
+  await page.getByTestId("annot-signature").click()
+  check((await hint()).includes("签名库还是空的"), "签名库为空时提示先新建")
+  await page.getByTestId("sig-new").click()
+  const cv = await page.getByTestId("sign-canvas").boundingBox()
+  const strokes = [
+    [[40, 120], [70, 60], [95, 130], [120, 70], [150, 125]],
+    [[180, 100], [230, 80], [280, 110], [330, 90]],
+  ]
+  for (const s of strokes) {
+    await page.mouse.move(cv.x + s[0][0], cv.y + s[0][1])
+    await page.mouse.down()
+    for (const p of s.slice(1)) await page.mouse.move(cv.x + p[0], cv.y + p[1], { steps: 5 })
+    await page.mouse.up()
+  }
+  await page.getByTestId("sign-undo").click()
+  await page.mouse.move(cv.x + 180, cv.y + 100)
+  await page.mouse.down()
+  await page.mouse.move(cv.x + 330, cv.y + 95, { steps: 8 })
+  await page.mouse.up()
+  await page.screenshot({ path: path.join(OUT, "23-新建签名.png") })
+  await act(() => page.getByTestId("sign-save").click(), /已保存到签名库/)
+  check((await page.getByTestId("sig-item").count()) === 1 && (await page.locator('[data-testid="sig-item"].on').count()) === 1, "签名存进签名库并选中")
+  const sigFiles = await (await fetch(`${BASE}/api/lib?kind=signatures`)).json()
+  check(sigFiles.length === 1 && /^签名-\d{8}-\d{6}\.png$/.test(sigFiles[0].name), `签名库文件：${sigFiles[0]?.name}`)
+  // 点一下放签名
+  await act(() => page.mouse.click(...at(160, 700)), /已添加签名/)
+  await stamps().first().waitFor()
+  check((await stamps().count()) === 1 && (await hint()).includes("已选中：签名"), "放上签名，处于选中状态")
+  check((await page.locator('[data-testid="annot-color"]:disabled').count()) > 0, "签名不能改颜色")
+  check((await page.locator('[data-testid^="annot-handle-"]').count()) === 4, "签名只有四个角的控制点（按比例缩放）")
+  const s1 = await stamps().boundingBox()
+  const ratio = s1.width / s1.height
+  const se = await page.getByTestId("annot-handle-se").boundingBox()
+  await page.mouse.move(se.x + 4, se.y + 4)
+  await page.mouse.down()
+  await page.mouse.move(se.x + 4 + 60, se.y + 4 + 5, { steps: 6 })
+  await act(() => page.mouse.up(), /已移动批注/)
+  const s2 = await stamps().boundingBox()
+  check(s2.width > s1.width + 40 && Math.abs(s2.width / s2.height - ratio) < 0.05, `拖角放大签名保持比例（${ratio.toFixed(2)} → ${(s2.width / s2.height).toFixed(2)}）`)
+  await act(() => page.getByTestId("annot-opacity").selectOption("75"), /已修改批注/)
+
+  // 文字图章
+  await page.getByTestId("annot-stamp").click()
+  await page.getByTestId("stamp-preset").filter({ hasText: /^作废$/ }).click()
+  check(await page.getByTestId("stamp-date").isChecked(), "默认加日期")
+  await act(() => page.mouse.click(...at(450, 620)), /已添加图章/)
+  check((await hint()).includes("已选中：图章") && (await page.locator('[data-testid="annot-color"]:disabled').count()) === 0, "文字图章可以改颜色")
+  await act(() => page.locator('[data-testid="annot-color"][data-color="#1f6feb"]').click(), /已修改批注/)
+  // 导入图章图片（白底去掉），拖出框放置
+  answer(sealPath)
+  await act(() => page.getByTestId("stamp-import").click(), /已加到图章库/)
+  check((await page.locator('[data-testid="stamp-item"].on').count()) === 1, "导入的图章图片加到图章库并选中")
+  await page.mouse.move(...at(380, 690))
+  await page.mouse.down()
+  await page.mouse.move(...at(460, 780), { steps: 6 })
+  await act(() => page.mouse.up(), /已添加图章/)
+  const seal = await stamps().nth(2).boundingBox()
+  check(Math.abs(seal.width - seal.height) < 2 && Math.abs(seal.width - 80 * k) < 3, "图章图片按比例放进拖出的框（正方形，宽 80 磅）")
+
+  // 插入图片
+  await page.getByTestId("annot-image").click()
+  answer(picPath)
+  await act(() => page.mouse.click(...at(300, 560)), /已插入图片/)
+  check((await stamps().count()) === 4 && (await hint()).includes("已选中：图片"), "插入图片")
+  await page.screenshot({ path: path.join(OUT, "24-图片签名图章.png") })
+
+  // 撤销、重做
+  await act(() => page.keyboard.press("Control+z"), /撤销/)
+  check(await stampCount(3), "撤销插入图片")
+  await act(() => page.keyboard.press("Control+y"), /重做/)
+  check(await stampCount(4), "重做")
+
+  // 删除签名库里的签名：点两次 ×
+  await page.getByTestId("annot-signature").click()
+  await page.locator(".thumb-wrap").first().hover()
+  await page.getByTestId("sig-del").click()
+  check((await page.getByTestId("sig-del").innerText()) === "确定删除", "删除签名要再点一次确认")
+  await page.getByTestId("sig-del").click()
+  await page.waitForFunction(() => !document.querySelector('[data-testid="sig-item"]'))
+  check((await (await fetch(`${BASE}/api/lib?kind=signatures`)).json()).length === 0, "签名已从签名库删除（页面上的签名不受影响）")
+  check((await stamps().count()) === 4, "页面上的签名还在")
+
+  // 保存后检查
+  await act(() => page.keyboard.press("Control+s"), /已保存/)
+  const list = new mupdf.PDFDocument(fs.readFileSync(src)).loadPage(0).getAnnotations().filter((a) => a.getType() === "Stamp")
+  const kinds = list.map((a) => a.getObject().get("PTKind").asName()).sort().join(",")
+  check(kinds === "image,signature,stamp,stamp", `保存后：${kinds}`)
+  const word = list.find((a) => a.getObject().get("PTStamp").isString())
+  const spec = JSON.parse(word.getObject().get("PTStamp").asString())
+  check(spec.text === "作废" && /^\d{4}-\d{2}-\d{2}$/.test(spec.sub) && spec.color[2] > 0.8, `保存后：文字图章「${spec.text} ${spec.sub}」蓝色`)
+  const sig = list.find((a) => a.getObject().get("PTKind").asName() === "signature")
+  check(Math.abs(sig.getOpacity() - 0.75) < 0.01, "保存后：签名不透明度 75%")
+
+  // 关于
+  await page.getByTestId("about-btn").click()
+  await page.getByTestId("about-dialog").waitFor()
+  await page.waitForFunction(() => document.querySelector('[data-testid="about-data"]'))
+  const about = await page.getByTestId("about-dialog").innerText()
+  check(about.includes("vdev") && about.includes("MuPDF") && about.includes("AGPL-3.0") && (await page.getByTestId("about-data").innerText()).includes("devdata"), "关于：版本、开源组件、数据目录")
+  await page.screenshot({ path: path.join(OUT, "25-关于.png") })
+  await page.keyboard.press("Escape")
+  check(!(await page.getByTestId("about-dialog").isVisible().catch(() => false)), "Esc 关闭“关于”")
+}
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)
