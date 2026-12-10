@@ -147,6 +147,14 @@ const methods = {
     const annot = await d.addTextBox(page, rect, text, spec, author)
     return { annot, ...state(d) }
   },
+  allAnnots(id: number) {
+    return get(id).allAnnots()
+  },
+  flattenAnnots(id: number, pages: number[], ids?: number[]) {
+    const d = get(id)
+    const r = d.flattenAnnots(pages, ids)
+    return { ...r, ...state(d) }
+  },
   addPicture(id: number, page: number, kind: PlaceKind, place: Placement, bytes: ArrayBuffer, opacity = 1, author = "", name = "") {
     const d = get(id)
     const annot = d.addPicture(page, kind, place, new Uint8Array(bytes), opacity, author, name)

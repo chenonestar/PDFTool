@@ -86,7 +86,7 @@ export async function makeShaper(resolver: FontResolver, fontId: string, texts: 
 }
 
 /** 页面资源里加一个对象，返回不重名的名字 */
-function addResource(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject, kind: string, prefix: string, obj: mupdf.PDFObject): string {
+export function addResource(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject, kind: string, prefix: string, obj: mupdf.PDFObject): string {
   let res = pageObj.get("Resources")
   if (res.isNull()) {
     const inherited = pageObj.getInheritable("Resources")
@@ -121,7 +121,7 @@ function noteText(doc: mupdf.PDFDocument, shaper: Shaper, refs: mupdf.PDFObject[
 }
 
 /** 把一段内容流加到页面内容的前面或后面；原内容包在 q/Q 里，图形状态互不影响 */
-function addContent(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject, content: string, behind: boolean) {
+export function addContent(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject, content: string, behind: boolean) {
   const contents = pageObj.get("Contents")
   const old: mupdf.PDFObject[] = []
   if (contents.isArray()) contents.forEach((v) => old.push(v))

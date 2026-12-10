@@ -78,6 +78,7 @@ function newStamp(pdf: mupdf.PDFDocument, page: mupdf.PDFPage, kind: PlaceKind, 
   a.setRect(r as unknown as mupdf.Rect)
   if (author) a.setAuthor(author)
   a.setOpacity(Math.min(1, Math.max(0.05, opacity)))
+  a.setModificationDate(new Date())
   a.update() // 先让 MuPDF 生成一份（清掉“需要重新生成”的标记），再换成我们自己的
   translateBox(page, a, r) // MuPDF 会按它自己的图章样子改 /Rect 的高度，改回来
   const obj = a.getObject()

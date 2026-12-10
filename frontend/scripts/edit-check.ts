@@ -833,5 +833,86 @@ console.log("== 批注：图片、签名、图章")
   fs.writeFileSync(path.join(OUT, "图片-旋转页.png"), r.renderImage(0, 1))
 }
 
+console.log("== 批注：列表、固化")
+{
+  // 页面渲染成像素（含批注），比较固化前后
+  const pix = (doc: mupdf.PDFDocument, i = 0) => {
+    const pm = doc.loadPage(i).toPixmap(mupdf.Matrix.scale(1.5, 1.5), mupdf.ColorSpace.DeviceRGB, false, true)
+    return { w: pm.getWidth(), h: pm.getHeight(), px: pm.getPixels().slice() }
+  }
+  const diff = (a: ReturnType<typeof pix>, b: ReturnType<typeof pix>) => {
+    if (a.w !== b.w || a.h !== b.h) return 1
+    let bad = 0
+    for (let i = 0; i < a.px.length; i += 3) if (Math.abs(a.px[i] - b.px[i]) + Math.abs(a.px[i + 1] - b.px[i + 1]) + Math.abs(a.px[i + 2] - b.px[i + 2]) > 60) bad++
+    return bad / (a.w * a.h)
+  }
+  const build = async (rotate: number) => {
+    const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+    if (rotate) d.doc.loadPage(0).getObject().put("Rotate", rotate)
+    d.ready()
+    const sel = d.select(0, [100, 110], [500, 130])
+    if (sel.rects.length) d.addMarkup(0, "highlight", sel.rects, { color: [1, 0.85, 0], opacity: 1 })
+    d.addShape(0, "square", { rect: [80, 520, 260, 600] }, { color: [1, 0, 0], width: 3 })
+    d.addShape(0, "arrow", { line: [[300, 520], [420, 590]] }, { color: [0, 0.4, 1], width: 2 })
+    await d.addTextBox(0, [300, 620, 520, 620], "固化后的文本框：中文 English 123", { fontId: "", size: 12, color: [0.8, 0, 0], border: true, fill: [1, 0.97, 0.77], opacity: 1 })
+    await d.addStamp(0, { at: [150, 680] }, { text: "已审核", sub: "2026-12-10", color: [0.85, 0.1, 0.1], fontId: "" }, 0.7)
+    d.addNote(0, [560, 80], "便签内容", { color: [1, 0.83, 0], opacity: 1 })
+    return d
+  }
+  const d = await build(0)
+  const n0 = d.annots(0).length
+  const all = d.allAnnots()
+  check(all.length === n0 && all.every((a) => a.page === 0) && all.some((a) => a.modified !== null), `批注列表：${all.map((a) => a.label).join("、")}`)
+  const before = pix(d.doc)
+  // 只固化选中的一个
+  const sq = d.annots(0).find((a) => a.type === "Square")!
+  const r1 = d.flattenAnnots([0], [sq.id])
+  check(r1.done === 1 && d.annots(0).length === n0 - 1 && !d.annots(0).some((a) => a.id === sq.id), "固化选中的矩形：批注少了一个")
+  check(diff(before, pix(d.doc)) < 0.001, "固化后页面看起来一样")
+  // 固化整页
+  const r2 = d.flattenAnnots([0])
+  check(r2.done === n0 - 1 && d.annots(0).length === 0, `固化本页全部批注（${r2.done} 个）`)
+  const after = pix(d.doc)
+  const df = diff(before, after)
+  check(df < 0.002, `固化全部后页面看起来一样（不同的像素 ${(df * 100).toFixed(3)}%）`)
+  fs.writeFileSync(path.join(OUT, "固化后.png"), d.renderImage(0, 1.3))
+  let err = ""
+  try {
+    d.flattenAnnots([0])
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(err.includes("没有可以固化的批注"), "没有批注时提示")
+  // 撤销、重做（保存会清空撤销记录，所以先测）
+  d.undo()
+  check(d.annots(0).length === n0 - 1, "撤销固化全部：批注回来")
+  d.undo()
+  check(d.annots(0).length === n0 && diff(before, pix(d.doc)) < 0.001, "再撤销：矩形也回来")
+  d.redo()
+  d.redo()
+  check(d.annots(0).length === 0, "重做两步")
+  // 保存后：没有批注，文本框的字成了正文
+  const sd = new EditorDoc(d.save(), fonts)
+  sd.ready()
+  check(sd.annots(0).length === 0 && pageText(sd, 0).replace(/\s+/g, "").includes("固化后的文本框：中文English123"), "保存后：没有批注，文本框的字成了页面上的文字")
+  check(diff(before, pix(sd.doc)) < 0.002, "保存后重新打开看起来还一样")
+
+  // 页面带旋转
+  const r = await build(90)
+  const rb = pix(r.doc)
+  const rr = r.flattenAnnots([0])
+  check(rr.done > 3 && r.annots(0).length === 0 && diff(rb, pix(r.doc)) < 0.002, "旋转的页面：固化后看起来一样")
+
+  // 其他软件做的图章（原文件里的红章）
+  const red = new EditorDoc(fs.readFileSync(S + "10-红章.pdf"), fonts)
+  red.ready()
+  const pages = Array.from({ length: red.pageCount }, (_, i) => i)
+  const hasAnn = pages.filter((i) => red.annots(i).length)
+  const rbs = hasAnn.map((i) => pix(red.doc, i))
+  const rf = red.flattenAnnots(pages)
+  check(rf.done > 0 && hasAnn.every((i, k) => red.annots(i).length === 0 && diff(rbs[k], pix(red.doc, i)) < 0.002), `原文件的图章固化后看起来一样（${rf.done} 个）`)
+  check(red.allAnnots().length === 0, "固化后批注列表为空")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

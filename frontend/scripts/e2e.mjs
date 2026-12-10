@@ -1290,6 +1290,98 @@ console.log("== 批注：图片、签名、图章；关于")
   await page.keyboard.press("Escape")
   check(!(await page.getByTestId("about-dialog").isVisible().catch(() => false)), "Esc 关闭“关于”")
 }
+console.log("== 批注：列表、固化")
+{
+  const mupdf = await import("mupdf")
+  const src = path.join(OUT, `固化-${Date.now()}.pdf`)
+  fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
+  await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("tool-annot").click()
+  await page.getByTestId("zoom").selectOption("fit-page")
+  await page.waitForTimeout(300)
+  const pb = await page.locator('[data-page="0"]').boundingBox()
+  const k = pb.width / 612
+  const at = (x, y) => [pb.x + x * k, pb.y + y * k]
+  const slots = (type) => page.locator(`[data-page="0"] [data-testid="annot-layer"] .slot${type ? `[data-type="${type}"]` : ""}`)
+  const drag = async (a, b) => {
+    await page.mouse.move(...a)
+    await page.mouse.down()
+    await page.mouse.move(...b, { steps: 8 })
+    await page.mouse.up()
+  }
+  // 加几个批注：高亮、矩形、便签、文本框
+  await page.getByTestId("annot-highlight").click()
+  await act(() => drag(at(100, 118), at(500, 122)), /已添加高亮/)
+  await page.getByTestId("annot-square").click()
+  await act(() => drag(at(90, 560), at(250, 640)), /已添加矩形/)
+  await page.getByTestId("annot-note").click()
+  await page.mouse.click(...at(540, 200))
+  await page.getByTestId("annot-note-input").fill("请核对金额")
+  await act(() => page.getByTestId("annot-note-ok").click(), /已添加便签/)
+  await page.getByTestId("annot-textbox").click()
+  await page.mouse.click(...at(300, 660))
+  await page.getByTestId("annot-textbox-input").fill("固化测试文字")
+  await act(() => page.mouse.click(...at(100, 760)), /已添加文本框/)
+
+  // 批注列表
+  await page.getByTestId("side-annots").click()
+  const items = page.getByTestId("annot-item")
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="annot-item"]').length === 4)
+  check((await page.getByTestId("annot-count").innerText()).includes("共 4 个批注"), "批注列表列出 4 个批注")
+  check((await items.filter({ hasText: "请核对金额" }).count()) === 1, "列表里显示便签内容")
+  check((await items.filter({ hasText: /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/ }).count()) === 4, "每个批注都显示修改时间")
+  await page.screenshot({ path: path.join(OUT, "26-批注列表.png") })
+  // 在“选择”工具下点列表：切到批注工具并选中
+  await page.getByTestId("tool-select").click()
+  await items.filter({ hasText: "矩形" }).click()
+  await page.getByTestId("annot-selected").waitFor()
+  check((await page.getByTestId("annot-hint").innerText()).includes("已选中：矩形") && (await page.locator('[data-testid="annot-item"].sel').innerText()).includes("矩形"), "点列表里的矩形：切到批注工具并选中")
+  // 双击便签：编辑内容
+  await items.filter({ hasText: "便签" }).dblclick()
+  check((await page.getByTestId("annot-note-input").inputValue()) === "请核对金额", "双击列表里的便签：打开内容")
+  await page.getByTestId("annot-note-input").press("Escape")
+  // 按类型筛选
+  await page.getByTestId("annot-filter").selectOption("高亮")
+  check((await items.count()) === 1, "只看高亮")
+  await page.getByTestId("annot-filter").selectOption("")
+  // 列表里删除
+  await items.filter({ hasText: "高亮" }).hover()
+  await act(() => items.filter({ hasText: "高亮" }).getByTestId("annot-item-del").click(), /已删除高亮/)
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="annot-item"]').length === 3)
+  check(true, "列表里删除高亮")
+
+  // 固化选中的文本框
+  await items.filter({ hasText: "固化测试文字" }).click()
+  await page.getByTestId("annot-flatten").click()
+  await page.getByTestId("flatten-dialog").waitFor()
+  check(await page.getByTestId("flatten-selected").isChecked(), "有选中的批注时默认固化选中的")
+  await act(() => page.getByTestId("flatten-ok").click(), /已固化 1 个批注/)
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="annot-item"]').length === 2)
+  check((await slots("FreeText").count()) === 0, "文本框固化后不再是批注")
+  // 固化全部
+  await page.getByTestId("annot-flatten-btn").click()
+  await page.getByTestId("flatten-all").check()
+  await act(() => page.getByTestId("flatten-ok").click(), /已固化 2 个批注/)
+  await page.waitForFunction(() => !document.querySelector('[data-testid="annot-item"]'))
+  check((await page.getByTestId("annot-count").innerText()).includes("没有批注") && (await slots().count()) === 0, "固化全部后列表为空")
+  await page.screenshot({ path: path.join(OUT, "27-固化后.png") })
+  // 撤销、重做
+  await act(() => page.keyboard.press("Control+z"), /撤销/)
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="annot-item"]').length === 2)
+  check(true, "撤销：两个批注回来")
+  await act(() => page.keyboard.press("Control+y"), /重做/)
+  await page.waitForFunction(() => !document.querySelector('[data-testid="annot-item"]'))
+  check(true, "重做：又固化了")
+  // 编辑文字时，固化的文本框文字是正文
+  await page.getByTestId("tool-edit").click()
+  await page.waitForSelector('[data-page="0"] .para')
+  check((await page.locator('[data-page="0"] .para[aria-label*="固化测试文字"]').count()) === 1, "固化后的文本框文字成了可编辑的正文")
+  await act(() => page.keyboard.press("Control+s"), /已保存/)
+  const pg = new mupdf.PDFDocument(fs.readFileSync(src)).loadPage(0)
+  check(pg.getAnnotations().length === 0 && pg.toStructuredText("").asText().includes("固化测试文字"), "保存后：没有批注，文字在页面里")
+  await page.getByTestId("side-thumbs").click()
+}
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

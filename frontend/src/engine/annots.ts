@@ -1,6 +1,7 @@
 // 批注：列出、添加、修改样式、删除。坐标都是页面坐标（左上角为原点，已含页面旋转和裁剪框）。
 import * as mupdf from "mupdf"
 import { PLACE_LABELS, placeKindOf, stampSpecOf, type PlaceKind, type StampSpec } from "./placed.ts"
+import { addContent, addResource } from "./stamp.ts"
 import { boxSpecOf, type TextBoxSpec } from "./textbox.ts"
 import type { Rect4, RGB } from "./types.ts"
 
@@ -99,6 +100,17 @@ export function findAnnot(page: mupdf.PDFPage, id: number): mupdf.PDFAnnotation 
   return a
 }
 
+/** 直线带箭头（我们加的箭头，或其他软件画的带箭头的线） */
+function isArrow(a: mupdf.PDFAnnotation): boolean {
+  try {
+    if (a.getObject().get("IT").isName() && a.getObject().get("IT").asName() === "LineArrow") return true
+    const ends = a.getLineEndingStyles()
+    return /Arrow/.test(ends.start) || /Arrow/.test(ends.end)
+  } catch {
+    return false
+  }
+}
+
 export function viewOf(a: mupdf.PDFAnnotation): AnnotView {
   const type = a.getType()
   let quads: Rect4[] = []
@@ -121,7 +133,7 @@ export function viewOf(a: mupdf.PDFAnnotation): AnnotView {
   return {
     id: a.getObject().asIndirect(),
     type,
-    label: place ? PLACE_LABELS[place] : (LABELS[type] ?? type),
+    label: place ? PLACE_LABELS[place] : type === "Line" && isArrow(a) ? "箭头" : (LABELS[type] ?? type),
     bbox: r4(type === "FreeText" ? a.getRect() : a.getBounds()), // 文本框用 Rect：外观的边框线不算，改大小时不会越改越大
     quads,
     color: place === "image" || place === "signature" ? null : color, // 图片、签名不能改颜色
@@ -150,6 +162,7 @@ export function addMarkup(page: mupdf.PDFPage, kind: MarkupKind, rects: Rect4[],
   a.setQuadPoints(quads)
   if (author) a.setAuthor(author)
   applyStyle(a, style)
+  a.setModificationDate(new Date())
   a.update()
   return a.getObject().asIndirect()
 }
@@ -234,6 +247,7 @@ export function addNote(page: mupdf.PDFPage, at: Point, text: string, style: Ann
   a.setContents(text)
   if (author) a.setAuthor(author)
   applyStyle(a, style)
+  a.setModificationDate(new Date())
   a.update()
   return a.getObject().asIndirect()
 }
@@ -277,6 +291,7 @@ export function addShape(page: mupdf.PDFPage, kind: ShapeKind, g: ShapeGeom, sty
   } else throw new Error("不支持的图形")
   if (author) a.setAuthor(author)
   applyStyle(a, style)
+  a.setModificationDate(new Date())
   a.update()
   return a.getObject().asIndirect()
 }
@@ -316,4 +331,99 @@ export function moveAnnot(doc: mupdf.PDFDocument, page: mupdf.PDFPage, id: numbe
       a.setRect([p[0], p[1], q[0], q[1]])
     }
   })
+}
+
+/** 批注列表里的一项：所在页、修改时间（毫秒，没有时为 null） */
+export interface AnnotEntry extends AnnotView {
+  page: number
+  modified: number | null
+}
+
+export function entryOf(a: mupdf.PDFAnnotation, page: number): AnnotEntry {
+  let modified: number | null = null
+  try {
+    const d = a.getModificationDate()
+    if (d instanceof Date && !isNaN(d.getTime()) && d.getTime() > 0) modified = d.getTime()
+  } catch {
+    /* 没有修改时间 */
+  }
+  return { ...viewOf(a), page, modified }
+}
+
+const FLAG_NOVIEW = 32
+
+/** 批注的外观流（多状态外观按 /AS 取当前状态）；没有外观时让 MuPDF 生成一份 */
+function appearanceOf(a: mupdf.PDFAnnotation): mupdf.PDFObject | null {
+  const o = a.getObject()
+  let n = o.get("AP").get("N")
+  if (n.isNull()) {
+    try {
+      a.update()
+    } catch {
+      return null
+    }
+    n = o.get("AP").get("N")
+  }
+  if (n.isDictionary() && !n.isStream()) {
+    const as = o.get("AS")
+    n = as.isName() ? n.get(as.asName()) : (null as unknown as mupdf.PDFObject)
+  }
+  return n && n.isStream() ? n : null
+}
+
+/**
+ * 固化：把批注的外观画进页面内容（在原内容上面，按批注的先后顺序），然后删掉批注。
+ * ids 为空时固化这一页上的全部批注。返回固化的个数和没有外观、跳过的个数。
+ * 链接、表单控件不处理；隐藏的批注不固化。
+ */
+export function flattenAnnots(doc: mupdf.PDFDocument, page: mupdf.PDFPage, ids?: number[]): { done: number; skipped: number } {
+  const want = ids ? new Set(ids) : null
+  const list = annotList(page).filter((a) => !want || want.has(a.getObject().asIndirect()))
+  const pageObj = page.getObject()
+  let ops = ""
+  const gone: number[] = []
+  let skipped = 0
+  for (const a of list) {
+    if (a.getFlags() & FLAG_NOVIEW) {
+      skipped++
+      continue
+    }
+    const o = a.getObject()
+    const n = appearanceOf(a)
+    const rect = o.get("Rect")
+    if (!n || !rect.isArray()) {
+      skipped++
+      continue
+    }
+    const num = (arr: mupdf.PDFObject, i: number, d: number) => (arr.isArray() && arr.length > i ? Number(arr.get(i).valueOf()) : d)
+    const r = [0, 1, 2, 3].map((i) => num(rect, i, 0))
+    const R = [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])]
+    const bb = n.get("BBox")
+    const mx = n.get("Matrix")
+    const bbox = [0, 1, 2, 3].map((i) => num(bb, i, 0)) as unknown as mupdf.Rect
+    const m = [num(mx, 0, 1), num(mx, 1, 0), num(mx, 2, 0), num(mx, 3, 1), num(mx, 4, 0), num(mx, 5, 0)] as unknown as mupdf.Matrix
+    const tb = mupdf.Rect.transform(bbox, m)
+    const tw = tb[2] - tb[0]
+    const th = tb[3] - tb[1]
+    if (tw <= 0 || th <= 0 || R[2] - R[0] <= 0 || R[3] - R[1] <= 0) {
+      skipped++
+      continue
+    }
+    // PDF 规范：外观的 BBox 经 Matrix 变换后，再缩放、平移到 /Rect
+    const sx = (R[2] - R[0]) / tw
+    const sy = (R[3] - R[1]) / th
+    const fit = [sx, 0, 0, sy, R[0] - tb[0] * sx, R[1] - tb[1] * sy] as unknown as mupdf.Matrix
+    // 外观的 Matrix 由 Do 自己应用，这里只加缩放平移
+    if (n.get("Subtype").isNull()) {
+      n.put("Type", doc.newName("XObject"))
+      n.put("Subtype", doc.newName("Form"))
+    }
+    const name = addResource(doc, pageObj, "XObject", "PTAnnot", n)
+    const f = (v: number) => (Math.abs(v) < 1e-9 ? "0" : (Math.round(v * 10000) / 10000).toString())
+    ops += `q ${Array.from(fit as unknown as number[]).map(f).join(" ")} cm /${name} Do Q\n`
+    gone.push(o.asIndirect())
+  }
+  if (ops) addContent(doc, pageObj, ops, false)
+  if (gone.length) deleteAnnots(page, gone)
+  return { done: gone.length, skipped }
 }

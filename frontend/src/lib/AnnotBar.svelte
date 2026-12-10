@@ -20,8 +20,9 @@
     onnewsig: () => void // 打开“新建签名”
     onimportstamp: () => void // 导入图章图片
     onerror: (msg: string) => void
+    onflatten: () => void // 固化
   }
-  let { selected, busy, fonts, onstyle, onbox, ondelete, onedit, onsub, onnewsig, onimportstamp, onerror }: Props = $props()
+  let { selected, busy, fonts, onstyle, onbox, ondelete, onedit, onsub, onnewsig, onimportstamp, onerror, onflatten }: Props = $props()
 
   // 签名库、图章库
   $effect(() => {
@@ -218,6 +219,7 @@
     {#if selected}
       <button onclick={onedit} disabled={busy || locked} title="双击批注也可以" data-testid="annot-edit">{editLabel}</button>
       <button onclick={ondelete} disabled={busy || locked} title="删除这个批注（Delete）" data-testid="annot-delete">删除</button>
+      <button onclick={onflatten} disabled={busy} title="把批注合并进页面内容，变成不能再修改的正文" data-testid="annot-flatten">固化…</button>
     {/if}
   </div>
   {#if sub === "signature"}

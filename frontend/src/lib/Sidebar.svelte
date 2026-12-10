@@ -3,15 +3,17 @@
   import Thumb from "./Thumb.svelte"
   import { tick } from "svelte"
   import type { OutlineEntry, PageOps, Tab } from "./types"
+  import AnnotList, { type AnnotListOps } from "./AnnotList.svelte"
 
   interface Props {
     engine: Engine
     tab: Tab
     pageOps: PageOps
+    annotOps: AnnotListOps
     onjump: (page: number) => void
   }
-  let { engine, tab, pageOps, onjump }: Props = $props()
-  let mode: "thumbs" | "outline" = $state("thumbs")
+  let { engine, tab, pageOps, annotOps, onjump }: Props = $props()
+  let mode: "thumbs" | "outline" | "annots" = $state("thumbs")
   let list: HTMLDivElement | null = $state(null)
   let collapsed: Set<number> = $state(new Set())
 
@@ -292,11 +294,15 @@
 
 <svelte:window onmousedown={(e) => insertOpen && !(e.target as HTMLElement).closest(".ins") && (insertOpen = false)} />
 
-<aside class="sidebar">
+<aside class="sidebar" class:wide={mode === "annots"}>
   <div class="tabs">
     <button class:on={mode === "thumbs"} onclick={() => (mode = "thumbs")} data-testid="side-thumbs">缩略图</button>
     <button class:on={mode === "outline"} onclick={() => (mode = "outline")} data-testid="side-outline">书签</button>
+    <button class:on={mode === "annots"} onclick={() => (mode = "annots")} data-testid="side-annots">批注</button>
   </div>
+  {#if mode === "annots"}
+    <AnnotList {engine} {tab} ops={annotOps} />
+  {:else}
   {#if mode === "thumbs"}
     <div class="pagebar">
       <button class="ico" onclick={() => doRotate(-90)} disabled={pageOps.busy} title="向左旋转 90°" data-testid="pg-rotl">↺</button>
@@ -397,6 +403,7 @@
       {/each}
     {/if}
   </div>
+  {/if}
 </aside>
 
 {#if menu}
@@ -430,6 +437,9 @@
     overflow: visible; /* 让"插入"菜单能伸出面板 */
     position: relative;
     z-index: 5;
+  }
+  .sidebar.wide {
+    width: 240px;
   }
   .tabs {
     display: flex;

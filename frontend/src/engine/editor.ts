@@ -6,13 +6,16 @@ import {
   addShape,
   annotList,
   deleteAnnots,
+  entryOf,
   findAnnot,
+  flattenAnnots,
   MARKUP_LABELS,
   moveAnnot,
   setAnnotContents,
   setAnnotStyle,
   SHAPE_LABELS,
   viewOf,
+  type AnnotEntry,
   type AnnotStyle,
   type AnnotView,
   type MarkupKind,
@@ -1556,6 +1559,31 @@ export class EditorDoc {
     if (!spec.text.trim()) throw new Error("图章文字是空的")
     const shaper = await makeShaper(this.fonts, spec.fontId, [spec.text, spec.sub])
     return this.annotOp(i, "添加图章", (p) => writeStamp(this.doc, p, null, place, spec, shaper, opacity, author).getObject().asIndirect())
+  }
+
+  /** 全部页面的批注（批注列表用） */
+  allAnnots(): AnnotEntry[] {
+    const out: AnnotEntry[] = []
+    for (let i = 0; i < this.pageCount; i++) for (const a of annotList(this.doc.loadPage(i))) out.push(entryOf(a, i))
+    return out
+  }
+
+  /** 固化批注：ids 只用于一页（固化选中的批注）；不给时固化这些页上的全部批注 */
+  flattenAnnots(pages: number[], ids?: number[]): { done: number; skipped: number } {
+    const list = this.pageList(pages)
+    if (ids && list.length !== 1) throw new Error("固化选中的批注时只能是一页")
+    return this.pageOp("固化批注", () => {
+      let done = 0
+      let skipped = 0
+      for (const i of list) {
+        const r = flattenAnnots(this.doc, this.doc.loadPage(i), ids)
+        done += r.done
+        skipped += r.skipped
+        this.imageCache.delete(i)
+      }
+      if (!done) throw new Error(skipped ? "这些批注没有外观，无法固化" : "没有可以固化的批注")
+      return { done, skipped }
+    })
   }
 
   deleteAnnots(i: number, ids: number[]) {

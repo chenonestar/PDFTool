@@ -37,7 +37,8 @@
   import SignPad from "./lib/SignPad.svelte"
   import About from "./lib/About.svelte"
   import { addToLibrary, cleanImage, decodeImageFile, hasAlpha, today } from "./lib/library.svelte"
-  import type { AnnotStyle, AnnotView } from "./engine/annots.ts"
+  import type { AnnotEntry, AnnotStyle, AnnotView } from "./engine/annots.ts"
+  import type { AnnotListOps } from "./lib/AnnotList.svelte"
   import type { TextBoxSpec } from "./engine/textbox.ts"
   import Toolbox from "./lib/Toolbox.svelte"
   import StampForm from "./lib/StampForm.svelte"
@@ -522,6 +523,62 @@
   function stampFont() {
     const f = fonts.find((x) => /^(黑体|SimHei)$/i.test(x.name) || /^SimHei$/i.test(x.family))
     return f?.id ?? annotForm.styles.textbox.fontId ?? ""
+  }
+
+  // ---------- 批注列表、固化 ----------
+
+  /** 在列表里点了一个批注：切到批注工具，跳到那里并选中 */
+  function focusAnnot(a: AnnotEntry) {
+    if (tool !== "annot") setTool("annot")
+    annotEdit = null
+    annotSel = a
+    viewer?.scrollToPage(a.page, a.bbox)
+  }
+
+  const annotListOps: AnnotListOps = {
+    get busy() {
+      return busy
+    },
+    get selected() {
+      return annotSel
+    },
+    pick: focusAnnot,
+    edit(a) {
+      focusAnnot(a)
+      editAnnot()
+    },
+    remove(a) {
+      deleteAnnotById(a.page, a.id, `已删除${a.label}`)
+    },
+    flatten: openFlatten,
+  }
+
+  let flattenAsk: { scope: "selected" | "page" | "all" } | null = $state(null)
+  function openFlatten() {
+    if (!tab || busy) return
+    flattenAsk = { scope: annotSel ? "selected" : "page" }
+  }
+
+  async function doFlatten() {
+    const t = tab
+    const ask = flattenAsk
+    if (!t || !ask || busy) return
+    flattenAsk = null
+    const sel = ask.scope === "selected" ? annotSel : null
+    const pages = ask.scope === "all" ? t.bounds.map((_, i) => i) : sel ? [sel.page] : [t.page]
+    annotSel = null
+    annotEdit = null
+    busy = true
+    try {
+      const r = await engine.flattenAnnots(t.docId, pages, sel ? [sel.id] : undefined)
+      t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
+      bump(t)
+      say(`已固化 ${r.done} 个批注${r.skipped ? `（${r.skipped} 个没有外观，未处理）` : ""}`)
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
   }
 
   // ---------- 签名库、图章库、关于 ----------
@@ -1089,6 +1146,10 @@
 
   function onkey(e: KeyboardEvent) {
     if (signPad || aboutOpen) return // 对话框自己处理按键
+    if (flattenAsk) {
+      if (e.key === "Escape") flattenAsk = null
+      return
+    }
     const target = e.target as HTMLElement
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
@@ -1369,7 +1430,7 @@
     {:else if tab}
       {#if showSidebar}
         {#key tab.key}
-          <Sidebar {engine} {tab} {pageOps} onjump={(p) => viewer?.scrollToPage(p)} />
+          <Sidebar {engine} {tab} {pageOps} annotOps={annotListOps} onjump={(p) => viewer?.scrollToPage(p)} />
         {/key}
       {/if}
       <main class="main" {onwheel}>
@@ -1438,6 +1499,7 @@
             onnewsig={() => (signPad = true)}
             onimportstamp={importStamp}
             onerror={(m) => say("", m)}
+            onflatten={openFlatten}
           />
         {/if}
         {#if tool === "redact"}
@@ -1556,6 +1618,30 @@
           }}
           data-testid="sig-confirm">仍然{sigAsk.label}</button
         >
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if flattenAsk && tab}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="flat-title" data-testid="flatten-dialog">
+      <h3 id="flat-title">固化批注</h3>
+      <p>
+        固化后，批注合并进页面内容，看起来和原来一样，但<b>不能再选中、修改或删除</b>（可以撤销）。便签只留下图标，便签和批注里的备注文字不再保留。
+      </p>
+      <div class="opts">
+        <label class:off={!annotSel}>
+          <input type="radio" bind:group={flattenAsk.scope} value="selected" disabled={!annotSel} data-testid="flatten-selected" />选中的批注{annotSel
+            ? `（第 ${annotSel.page + 1} 页的${annotSel.label}）`
+            : "（没有选中）"}
+        </label>
+        <label><input type="radio" bind:group={flattenAsk.scope} value="page" data-testid="flatten-page" />当前页（第 {tab.page + 1} 页）的全部批注</label>
+        <label><input type="radio" bind:group={flattenAsk.scope} value="all" data-testid="flatten-all" />全部页面的批注</label>
+      </div>
+      <div class="row">
+        <button class="ghost" onclick={() => (flattenAsk = null)} data-testid="flatten-cancel">取消</button>
+        <button class="primary" onclick={doFlatten} data-testid="flatten-ok">固化</button>
       </div>
     </div>
   </div>
@@ -2123,6 +2209,21 @@
   }
   .modal.wide {
     width: 460px;
+  }
+  .opts {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0 0 16px;
+    font-size: 13px;
+  }
+  .opts label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .opts label.off {
+    color: var(--muted);
   }
   .modal h3 {
     margin: 0 0 12px;
