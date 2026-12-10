@@ -108,6 +108,18 @@ func (a *App) SaveImageDialog(defaultName string) (string, error) {
 	})
 }
 
+var jsonFilter = []runtime.FileFilter{{DisplayName: "JSON 数据 (*.json)", Pattern: "*.json"}}
+
+// OpenJSONDialog 选择一个 JSON 文件（导入表单数据），返回空字符串表示取消。
+func (a *App) OpenJSONDialog(title string) (string, error) {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: jsonFilter})
+}
+
+// SaveJSONDialog JSON 文件的保存位置（导出表单数据），返回空字符串表示取消。
+func (a *App) SaveJSONDialog(title, defaultName string) (string, error) {
+	return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{Title: title, DefaultFilename: defaultName, Filters: jsonFilter})
+}
+
 // SetTitle 设置窗口标题。
 func (a *App) SetTitle(title string) { runtime.WindowSetTitle(a.ctx, title) }
 

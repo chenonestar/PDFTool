@@ -5,6 +5,7 @@ import * as mupdf from "mupdf"
 import { embedFont, noteGlyphs } from "./fonts.ts"
 import type { Shaper } from "./stamp.ts"
 import { wrapText } from "./textbox.ts"
+import { drawAppearances } from "./annots.ts"
 import type { Rect4, RGB } from "./types.ts"
 
 export type FieldKind = "text" | "checkbox" | "radio" | "combo" | "list" | "button" | "signature"
@@ -27,6 +28,7 @@ export interface FieldView {
   checked: boolean // 复选框、单选框：这个控件是否选中
   onState: string // 复选框、单选框：选中时的值
   tooltip: string // /TU：域的说明
+  defaultValue: string // /DV：重置时的值（复选框、单选框为选中时的值或 Off）
   fontSize: number // 0 为自动
   align: number // 0 左、1 中、2 右
 }
@@ -36,6 +38,14 @@ const FLAG_NOVIEW = 32
 const FF_READONLY = 1
 const FF_REQUIRED = 2
 const FF_EDIT = 1 << 18
+
+/** 值对象转成文字：字符串、名字（按钮的状态），或数组的第一项 */
+function textOf(v: mupdf.PDFObject): string {
+  if (v.isString()) return v.asString()
+  if (v.isName()) return v.asName()
+  if (v.isArray() && v.length) return textOf(v.get(0))
+  return ""
+}
 
 const r4 = (r: ArrayLike<number>): Rect4 => [r[0], r[1], r[2], r[3]]
 const num = (o: mupdf.PDFObject, d = 0) => (o.isNumber() ? Number(o.valueOf()) : d)
@@ -135,6 +145,7 @@ export function fieldView(w: mupdf.PDFWidget, doc: mupdf.PDFDocument): FieldView
     checked: (kind === "checkbox" || kind === "radio") && as.isName() && as.asName() !== "Off",
     onState: kind === "checkbox" || kind === "radio" ? onStateOf(w) : "",
     tooltip: tu.isString() ? tu.asString() : "",
+    defaultValue: textOf(o.getInheritable("DV")),
     fontSize: parseDA(w, doc).size,
     align: num(o.getInheritable("Q")),
   }
@@ -211,11 +222,15 @@ const colorOf = (o: mupdf.PDFObject): RGB | null => {
 export function writeFieldAP(doc: mupdf.PDFDocument, w: mupdf.PDFWidget, shaper: Shaper) {
   const o = w.getObject()
   const mk = o.get("MK")
-  if (num(mk.get("R")) % 360 !== 0) return // 控件自己带旋转的少见，交给 MuPDF
+  // /MK /R：控件内容的旋转（旋转过的页面上，让字正着显示）
+  const R = (((num(mk.get("R")) % 360) + 360) % 360) as 0 | 90 | 180 | 270
+  if (R % 90 !== 0) return
   const rect = o.get("Rect")
   const rr = [0, 1, 2, 3].map((i) => num(rect.get(i)))
-  const W = Math.abs(rr[2] - rr[0])
-  const H = Math.abs(rr[3] - rr[1])
+  let W = Math.abs(rr[2] - rr[0])
+  let H = Math.abs(rr[3] - rr[1])
+  if (R === 90 || R === 270) [W, H] = [H, W]
+  const matrix = { 0: [1, 0, 0, 1, 0, 0], 90: [0, 1, -1, 0, 0, 0], 180: [-1, 0, 0, -1, 0, 0], 270: [0, -1, 1, 0, 0, 0] }[R]
   if (W < 1 || H < 1) return
   const kind = kindOf(w)
   const bg = colorOf(mk.get("BG"))
@@ -310,8 +325,535 @@ export function writeFieldAP(doc: mupdf.PDFDocument, w: mupdf.PDFWidget, shaper:
   }
   ops.push("Q", "EMC")
   refs.forEach((ref, i) => noteGlyphs(doc, ref, pairs[i]))
-  const ap = doc.addStream(ops.join("\n") + "\n", { Type: "XObject", Subtype: "Form", BBox: [0, 0, W, H], Resources: res })
+  const ap = doc.addStream(ops.join("\n") + "\n", { Type: "XObject", Subtype: "Form", BBox: [0, 0, W, H], Matrix: matrix, Resources: res })
   const apDict = doc.newDictionary()
   apDict.put("N", ap)
   o.put("AP", apDict)
+}
+
+// ---------------------------------------------------------------------------
+// 创建、修改、删除表单域
+
+export type NewFieldKind = "text" | "checkbox" | "radio" | "combo" | "list"
+
+export interface FieldProps {
+  name?: string // 单选框：组名（同名的单选框为一组）
+  value?: string // 文本框、下拉框、列表框的默认值
+  checked?: boolean // 复选框、单选框：默认选中
+  onState?: string // 复选框、单选框：选中时的值
+  required?: boolean
+  readOnly?: boolean
+  multiline?: boolean
+  editable?: boolean // 下拉框可以自己输入
+  options?: string[]
+  fontSize?: number // 0 为自动
+  tooltip?: string
+  maxLen?: number
+}
+
+export const FIELD_LABELS: Record<NewFieldKind, string> = { text: "文本框", checkbox: "复选框", radio: "单选按钮", combo: "下拉框", list: "列表框" }
+const NAME_BASE: Record<NewFieldKind, string> = { text: "文本", checkbox: "复选", radio: "单选", combo: "下拉", list: "列表" }
+
+const FF_MULTILINE = 1 << 12
+const FF_NOTOGGLEOFF = 1 << 14
+const FF_RADIO = 1 << 15
+const FF_COMBO = 1 << 17
+
+/** 文档的 /AcroForm，没有时建一个（带 Helv 字体） */
+function acroForm(doc: mupdf.PDFDocument): mupdf.PDFObject {
+  const root = doc.getTrailer().get("Root")
+  let af = root.get("AcroForm")
+  if (!af.isDictionary()) {
+    af = doc.addObject(doc.newDictionary())
+    root.put("AcroForm", af)
+  }
+  if (!af.get("Fields").isArray()) af.put("Fields", doc.newArray())
+  if (!af.get("DA").isString()) af.put("DA", doc.newString("/Helv 0 Tf 0 g"))
+  let dr = af.get("DR")
+  if (!dr.isDictionary()) {
+    dr = doc.newDictionary()
+    af.put("DR", dr)
+  }
+  let fonts = dr.get("Font")
+  if (!fonts.isDictionary()) {
+    fonts = doc.newDictionary()
+    dr.put("Font", fonts)
+  }
+  if (fonts.get("Helv").isNull()) {
+    const helv = doc.addObject(doc.newDictionary())
+    helv.put("Type", doc.newName("Font"))
+    helv.put("Subtype", doc.newName("Type1"))
+    helv.put("BaseFont", doc.newName("Helvetica"))
+    helv.put("Encoding", doc.newName("WinAnsiEncoding"))
+    fonts.put("Helv", helv)
+  }
+  if (fonts.get("ZaDb").isNull()) {
+    const z = doc.addObject(doc.newDictionary())
+    z.put("Type", doc.newName("Font"))
+    z.put("Subtype", doc.newName("Type1"))
+    z.put("BaseFont", doc.newName("ZapfDingbats"))
+    fonts.put("ZaDb", z)
+  }
+  return af
+}
+
+/** 全部页面上的表单控件 */
+export function allWidgets(doc: mupdf.PDFDocument): { page: number; w: mupdf.PDFWidget }[] {
+  const out: { page: number; w: mupdf.PDFWidget }[] = []
+  const n = doc.countPages()
+  for (let i = 0; i < n; i++) for (const w of doc.loadPage(i).getWidgets()) out.push({ page: i, w })
+  return out
+}
+
+/** 控件所属的域（带 /T 的字典）：单选框等是父对象 */
+function fieldDict(w: mupdf.PDFWidget): mupdf.PDFObject {
+  const o = w.getObject()
+  const p = o.get("Parent")
+  return o.get("T").isNull() && p.isDictionary() ? p : o
+}
+
+function uniqueName(doc: mupdf.PDFDocument, base: string): string {
+  const names = new Set(allWidgets(doc).map((x) => x.w.getName()))
+  for (let i = 1; ; i++) if (!names.has(base + i)) return base + i
+}
+
+/** 从数组里去掉一个对象（按对象编号） */
+function removeFrom(arr: mupdf.PDFObject, obj: mupdf.PDFObject) {
+  if (!arr.isArray()) return
+  const id = obj.asIndirect()
+  for (let i = arr.length - 1; i >= 0; i--) if (arr.get(i).asIndirect() === id) arr.delete(i)
+}
+
+/** 把域从表单的树里摘掉（父对象没有子项了也一起摘掉） */
+function detachField(doc: mupdf.PDFDocument, field: mupdf.PDFObject) {
+  const parent = field.get("Parent")
+  if (parent.isDictionary()) {
+    removeFrom(parent.get("Kids"), field)
+    if (!parent.get("Kids").isArray() || parent.get("Kids").length === 0) detachField(doc, parent)
+  } else removeFrom(doc.getTrailer().get("Root").get("AcroForm").get("Fields"), field)
+}
+
+/** 某个组名的单选框组（父对象），没有返回 null；同名的不是单选框时报错 */
+function radioGroup(doc: mupdf.PDFDocument, name: string, except?: number): mupdf.PDFObject | null {
+  for (const { w } of allWidgets(doc)) {
+    if (w.getName() !== name || w.getObject().asIndirect() === except) continue
+    if (w.getFieldType() !== "radiobutton") throw new Error(`已有名为「${name}」的${kindLabel(w)}，换一个名称`)
+    const f = fieldDict(w)
+    if (f.asIndirect() !== w.getObject().asIndirect()) return f
+    // 单个控件自己就是域（其他软件做的）：不合并，避免改坏原有结构
+    throw new Error(`「${name}」是其他软件做的单选框，不能加入；换一个组名`)
+  }
+  return null
+}
+
+function kindLabel(w: mupdf.PDFWidget) {
+  const k = kindOf(w)
+  return k === "button" ? "按钮" : k === "signature" ? "签名域" : FIELD_LABELS[k]
+}
+
+function checkName(doc: mupdf.PDFDocument, name: string, except: number) {
+  if (!name.trim()) throw new Error("名称不能为空")
+  if (/[.]/.test(name)) throw new Error("名称里不能有英文句点“.”")
+  for (const { w } of allWidgets(doc))
+    if (w.getName() === name && fieldDict(w).asIndirect() !== except) throw new Error(`已有名为「${name}」的表单域，换一个名称`)
+}
+
+/** 设置复选框、单选框（同一个域的全部控件）的状态：on 是选中的那个控件的状态名，"Off" 为都不选 */
+function setButtonState(doc: mupdf.PDFDocument, field: mupdf.PDFObject, widgets: mupdf.PDFWidget[], on: string, isDefault = false) {
+  for (const w of widgets) {
+    const st = onStateOf(w)
+    w.getObject().put("AS", doc.newName(st === on ? st : "Off"))
+  }
+  field.put("V", doc.newName(on || "Off"))
+  if (isDefault) field.put("DV", doc.newName(on || "Off"))
+}
+
+/** 同一个域的全部控件（全部页面） */
+function fieldWidgets(doc: mupdf.PDFDocument, w: mupdf.PDFWidget): mupdf.PDFWidget[] {
+  const id = fieldDict(w).asIndirect()
+  return allWidgets(doc)
+    .map((x) => x.w)
+    .filter((x) => fieldDict(x).asIndirect() === id)
+}
+
+/** 页面的 /Rotate（控件内容跟着转，字才是正的） */
+const pageRotate = (page: mupdf.PDFPage) => ((((num(page.getObject().getInheritable("Rotate")) % 360) + 360) % 360) as number)
+
+/** 重新生成外观：shaper 不为 null 时文本类的外观自己写（有中文） */
+function refresh(doc: mupdf.PDFDocument, w: mupdf.PDFWidget, shaper: Shaper | null) {
+  w.setRect(w.getRect()) // 标记需要重画
+  w.update()
+  const k = kindOf(w)
+  if (shaper && (k === "text" || k === "combo" || k === "list")) {
+    writeFieldAP(doc, w, shaper)
+    clearNeedAppearances(doc)
+  }
+}
+
+/** 添加表单域：rect 是页面坐标。返回控件编号 */
+export function addField(doc: mupdf.PDFDocument, page: mupdf.PDFPage, kind: NewFieldKind, rect: Rect4, props: FieldProps, shaper: Shaper | null): number {
+  const af = acroForm(doc)
+  const name = props.name?.trim() || (kind === "radio" ? uniqueName(doc, NAME_BASE.radio + "组") : uniqueName(doc, NAME_BASE[kind]))
+  let group: mupdf.PDFObject | null = null
+  if (kind === "radio") group = radioGroup(doc, name)
+  else checkName(doc, name, -1)
+
+  const a = page.createAnnotation("Widget" as mupdf.PDFAnnotationType)
+  const o = a.getObject()
+  const size = props.fontSize ?? (kind === "checkbox" || kind === "radio" ? 0 : 12)
+  o.put("DA", doc.newString(kind === "checkbox" || kind === "radio" ? "/ZaDb 0 Tf 0 g" : `/Helv ${size} Tf 0 g`))
+  const mk = doc.newDictionary()
+  mk.put("BC", [0.45, 0.45, 0.45])
+  if (kind === "checkbox") mk.put("CA", doc.newString("4")) // ZapfDingbats 的对勾
+  if (kind === "radio") mk.put("CA", doc.newString("l")) // 圆点
+  const rot = pageRotate(page)
+  if (rot) mk.put("R", rot)
+  o.put("MK", mk)
+  const bs = doc.newDictionary()
+  bs.put("W", 1)
+  bs.put("S", doc.newName("S"))
+  o.put("BS", bs)
+  a.setRect(rect as unknown as mupdf.Rect)
+  // 新建的批注对象不是 PDFWidget，重新载入页面取控件
+  const pid = page.getObject().asIndirect()
+  let pageIndex = 0
+  for (let i = 0, n = doc.countPages(); i < n; i++) if (doc.findPage(i).asIndirect() === pid) pageIndex = i
+  const w = findWidget(doc.loadPage(pageIndex), o.asIndirect())
+
+  if (kind === "radio") {
+    if (!group) {
+      group = doc.addObject(doc.newDictionary())
+      group.put("FT", doc.newName("Btn"))
+      group.put("Ff", FF_RADIO | FF_NOTOGGLEOFF)
+      group.put("T", doc.newString(name))
+      group.put("Kids", doc.newArray())
+      group.put("V", doc.newName("Off"))
+      af.get("Fields").push(group)
+    }
+    o.put("Parent", group)
+    group.get("Kids").push(o)
+    // 选中时的值：默认用序号，组里不重复
+    const used = new Set(fieldWidgets(doc, w).filter((x) => x.getObject().asIndirect() !== o.asIndirect()).map(onStateOf))
+    let on = props.onState?.trim() || ""
+    if (!on) for (let i = 1; !on; i++) if (!used.has(String(i))) on = String(i)
+    setOnState(doc, w, on)
+  } else {
+    o.put("FT", doc.newName(kind === "text" ? "Tx" : kind === "checkbox" ? "Btn" : "Ch"))
+    o.put("T", doc.newString(name))
+    if (kind === "checkbox") setOnState(doc, w, props.onState?.trim() || "Yes")
+    af.get("Fields").push(o)
+  }
+  applyProps(doc, page, w, kind, props, shaper, true)
+  return o.asIndirect()
+}
+
+/** 复选框、单选框：选中时的状态名（/AP /N 里的键） */
+function setOnState(doc: mupdf.PDFDocument, w: mupdf.PDFWidget, on: string) {
+  const o = w.getObject()
+  const old = o.get("AS").isName() && o.get("AS").asName() !== "Off"
+  const ap = doc.newDictionary()
+  const n = doc.newDictionary()
+  n.put(on, doc.addStream("", {}))
+  n.put("Off", doc.addStream("", {}))
+  ap.put("N", n)
+  o.put("AP", ap)
+  o.put("AS", doc.newName(old ? on : "Off"))
+}
+
+/** 设置属性（名称、默认值、必填等）。first：刚创建 */
+function applyProps(doc: mupdf.PDFDocument, page: mupdf.PDFPage, w: mupdf.PDFWidget, kind: FieldKind, p: FieldProps, shaper: Shaper | null, first = false) {
+  const o = w.getObject()
+  let field = fieldDict(w)
+  // 名称（单选框：换组）
+  if (p.name !== undefined && p.name.trim() !== w.getName()) {
+    const name = p.name.trim()
+    if (kind === "radio" && field.asIndirect() !== o.asIndirect()) {
+      const wasOn = o.get("AS").isName() && o.get("AS").asName() !== "Off"
+      let group = radioGroup(doc, name, o.asIndirect())
+      if (!group) {
+        group = doc.addObject(doc.newDictionary())
+        group.put("FT", doc.newName("Btn"))
+        group.put("Ff", field.get("Ff").isNumber() ? field.get("Ff") : FF_RADIO | FF_NOTOGGLEOFF)
+        group.put("T", doc.newString(name))
+        group.put("Kids", doc.newArray())
+        group.put("V", doc.newName("Off"))
+        doc.getTrailer().get("Root").get("AcroForm").get("Fields").push(group)
+      }
+      if (wasOn) {
+        field.put("V", doc.newName("Off"))
+        if (field.get("DV").isName()) field.put("DV", doc.newName("Off"))
+      }
+      detachField(doc, o)
+      o.put("Parent", group)
+      group.get("Kids").push(o)
+      field = group
+      // 新组里只能有一个选中
+      const sibs = fieldWidgets(doc, w)
+      const st = onStateOf(w)
+      if (sibs.some((x) => x.getObject().asIndirect() !== o.asIndirect() && onStateOf(x) === st)) {
+        let on = ""
+        const used = new Set(sibs.filter((x) => x.getObject().asIndirect() !== o.asIndirect()).map(onStateOf))
+        for (let i = 1; !on; i++) if (!used.has(String(i))) on = String(i)
+        setOnState(doc, w, on)
+      }
+      if (wasOn) setButtonState(doc, group, sibs, onStateOf(w), true)
+    } else {
+      checkName(doc, name, field.asIndirect())
+      field.put("T", doc.newString(name))
+    }
+  }
+  // 标志
+  let ff = num(field.get("Ff"))
+  const flag = (on: boolean | undefined, bit: number) => {
+    if (on === undefined) return
+    ff = on ? ff | bit : ff & ~bit
+  }
+  flag(p.required, FF_REQUIRED)
+  flag(p.readOnly, FF_READONLY)
+  if (kind === "text") flag(p.multiline, FF_MULTILINE)
+  if (kind === "combo") {
+    ff |= FF_COMBO
+    flag(p.editable, FF_EDIT)
+  }
+  if (first || ff !== num(field.get("Ff"))) field.put("Ff", ff)
+  if (p.tooltip !== undefined) {
+    if (p.tooltip.trim()) field.put("TU", doc.newString(p.tooltip.trim()))
+    else if (!field.get("TU").isNull()) field.delete("TU")
+  }
+  if (p.maxLen !== undefined && kind === "text") {
+    if (p.maxLen > 0) field.put("MaxLen", Math.round(p.maxLen))
+    else if (!field.get("MaxLen").isNull()) field.delete("MaxLen")
+  }
+  if (p.fontSize !== undefined && kind !== "checkbox" && kind !== "radio") {
+    const da = parseDA(w, doc)
+    const c = da.color.map(f).join(" ")
+    o.put("DA", doc.newString(`/Helv ${f(p.fontSize)} Tf ${c} rg`))
+    if (field.asIndirect() !== o.asIndirect()) field.put("DA", doc.newString(`/Helv ${f(p.fontSize)} Tf ${c} rg`))
+  }
+  if (p.options !== undefined && (kind === "combo" || kind === "list")) {
+    const opt = doc.newArray()
+    for (const t of p.options) if (t.trim()) opt.push(doc.newString(t.trim()))
+    field.put("Opt", opt)
+  }
+  if (p.onState !== undefined && (kind === "checkbox" || kind === "radio") && p.onState.trim() && p.onState.trim() !== onStateOf(w)) {
+    const on = p.onState.trim()
+    if (on === "Off") throw new Error("选中时的值不能是 Off")
+    if (kind === "radio" && fieldWidgets(doc, w).some((x) => x.getObject().asIndirect() !== o.asIndirect() && onStateOf(x) === on))
+      throw new Error(`这一组里已有选中值为「${on}」的单选按钮`)
+    const wasOn = o.get("AS").isName() && o.get("AS").asName() !== "Off"
+    setOnState(doc, w, on)
+    if (wasOn) setButtonState(doc, field, fieldWidgets(doc, w), on)
+    if (field.get("DV").isName() && field.get("DV").asName() !== "Off" && wasOn) field.put("DV", doc.newName(on))
+  }
+  // 默认值（同时也是当前值）
+  const siblingsAll = fieldWidgets(doc, w)
+  if (kind === "checkbox" || kind === "radio") {
+    if (p.checked !== undefined) {
+      const isOn = o.get("AS").isName() && o.get("AS").asName() !== "Off"
+      if (p.checked) setButtonState(doc, field, siblingsAll, onStateOf(w), true)
+      else if (isOn || first) setButtonState(doc, field, siblingsAll, "Off", true)
+    }
+  } else if (p.value !== undefined || first) {
+    const v = p.value ?? ""
+    if (kind === "text") {
+      if (w.setTextValue(v) === 0) throw new Error("默认值不符合这个文本框的要求")
+    } else if (v || first) {
+      const opts = optionsOf(w)
+      if (v && kind === "list" && !opts.shown.includes(v) && !opts.exports.includes(v)) throw new Error("默认值要是选项里的一项")
+      if (v) w.setChoiceValue(v)
+      else if (!field.get("V").isNull()) field.delete("V")
+    }
+    if (v) field.put("DV", doc.newString(v))
+    else if (!field.get("DV").isNull()) field.delete("DV")
+  }
+  for (const x of siblingsAll) if (x.getObject().asIndirect() === o.asIndirect() || kind !== "radio") refresh(doc, x, shaper)
+  for (const x of siblingsAll) if (kind === "radio" && x.getObject().asIndirect() !== o.asIndirect()) x.update()
+  void page
+}
+
+export function setFieldProps(doc: mupdf.PDFDocument, page: mupdf.PDFPage, id: number, props: FieldProps, shaper: Shaper | null) {
+  const w = findWidget(page, id)
+  const kind = kindOf(w)
+  if (kind === "button" || kind === "signature") {
+    // 按钮、签名域：只能改名称、提示
+    applyProps(doc, page, w, kind, { name: props.name, tooltip: props.tooltip, required: props.required, readOnly: props.readOnly }, null)
+    return
+  }
+  applyProps(doc, page, w, kind, props, shaper)
+}
+
+/** 移动、缩放表单域 */
+export function moveField(doc: mupdf.PDFDocument, page: mupdf.PDFPage, id: number, rect: Rect4, shaper: Shaper | null) {
+  const w = findWidget(page, id)
+  w.setRect(rect as unknown as mupdf.Rect)
+  w.update()
+  const k = kindOf(w)
+  if (shaper && (k === "text" || k === "combo" || k === "list")) writeFieldAP(doc, w, shaper)
+}
+
+/** 删除表单控件（域里没有别的控件时，域也删掉） */
+export function deleteField(doc: mupdf.PDFDocument, page: mupdf.PDFPage, id: number) {
+  const w = findWidget(page, id)
+  const o = w.getObject()
+  const field = fieldDict(w)
+  const wasOn = o.get("AS").isName() && o.get("AS").asName() !== "Off"
+  page.deleteAnnotation(w)
+  if (field.asIndirect() !== o.asIndirect()) {
+    removeFrom(field.get("Kids"), o)
+    if (!field.get("Kids").isArray() || field.get("Kids").length === 0) detachField(doc, field)
+    else if (wasOn) field.put("V", doc.newName("Off"))
+  } else detachField(doc, o)
+}
+
+/** 填写用到的文字（判断要不要自己生成中文外观） */
+export function fieldTexts(doc: mupdf.PDFDocument): string[] {
+  const out: string[] = []
+  for (const { w } of allWidgets(doc)) {
+    const k = kindOf(w)
+    if (k === "text" || k === "combo" || k === "list") {
+      out.push(w.getValue(), textOf(w.getObject().getInheritable("DV")))
+      if (k !== "text") out.push(...optionsOf(w).shown)
+    }
+  }
+  return out
+}
+
+export function widgetTexts(w: mupdf.PDFWidget): string[] {
+  const k = kindOf(w)
+  if (k !== "text" && k !== "combo" && k !== "list") return []
+  return [w.getValue(), ...(k === "text" ? [] : optionsOf(w).shown)]
+}
+
+// ---------------------------------------------------------------------------
+// 重置、导入 / 导出、固化
+
+export type FormValue = string | boolean | null
+export type FormData = Record<string, FormValue>
+
+/** 导出全部表单域的值：文本类为文字，复选框为 true / false，单选框为选中的值（都没选为 null） */
+export function exportForm(doc: mupdf.PDFDocument): FormData {
+  const out: FormData = {}
+  for (const { w } of allWidgets(doc)) {
+    const name = w.getName()
+    const k = kindOf(w)
+    if (!name || k === "button" || k === "signature") continue
+    const as = w.getObject().get("AS")
+    const on = as.isName() && as.asName() !== "Off"
+    if (k === "checkbox") out[name] = out[name] === true || on
+    else if (k === "radio") out[name] = on ? as.asName() : ((out[name] as FormValue) ?? null)
+    else if (!(name in out)) out[name] = w.getValue()
+  }
+  return out
+}
+
+/** 导入表单数据：返回填了的个数、文件里没有的域名、只读或值不合适而没填的域名 */
+export function importForm(doc: mupdf.PDFDocument, data: FormData, shaper: Shaper | null): { done: number; unknown: string[]; skipped: string[] } {
+  const all = allWidgets(doc)
+  const byName = new Map<string, mupdf.PDFWidget[]>()
+  for (const { w } of all) {
+    const k = kindOf(w)
+    if (k === "button" || k === "signature") continue
+    const list = byName.get(w.getName()) ?? []
+    list.push(w)
+    byName.set(w.getName(), list)
+  }
+  let done = 0
+  const unknown: string[] = []
+  const skipped: string[] = []
+  for (const [name, value] of Object.entries(data)) {
+    const ws = byName.get(name)
+    if (!ws) {
+      unknown.push(name)
+      continue
+    }
+    const w = ws[0]
+    const k = kindOf(w)
+    if (w.isReadOnly()) {
+      skipped.push(name)
+      continue
+    }
+    try {
+      if (k === "checkbox" || k === "radio") {
+        let on = "Off"
+        if (k === "checkbox") {
+          const want = typeof value === "string" ? value !== "" && value !== "Off" && value.toLowerCase() !== "false" : !!value
+          on = want ? onStateOf(w) : "Off"
+        } else if (typeof value === "string" && value && value !== "Off") {
+          if (!ws.some((x) => onStateOf(x) === value)) throw new Error()
+          on = value
+        }
+        setButtonState(doc, fieldDict(w), ws, on)
+        for (const x of ws) x.update()
+      } else {
+        if (typeof value !== "string" && value !== null) throw new Error()
+        const v = value ?? ""
+        const ok = k === "text" ? w.setTextValue(v) : w.setChoiceValue(v)
+        if (ok === 0) throw new Error()
+        for (const x of ws) {
+          x.update()
+          if (shaper) writeFieldAP(doc, x, shaper)
+        }
+      }
+      done++
+    } catch {
+      skipped.push(name)
+    }
+  }
+  if (shaper && done) clearNeedAppearances(doc)
+  return { done, unknown, skipped }
+}
+
+/** 重置表单：全部域回到默认值（/DV），没有默认值的清空 */
+export function resetForm(doc: mupdf.PDFDocument, shaper: Shaper | null): number {
+  let n = 0
+  const seen = new Set<number>()
+  for (const { w } of allWidgets(doc)) {
+    const field = fieldDict(w)
+    const k = kindOf(w)
+    if (k === "button" || k === "signature" || seen.has(field.asIndirect())) continue
+    seen.add(field.asIndirect())
+    const ws = fieldWidgets(doc, w)
+    const dv = textOf(w.getObject().getInheritable("DV"))
+    if (k === "checkbox" || k === "radio") {
+      setButtonState(doc, field, ws, dv && dv !== "Off" && ws.some((x) => onStateOf(x) === dv) ? dv : "Off")
+      for (const x of ws) x.update()
+    } else {
+      if (k === "text") w.setTextValue(dv)
+      else if (dv) w.setChoiceValue(dv)
+      else if (!field.get("V").isNull()) field.delete("V")
+      for (const x of ws) {
+        refresh(doc, x, shaper)
+      }
+    }
+    n++
+  }
+  return n
+}
+
+/**
+ * 固化表单：把这些页上表单控件的外观画进页面内容，再删掉控件；表单里没有域了就去掉 /AcroForm。
+ * shaper 不为 null 时，先给有中文的文本类控件重新生成外观（其他软件填的可能缺字）。
+ */
+export function flattenForm(doc: mupdf.PDFDocument, pages: number[], shaper: Shaper | null): { done: number; skipped: number } {
+  let done = 0
+  let skipped = 0
+  for (const i of pages) {
+    const page = doc.loadPage(i)
+    const ws = page.getWidgets()
+    if (!ws.length) continue
+    const visible: mupdf.PDFWidget[] = []
+    for (const w of ws) {
+      if (w.getFlags() & (FLAG_HIDDEN | FLAG_NOVIEW)) continue
+      if (shaper && needsOwnAppearance(widgetTexts(w))) writeFieldAP(doc, w, shaper)
+      visible.push(w)
+    }
+    const r = drawAppearances(doc, page, visible)
+    done += r.gone.length
+    skipped += r.skipped
+    // 隐藏的、没有外观的控件也删掉：固化后不再有表单
+    for (const w of ws) deleteField(doc, page, w.getObject().asIndirect())
+  }
+  const af = doc.getTrailer().get("Root").get("AcroForm")
+  if (af.isDictionary() && (!af.get("Fields").isArray() || af.get("Fields").length === 0)) doc.getTrailer().get("Root").delete("AcroForm")
+  return { done, skipped }
 }

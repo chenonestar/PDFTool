@@ -3,9 +3,10 @@
   import type { Engine } from "./engine"
   import AnnotLayer from "./AnnotLayer.svelte"
   import type { AnnotOps, AnnotSub } from "./annot.svelte"
+  import FormEditLayer from "./FormEditLayer.svelte"
   import FormLayer from "./FormLayer.svelte"
   import ImageLayer from "./ImageLayer.svelte"
-  import type { CharStyle, EditTarget, FormOps, ImageOps, NewBlock, ParaView, Rect4, Selection, Tool } from "./types"
+  import type { CharStyle, EditTarget, FormEditOps, FormOps, ImageOps, NewBlock, ParaView, Rect4, Selection, Tool } from "./types"
 
   interface Props {
     engine: Engine
@@ -32,8 +33,9 @@
     annotOps: AnnotOps
     annotSub: AnnotSub
     formOps?: FormOps | null // 有表单的文件才有
+    formEditOps?: FormEditOps | null
   }
-  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null, annotOps, annotSub, formOps = null }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null, annotOps, annotSub, formOps = null, formEditOps = null }: Props = $props()
 
   let el: HTMLDivElement
   let inner: HTMLDivElement
@@ -71,7 +73,7 @@
     renderedKey = key
     const dpr = window.devicePixelRatio || 1
     engine.render(docId, index, zoom * dpr).then((r) => {
-      if (renderedKey !== key) return
+      if (renderedKey !== key || !canvas) return // 渲染完时页面可能已经移除
       canvas.width = r.width
       canvas.height = r.height
       canvas.getContext("2d")!.putImageData(new ImageData(r.data as Uint8ClampedArray<ArrayBuffer>, r.width, r.height), 0, 0)
@@ -111,7 +113,7 @@
   let pending = false
   let last: [number, number] | null = null
   function down(e: MouseEvent) {
-    if (canEdit || tool === "image" || tool === "annot" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact) || (tool === "crop" && !canCrop)) return
+    if (canEdit || tool === "image" || tool === "annot" || tool === "form" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact) || (tool === "crop" && !canCrop)) return
     if ((e.target as HTMLElement).closest(".editor,.mark")) return
     e.preventDefault()
     if (canAdd) return startBox(e, "add")
@@ -234,6 +236,9 @@
     {/if}
     {#if tool === "select" && formOps && visible}
       <FormLayer {engine} {docId} {index} {bounds} {zoom} {version} ops={formOps} />
+    {/if}
+    {#if tool === "form" && formEditOps && visible}
+      <FormEditLayer {engine} {docId} {index} {bounds} {zoom} {version} ops={formEditOps} {toPage} />
     {/if}
     {#if tool === "annot" && visible}
       <AnnotLayer {engine} {docId} {index} {bounds} {zoom} {version} sub={annotSub} ops={annotOps} {toPage} {onselect} />

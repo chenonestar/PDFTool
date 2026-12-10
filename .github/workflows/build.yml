@@ -43,3 +43,9 @@ jobs:
           name: PDFTool-windows-amd64
           path: build/bin/PDFTool.exe
           retention-days: 30
+      # 手工测试用的样本（表单等）
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDFTool-test-samples
+          path: testdata/manual/
+          retention-days: 30

@@ -14,6 +14,8 @@ interface WailsApp {
   SavePDFDialog(title: string, name: string): Promise<string>
   PickFolderDialog(title: string): Promise<string>
   RevealInFolder(path: string): Promise<void>
+  OpenJSONDialog(title: string): Promise<string>
+  SaveJSONDialog(title: string, name: string): Promise<string>
 }
 interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
@@ -180,6 +182,20 @@ export async function writeNewFile(path: string, bytes: Uint8Array): Promise<str
   const r = await fetch("/api/write?path=" + encodeURIComponent(path), { method: "POST", body: bytes as BodyInit })
   if (!r.ok) throw new Error(`写入失败：${await r.text()}`)
   return (await r.json()).path
+}
+
+/** 选择一个 JSON 文件（导入表单数据） */
+export async function pickJSON(title: string): Promise<string | null> {
+  const w = wails()
+  if (w) return (await w.OpenJSONDialog(title)) || null
+  return prompt(`${title}：输入 JSON 文件完整路径（开发模式）`)
+}
+
+/** JSON 文件的保存位置（导出表单数据） */
+export async function pickJSONSavePath(title: string, defaultName: string): Promise<string | null> {
+  const w = wails()
+  if (w) return (await w.SaveJSONDialog(title, defaultName)) || null
+  return prompt(`${title}：输入完整路径（开发模式）`, defaultName)
 }
 
 /** 选择文件夹 */

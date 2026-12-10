@@ -25,14 +25,15 @@
     setDirty,
     setTitle,
     startupFiles,
-    type Settings,
-  } from "./lib/backend"
+    type Settings, pickJSON, pickJSONSavePath } from "./lib/backend"
   import { createEngine } from "./lib/engine"
   import { browserPrint, parseRange } from "./lib/print"
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
   import AnnotBar from "./lib/AnnotBar.svelte"
+  import FormBar from "./lib/FormBar.svelte"
+  import type { FieldProps, FieldView, FormData } from "./engine/forms.ts"
   import { annotForm, ensureAnnotFont, rememberAnnot, rgbOf, styleOf, type AnnotEdit, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
   import SignPad from "./lib/SignPad.svelte"
   import About from "./lib/About.svelte"
@@ -44,7 +45,7 @@
   import StampForm from "./lib/StampForm.svelte"
   import StampPreview from "./lib/StampPreview.svelte"
   import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./lib/stamp.svelte"
-  import type { EditTarget, Fit, FontChoice, FormOps, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
+  import type { EditTarget, FieldAddKind, Fit, FontChoice, FormEditOps, FormOps, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -443,6 +444,142 @@
     toggle: (page, id) => formAction(page, (t) => engine.toggleField(t.docId, page, id)),
   }
 
+  // ---------- 编辑表单（「表单」工具） ----------
+
+  let formSel: (FieldView & { page: number }) | null = $state(null)
+  let formAdding: FieldAddKind | null = $state(null)
+  let formFlattenAsk: { scope: "page" | "all" } | null = $state(null)
+
+  /** 执行表单编辑操作；成功后重新读取选中的表单域 */
+  async function formEditAction(label: string, page: number, run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean; field?: number | FieldView } | null>, all = false) {
+    const t = tab
+    if (!t || busy) return
+    busy = true
+    try {
+      const h = await run(t)
+      if (!h) return
+      t.hist = { canUndo: h.canUndo, canRedo: h.canRedo, dirty: h.dirty }
+      bump(t, all ? undefined : page)
+      const want = typeof h.field === "number" ? h.field : h.field ? h.field.id : formSel?.page === page ? formSel.id : null
+      if (want !== null && !all) {
+        const v = (await engine.fields(t.docId, page)).find((f) => f.id === want)
+        formSel = v ? { ...v, page } : null
+      } else if (all) formSel = null
+      say(label)
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  const formEditOps: FormEditOps = {
+    get busy() {
+      return busy
+    },
+    get adding() {
+      return formAdding
+    },
+    get selected() {
+      return formSel ? { page: formSel.page, id: formSel.id } : null
+    },
+    select(page, view) {
+      formSel = view ? { ...view, page } : null
+    },
+    add(page, kind, rect) {
+      const props: FieldProps = {}
+      if (kind === "multiline") props.multiline = true
+      // 选中的是单选按钮时，新加的单选按钮放进同一组
+      if (kind === "radio" && formSel?.kind === "radio") props.name = formSel.name
+      const k = kind === "multiline" ? "text" : kind
+      const label = { text: "文本框", multiline: "多行文本框", checkbox: "复选框", radio: "单选按钮", combo: "下拉框", list: "列表框" }[kind]
+      if (k === "combo" || k === "list") props.options = ["选项1", "选项2", "选项3"]
+      formEditAction("已添加" + label, page, (t) => engine.addField(t.docId, page, k, rect, props))
+    },
+    move(page, id, rect) {
+      formEditAction("已移动表单域", page, (t) => engine.moveField(t.docId, page, id, rect))
+    },
+    remove(page, id) {
+      formSel = null
+      formEditAction("已删除表单域", page, (t) => engine.deleteField(t.docId, page, id))
+    },
+  }
+
+  function setFieldProps(p: FieldProps) {
+    const sel = formSel
+    if (!sel) return
+    formEditAction("已修改表单域", sel.page, (t) => engine.setFieldProps(t.docId, sel.page, sel.id, p))
+  }
+
+  async function exportFormData() {
+    const t = tab
+    if (!t) return
+    try {
+      const fields = await engine.exportForm(t.docId)
+      const base = t.name.replace(/\.pdf$/i, "")
+      const p = await pickJSONSavePath("导出表单数据", `${base}-表单数据.json`)
+      if (!p) return
+      const json = JSON.stringify({ 说明: "PDFTool 表单数据", 文件: t.name, 导出时间: new Date().toLocaleString("zh-CN"), fields }, null, 2)
+      await saveFile(p, new TextEncoder().encode(json))
+      say(`已导出 ${Object.keys(fields).length} 个表单域的数据到 ${fileName(p)}`)
+    } catch (e) {
+      say("", "导出失败：" + (e as Error).message)
+    }
+  }
+
+  async function importFormData() {
+    const t = tab
+    if (!t || busy) return
+    const p = await pickJSON("导入表单数据")
+    if (!p) return
+    let data: FormData
+    try {
+      const obj = JSON.parse(new TextDecoder().decode(await readFile(p)))
+      // 支持本程序导出的格式（数据在 fields 里），也支持直接是“名称: 值”的对象
+      data = obj && typeof obj === "object" && obj.fields && typeof obj.fields === "object" ? obj.fields : obj
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("格式不对")
+    } catch (e) {
+      say("", "读取 JSON 失败：" + (e as Error).message)
+      return
+    }
+    let msg = ""
+    await formEditAction(
+      "",
+      0,
+      async (t) => {
+        const r = await engine.importForm(t.docId, data)
+        msg = `已导入 ${r.done} 个表单域的数据` + (r.unknown.length ? `；文档里没有：${r.unknown.slice(0, 5).join("、")}${r.unknown.length > 5 ? " 等" : ""}` : "") + (r.skipped.length ? `；没填（只读或值不对）：${r.skipped.slice(0, 5).join("、")}` : "")
+        return r
+      },
+      true,
+    )
+    if (msg) say(msg)
+  }
+
+  function resetFormData() {
+    formEditAction("已重置表单（回到默认值）", 0, (t) => engine.resetForm(t.docId), true)
+  }
+
+  async function doFlattenForm() {
+    const ask = formFlattenAsk
+    const t = tab
+    if (!ask || !t) return
+    formFlattenAsk = null
+    const pages = ask.scope === "all" ? t.bounds.map((_, i) => i) : [t.page]
+    let msg = ""
+    await formEditAction(
+      "",
+      0,
+      async (t) => {
+        const r = await engine.flattenForm(t.docId, pages)
+        msg = `已固化 ${r.done} 个表单域${r.skipped ? `（${r.skipped} 个没有外观，已删除）` : ""}`
+        return r
+      },
+      true,
+    )
+    if (msg) say(msg)
+  }
+
   // ---------- 批注 ----------
 
   let annotSel: (AnnotView & { page: number }) | null = $state(null)
@@ -803,10 +940,12 @@
     imageSel = null
     annotSel = null
     annotEdit = null
+    formSel = null
+    formAdding = null
     editing = null
     selection = null
     fitAsk = null
-    if (tab?.rotate && t !== "select" && t !== "annot") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
+    if (tab?.rotate && t !== "select" && t !== "annot" && t !== "form") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
   }
 
   async function history(kind: "undo" | "redo") {
@@ -1206,6 +1345,10 @@
       if (e.key === "Escape") flattenAsk = null
       return
     }
+    if (formFlattenAsk) {
+      if (e.key === "Escape") formFlattenAsk = null
+      return
+    }
     const target = e.target as HTMLElement
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
@@ -1250,10 +1393,14 @@
       imageOps.remove(imageSel.page, imageSel.id)
     } else if ((k === "delete" || k === "backspace") && annotSel && tool === "annot") {
       deleteAnnot()
+    } else if ((k === "delete" || k === "backspace") && formSel && tool === "form") {
+      formEditOps.remove(formSel.page, formSel.id)
     } else if (k === "escape") {
       if (selection) selection = null
       else if (imageSel) imageSel = null
       else if (annotSel) annotSel = null
+      else if (formAdding) formAdding = null
+      else if (formSel) formSel = null
       else return
     } else return
     e.preventDefault()
@@ -1449,6 +1596,7 @@
       <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
       <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
       <button class:on={tool === "annot"} onclick={() => setTool("annot")} title="批注：高亮、下划线、删除线、波浪线，矩形、椭圆、直线、箭头、画笔" data-testid="tool-annot">批注</button>
+      <button class:on={tool === "form"} onclick={() => setTool("form")} title="表单：添加文本框、复选框、单选按钮、下拉框等表单域；导入 / 导出数据、重置、固化" data-testid="tool-form">表单</button>
       <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
@@ -1519,6 +1667,7 @@
             {annotOps}
             annotSub={annotForm.sub}
             formOps={formTotal ? formOps : null}
+            {formEditOps}
           />
         {/key}
         {#if tool === "select" && formTotal}
@@ -1548,6 +1697,24 @@
             <button onclick={() => (cropDraft = null)} disabled={!cropDraft}>清除框</button>
             <button class="primary" onclick={() => applyCrop(true)} disabled={busy || !cropDraft} data-testid="crop-apply">裁剪</button>
           </div>
+        {/if}
+        {#if tool === "form"}
+          <FormBar
+            selected={formSel}
+            adding={formAdding}
+            {busy}
+            count={formTotal}
+            onadding={(k) => {
+              formAdding = k
+              if (k) formSel = formSel?.kind === "radio" && k === "radio" ? formSel : null
+            }}
+            onprops={setFieldProps}
+            ondelete={() => formSel && formEditOps.remove(formSel.page, formSel.id)}
+            onimport={importFormData}
+            onexport={exportFormData}
+            onreset={resetFormData}
+            onflatten={() => (formFlattenAsk = { scope: "all" })}
+          />
         {/if}
         {#if tool === "annot"}
           <AnnotBar
@@ -1705,6 +1872,23 @@
       <div class="row">
         <button class="ghost" onclick={() => (flattenAsk = null)} data-testid="flatten-cancel">取消</button>
         <button class="primary" onclick={doFlatten} data-testid="flatten-ok">固化</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if formFlattenAsk && tab}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="fflat-title" data-testid="form-flatten-dialog">
+      <h3 id="fflat-title">固化表单</h3>
+      <p>固化后，表单域连同填写的内容合并进页面，看起来和原来一样，但<b>不能再填写或修改</b>（可以撤销）。建议先保存一份可以填写的原文件。</p>
+      <div class="opts">
+        <label><input type="radio" bind:group={formFlattenAsk.scope} value="page" data-testid="form-flatten-page" />当前页（第 {tab.page + 1} 页）的表单域</label>
+        <label><input type="radio" bind:group={formFlattenAsk.scope} value="all" data-testid="form-flatten-all" />全部页面的表单域</label>
+      </div>
+      <div class="row">
+        <button class="ghost" onclick={() => (formFlattenAsk = null)} data-testid="form-flatten-cancel">取消</button>
+        <button class="primary" onclick={doFlattenForm} data-testid="form-flatten-ok">固化</button>
       </div>
     </div>
   </div>

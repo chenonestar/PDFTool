@@ -1007,5 +1007,160 @@ console.log("== 表单：填写")
   check(n.formCounts().length === 0, "没有表单的文件")
 }
 
+console.log("== 表单：创建、修改、删除")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  d.ready()
+  const fv = (id: number, page = 0) => d.fields(page).find((f) => f.id === id)!
+  const apText = (doc: mupdf.PDFDocument, id: number, page = 0) =>
+    doc.loadPage(page).getWidgets().find((x) => x.getObject().asIndirect() === id)!.toDisplayList().toStructuredText("").asText().replace(/\s+/g, "")
+  const near = (a: number[], b: number[], tol = 0.6) => a.every((v, i) => Math.abs(v - b[i]) <= tol)
+  const t = await d.addField(0, "text", [100, 100, 250, 120], { name: "姓名", value: "张三" })
+  check(fv(t).kind === "text" && fv(t).name === "姓名" && fv(t).value === "张三" && fv(t).defaultValue === "张三", "添加文本框：名称、默认值")
+  check(near(fv(t).rect, [100, 100, 250, 120]), "文本框位置")
+  check(apText(d.doc, t) === "张三", "文本框默认值是中文，外观不缺字")
+  check(d.formCounts()[0] === 1, "没有表单的文件加了表单域")
+  const c = await d.addField(0, "checkbox", [100, 140, 114, 154], { checked: true })
+  check(fv(c).kind === "checkbox" && fv(c).name === "复选1" && fv(c).checked && fv(c).onState === "Yes", "添加复选框：自动命名，默认选中")
+  const r1 = await d.addField(0, "radio", [300, 140, 314, 154], { name: "性别", onState: "男" })
+  const r2 = await d.addField(0, "radio", [340, 140, 354, 154], { name: "性别", onState: "女", checked: true })
+  check(fv(r1).name === "性别" && fv(r2).name === "性别" && !fv(r1).checked && fv(r2).checked && fv(r1).onState === "男", "添加单选按钮：同组名为一组，默认选第二个")
+  const r3 = await d.addField(0, "radio", [380, 140, 394, 154])
+  check(fv(r3).name === "单选组1" && fv(r3).onState === "1", "不给组名：新的一组")
+  const k = await d.addField(0, "combo", [100, 170, 250, 190], { options: ["研发部", "销售部"], value: "销售部" })
+  check(fv(k).kind === "combo" && fv(k).options.join("|") === "研发部|销售部" && fv(k).value === "销售部", "添加下拉框：选项、默认值")
+  check(apText(d.doc, k) === "销售部", "下拉框中文外观不缺字")
+  const l = await d.addField(0, "list", [100, 200, 250, 250], { options: ["A", "B", "C"], value: "B" })
+  check(fv(l).kind === "list" && fv(l).value === "B", "添加列表框")
+  let err = ""
+  try {
+    await d.addField(0, "text", [100, 260, 250, 280], { name: "姓名" })
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(err.includes("已有名为「姓名」"), "名称重复时报错")
+  err = ""
+  try {
+    await d.addField(0, "radio", [100, 260, 114, 274], { name: "姓名" })
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(err.includes("已有名为「姓名」"), "单选组名和文本框重名时报错")
+  check(d.fields(0).length === 7, "共 7 个控件")
+
+  // 修改属性
+  await d.setFieldProps(0, t, { name: "名字", required: true, multiline: true, tooltip: "填写真实姓名", fontSize: 10 })
+  check(fv(t).name === "名字" && fv(t).required && fv(t).multiline && fv(t).tooltip === "填写真实姓名" && fv(t).fontSize === 10, "改名称、必填、多行、提示、字号")
+  await d.setFieldProps(0, t, { value: "张三丰" })
+  check(fv(t).value === "张三丰" && fv(t).defaultValue === "张三丰" && apText(d.doc, t) === "张三丰", "改默认值")
+  await d.setFieldProps(0, r3, { name: "性别" })
+  const g = d.fields(0).filter((f) => f.name === "性别")
+  check(g.length === 3 && new Set(g.map((x) => x.onState)).size === 3, `单选按钮改组名：加入“性别”组，选中值不重复（${g.map((x) => x.onState).join(",")}）`)
+  await d.setFieldProps(0, r1, { checked: true })
+  check(fv(r1).checked && !fv(r2).checked, "设为默认选中：同组其他的取消")
+  await d.setFieldProps(0, c, { checked: false, onState: "同意" })
+  check(!fv(c).checked && fv(c).onState === "同意", "复选框：取消默认选中、改选中值")
+  await d.setFieldProps(0, k, { options: ["研发部", "销售部", "行政部"], editable: true })
+  check(fv(k).options.length === 3 && fv(k).editable, "下拉框：改选项、可输入")
+  await d.setFieldProps(0, t, { readOnly: true })
+  check(fv(t).readOnly, "设为只读")
+  await d.setFieldProps(0, t, { readOnly: false })
+
+  // 移动、删除
+  await d.moveField(0, t, [120, 300, 320, 340])
+  check(near(fv(t).rect, [120, 300, 320, 340]) && apText(d.doc, t) === "张三丰", "移动、缩放文本框，中文外观还在")
+  d.deleteField(0, r3)
+  check(d.fields(0).filter((f) => f.name === "性别").length === 2, "删除一个单选按钮")
+  d.deleteField(0, l)
+  check(!d.fields(0).some((f) => f.kind === "list"), "删除列表框")
+  const fieldsArr = d.doc.getTrailer().get("Root").get("AcroForm").get("Fields")
+  check(fieldsArr.length === 4, `表单的域列表跟着更新（${fieldsArr.length}）`)
+  d.undo()
+  check(d.fields(0).some((f) => f.kind === "list"), "撤销删除")
+  d.redo()
+
+  // 旋转的页面
+  const rd = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  rd.doc.loadPage(0).getObject().put("Rotate", 90)
+  rd.ready()
+  const rt = await rd.addField(0, "text", [100, 100, 300, 125], { value: "旋转页中文" })
+  const sj = JSON.parse(rd.doc.loadPage(0).getWidgets()[0].toDisplayList().toStructuredText("").asJSON())
+  const l0 = sj.blocks.flatMap((b: { lines: { text: string; bbox: { w: number; h: number } }[] }) => b.lines)[0]
+  check(l0?.text === "旋转页中文" && l0.bbox.w > l0.bbox.h, "旋转的页面：文字横排、不缺字")
+  check(near(rd.fields(0).find((f) => f.id === rt)!.rect, [100, 100, 300, 125]), "旋转的页面：位置对")
+  fs.writeFileSync(path.join(OUT, "表单-旋转页.png"), rd.renderImage(0, 1))
+
+  png(d, 0, "表单-创建.png")
+  // 保存后重新打开
+  const sd = new EditorDoc(d.save(), fonts)
+  sd.ready()
+  const sf = sd.fields(0)
+  check(sf.length === 5 && sf.find((f) => f.name === "名字")?.value === "张三丰" && sf.find((f) => f.name === "性别" && f.checked)?.onState === "男", "保存后：表单域和值都在")
+  check(apText(sd.doc, sf.find((f) => f.name === "名字")!.id) === "张三丰", "保存后：中文外观还在")
+}
+
+console.log("== 表单：重置、导入导出、固化")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "05-表单.pdf"), fonts)
+  d.ready()
+  const by = (n: string, k = 0) => d.fields(0).filter((f) => f.name === n)[k]
+  const ex0 = d.exportForm()
+  check(JSON.stringify(ex0) === JSON.stringify({ name: "", dept: "R&D", gender: "m", agree: false, memo: "" }), `导出：${JSON.stringify(ex0)}`)
+  await d.setFieldValue(0, by("name").id, "张三")
+  d.toggleField(0, by("agree").id)
+  d.toggleField(0, by("gender", 1).id)
+  const ex = d.exportForm()
+  check(ex.name === "张三" && ex.agree === true && ex.gender !== "m" && typeof ex.gender === "string", "导出填写后的值")
+  const fem = ex.gender as string
+  const n = await d.resetForm()
+  check(n === 5, `重置 ${n} 个域`)
+  // 示例文件里“性别”没有默认值（/DV），重置后都不选
+  check(by("name").value === "" && !by("agree").checked && !by("gender", 0).checked && !by("gender", 1).checked && by("dept").value === "R&D", "重置后回到默认值")
+  d.undo()
+  check(by("name").value === "张三" && by("agree").checked, "撤销重置")
+  const r = await d.importForm({ name: "王五", agree: false, gender: fem, memo: "导入的备注\n第二行", 不存在: "x", dept: "Sales" })
+  check(r.done === 5 && r.unknown.join() === "不存在" && r.skipped.length === 0, `导入：填了 ${r.done} 个，未知 ${r.unknown.join()}`)
+  check(by("name").value === "王五" && !by("agree").checked && by("gender", 1).checked && by("dept").value === "Sales" && by("memo").value === "导入的备注\n第二行", "导入后的值")
+  const wt = d.doc.loadPage(0).getWidgets().find((x) => x.getName() === "name")!.toDisplayList().toStructuredText("").asText().trim()
+  check(wt === "王五", "导入的中文外观不缺字")
+  const bad = await d.importForm({ gender: "不存在的值", name: "赵六" })
+  check(bad.done === 1 && bad.skipped.join() === "gender", "导入：单选值不对的跳过")
+  let err = ""
+  try {
+    await d.importForm({ 没有: "x" })
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(err.includes("对不上"), "导入：名称都对不上时报错")
+
+  // 给手工测试用的示例数据
+  {
+    const e = new EditorDoc(fs.readFileSync(S + "05-表单.pdf"), fonts)
+    e.ready()
+    const sample = JSON.parse(fs.readFileSync("../testdata/manual/05-表单数据示例.json", "utf8")).fields
+    const sr = await e.importForm(sample)
+    const v = e.exportForm()
+    check(sr.done === 5 && sr.unknown.join() === "不存在的域" && v.gender === "f" && v.agree === true && v.name === "李小明", "示例数据文件可以导入")
+  }
+
+  // 固化
+  const pix = (doc: mupdf.PDFDocument) => doc.loadPage(0).toPixmap(mupdf.Matrix.scale(1.5, 1.5), mupdf.ColorSpace.DeviceRGB, false, true).getPixels().slice()
+  const before = pix(d.doc)
+  const fr = await d.flattenForm([0])
+  const after = pix(d.doc)
+  let diffN = 0
+  for (let i = 0; i < before.length; i += 3) if (Math.abs(before[i] - after[i]) + Math.abs(before[i + 1] - after[i + 1]) + Math.abs(before[i + 2] - after[i + 2]) > 60) diffN++
+  check(fr.done === 6 && d.fields(0).length === 0, `固化 ${fr.done} 个控件，页面上没有表单了`)
+  check(diffN / (before.length / 3) < 0.002, `固化后看起来一样（差异 ${((diffN / (before.length / 3)) * 100).toFixed(3)}%）`)
+  check(d.doc.getTrailer().get("Root").get("AcroForm").isNull() && d.formCounts().length === 0, "没有表单域了：去掉 AcroForm")
+  check(pageText(d, 0).includes("赵六"), "填的字成了页面内容")
+  d.undo()
+  check(d.fields(0).length === 6 && by("name").value === "赵六", "撤销固化")
+  d.redo()
+  const sd = new EditorDoc(d.save(), fonts)
+  sd.ready()
+  check(sd.fields(0).length === 0 && pageText(sd, 0).includes("赵六"), "保存后：没有表单，字在页面里")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

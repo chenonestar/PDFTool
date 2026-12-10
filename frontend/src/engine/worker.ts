@@ -6,6 +6,7 @@ import type { HeaderFooterSpec, WatermarkSpec } from "./stamp.ts"
 import type { AnnotStyle, MarkupKind, Point, ShapeGeom, ShapeKind } from "./annots.ts"
 import type { TextBoxSpec } from "./textbox.ts"
 import type { PlaceKind, Placement, StampSpec } from "./placed.ts"
+import type { FieldProps, FormData, NewFieldKind } from "./forms.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -124,6 +125,44 @@ const methods = {
     const d = get(id)
     d.toggleField(page, field)
     return state(d)
+  },
+  async addField(id: number, page: number, kind: NewFieldKind, rect: Rect4, props: FieldProps = {}) {
+    const d = get(id)
+    const field = await d.addField(page, kind, rect, props)
+    return { field, ...state(d) }
+  },
+  async setFieldProps(id: number, page: number, field: number, props: FieldProps) {
+    const d = get(id)
+    const view = await d.setFieldProps(page, field, props)
+    return { field: view, ...state(d) }
+  },
+  async moveField(id: number, page: number, field: number, rect: Rect4) {
+    const d = get(id)
+    await d.moveField(page, field, rect)
+    return state(d)
+  },
+  deleteField(id: number, page: number, field: number) {
+    const d = get(id)
+    d.deleteField(page, field)
+    return state(d)
+  },
+  exportForm(id: number) {
+    return get(id).exportForm()
+  },
+  async importForm(id: number, data: FormData) {
+    const d = get(id)
+    const r = await d.importForm(data)
+    return { ...r, ...state(d) }
+  },
+  async resetForm(id: number) {
+    const d = get(id)
+    const n = await d.resetForm()
+    return { count: n, ...state(d) }
+  },
+  async flattenForm(id: number, pages: number[]) {
+    const d = get(id)
+    const r = await d.flattenForm(pages)
+    return { ...r, ...state(d) }
   },
   annots(id: number, page: number) {
     return get(id).annots(page)

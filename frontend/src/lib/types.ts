@@ -34,7 +34,7 @@ export interface FontChoice {
   cjk: boolean
 }
 
-export type Tool = "select" | "edit" | "add" | "image" | "redact" | "crop" | "annot"
+export type Tool = "select" | "edit" | "add" | "image" | "redact" | "crop" | "annot" | "form"
 
 export interface ImageView {
   id: number
@@ -121,4 +121,18 @@ export interface FormOps {
   highlight: boolean // 高亮显示表单域
   setValue(page: number, id: number, value: string): Promise<void>
   toggle(page: number, id: number): Promise<void>
+}
+
+/** 添加表单域时选的类型（多行文本是文本框的一种） */
+export type FieldAddKind = "text" | "multiline" | "checkbox" | "radio" | "combo" | "list"
+
+/** 编辑表单（「表单」工具）的操作（由 App 实现，经 Viewer、Page 传给表单编辑层） */
+export interface FormEditOps {
+  busy: boolean
+  adding: FieldAddKind | null // 正在添加的类型；null 为选择
+  selected: { page: number; id: number } | null
+  select(page: number, view: import("../engine/forms.ts").FieldView | null): void
+  add(page: number, kind: FieldAddKind, rect: Rect4): void
+  move(page: number, id: number, rect: Rect4): void
+  remove(page: number, id: number): void
 }

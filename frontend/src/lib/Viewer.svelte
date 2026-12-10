@@ -4,7 +4,7 @@
   import type { Engine } from "./engine"
   import Page from "./Page.svelte"
   import ParaEditor from "./ParaEditor.svelte"
-  import type { EditTarget, FontChoice, FormOps, ImageOps, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./types"
+  import type { EditTarget, FontChoice, FormEditOps, FormOps, ImageOps, NewBlock, Rect4, RichChar, Selection, Tab, Tool } from "./types"
 
   interface Props {
     engine: Engine
@@ -27,8 +27,9 @@
     annotOps: AnnotOps
     annotSub: AnnotSub
     formOps?: FormOps | null
+    formEditOps?: FormEditOps | null
   }
-  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop, annotOps, annotSub, formOps = null }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop, annotOps, annotSub, formOps = null, formEditOps = null }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -166,6 +167,7 @@
           {annotOps}
           {annotSub}
           {formOps}
+          {formEditOps}
         />
         {#if editing && editing.page === i && tab.rotate === 0}
           <div class="overlay" style="width:{(tab.bounds[i][2] - tab.bounds[i][0]) * tab.zoom}px">
