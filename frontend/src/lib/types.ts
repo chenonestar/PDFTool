@@ -114,3 +114,11 @@ export interface PageOps {
   /** 用编辑后的书签列表重写书签目录；成功返回 true */
   setOutline(items: OutlineEntry[], label: string): Promise<boolean>
 }
+
+/** 填写表单的操作（由 App 实现，经 Viewer、Page 传给表单层） */
+export interface FormOps {
+  busy: boolean
+  highlight: boolean // 高亮显示表单域
+  setValue(page: number, id: number, value: string): Promise<void>
+  toggle(page: number, id: number): Promise<void>
+}

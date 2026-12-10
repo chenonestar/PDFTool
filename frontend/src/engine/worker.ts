@@ -109,6 +109,22 @@ const methods = {
   exportImage(id: number, page: number, imageId: number) {
     return { bytes: get(id).exportImage(page, imageId) }
   },
+  fields(id: number, page: number) {
+    return get(id).fields(page)
+  },
+  formCounts(id: number) {
+    return get(id).formCounts()
+  },
+  async setFieldValue(id: number, page: number, field: number, value: string) {
+    const d = get(id)
+    const view = await d.setFieldValue(page, field, value)
+    return { field: view, ...state(d) }
+  },
+  toggleField(id: number, page: number, field: number) {
+    const d = get(id)
+    d.toggleField(page, field)
+    return state(d)
+  },
   annots(id: number, page: number) {
     return get(id).annots(page)
   },

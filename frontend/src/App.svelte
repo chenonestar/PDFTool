@@ -44,7 +44,7 @@
   import StampForm from "./lib/StampForm.svelte"
   import StampPreview from "./lib/StampPreview.svelte"
   import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./lib/stamp.svelte"
-  import type { EditTarget, Fit, FontChoice, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
+  import type { EditTarget, Fit, FontChoice, FormOps, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -385,6 +385,62 @@
         say("", "导出失败：" + (e as Error).message)
       }
     },
+  }
+
+  // ---------- 表单 ----------
+
+  let formTotal = $state(0) // 当前文档的表单域个数
+  let formHighlight = $state(true)
+  try {
+    formHighlight = localStorage.getItem("pdftool.formHighlight") !== "0"
+  } catch {
+    // 读不到设置时用默认值
+  }
+  $effect(() => {
+    try {
+      localStorage.setItem("pdftool.formHighlight", formHighlight ? "1" : "0")
+    } catch {
+      // 存不了也不影响使用
+    }
+  })
+  $effect(() => {
+    const t = tab
+    if (!t) return
+    const key = t.versions.reduce((a, b) => a + b, 0) // 表单域可能增删（页面变化时重新数）
+    void key
+    engine
+      .formCounts(t.docId)
+      .then((c) => {
+        if (tab === t) formTotal = c.reduce((a, b) => a + b, 0)
+      })
+      .catch(() => (formTotal = 0))
+  })
+
+  async function formAction(page: number, run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean }>) {
+    const t = tab
+    if (!t || busy) return
+    busy = true
+    try {
+      const h = await run(t)
+      t.hist = { canUndo: h.canUndo, canRedo: h.canRedo, dirty: h.dirty }
+      bump(t, page)
+      say("已填写表单")
+    } catch (e) {
+      say("", (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
+  const formOps: FormOps = {
+    get busy() {
+      return busy
+    },
+    get highlight() {
+      return formHighlight
+    },
+    setValue: (page, id, value) => formAction(page, (t) => engine.setFieldValue(t.docId, page, id, value)),
+    toggle: (page, id) => formAction(page, (t) => engine.toggleField(t.docId, page, id)),
   }
 
   // ---------- 批注 ----------
@@ -1462,8 +1518,15 @@
             onselect={(s) => (selection = s)}
             {annotOps}
             annotSub={annotForm.sub}
+            formOps={formTotal ? formOps : null}
           />
         {/key}
+        {#if tool === "select" && formTotal}
+          <div class="formbar" data-testid="form-bar" title="点击表单域即可填写；Tab 跳到下一项，Esc 取消">
+            <span>表单 {formTotal} 项</span>
+            <label><input type="checkbox" bind:checked={formHighlight} data-testid="form-highlight" />高亮</label>
+          </div>
+        {/if}
         {#if tool === "crop" && tab}
           <div class="redact-bar cropbar" data-testid="crop-bar">
             {#if cropDraft}
@@ -2051,6 +2114,28 @@
   .keys {
     font-size: 12px;
     margin-top: 22px;
+  }
+  .formbar {
+    position: absolute;
+    top: 8px;
+    right: 22px;
+    z-index: 21;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 3px 10px;
+    background: var(--bg);
+    border: 1px solid rgba(31, 111, 235, 0.35);
+    border-radius: 12px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+    font-size: 12px;
+    color: #1f4fa0;
+  }
+  .formbar label {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
   }
   .redact-bar {
     position: absolute;

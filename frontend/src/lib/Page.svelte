@@ -3,8 +3,9 @@
   import type { Engine } from "./engine"
   import AnnotLayer from "./AnnotLayer.svelte"
   import type { AnnotOps, AnnotSub } from "./annot.svelte"
+  import FormLayer from "./FormLayer.svelte"
   import ImageLayer from "./ImageLayer.svelte"
-  import type { CharStyle, EditTarget, ImageOps, NewBlock, ParaView, Rect4, Selection, Tool } from "./types"
+  import type { CharStyle, EditTarget, FormOps, ImageOps, NewBlock, ParaView, Rect4, Selection, Tool } from "./types"
 
   interface Props {
     engine: Engine
@@ -30,8 +31,9 @@
     root?: HTMLElement | null // 懒加载用的滚动容器
     annotOps: AnnotOps
     annotSub: AnnotSub
+    formOps?: FormOps | null // 有表单的文件才有
   }
-  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null, annotOps, annotSub }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null, annotOps, annotSub, formOps = null }: Props = $props()
 
   let el: HTMLDivElement
   let inner: HTMLDivElement
@@ -229,6 +231,9 @@
         onexport={(id) => imageOps.exportImage(index, id)}
         ondelete={(id) => imageOps.remove(index, id)}
       />
+    {/if}
+    {#if tool === "select" && formOps && visible}
+      <FormLayer {engine} {docId} {index} {bounds} {zoom} {version} ops={formOps} />
     {/if}
     {#if tool === "annot" && visible}
       <AnnotLayer {engine} {docId} {index} {bounds} {zoom} {version} sub={annotSub} ops={annotOps} {toPage} {onselect} />

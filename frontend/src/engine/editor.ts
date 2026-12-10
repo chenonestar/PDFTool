@@ -28,6 +28,7 @@ import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type Plac
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
+import { fieldList, findWidget, needsOwnAppearance, setFieldValue, toggleField, widgetList, type FieldView } from "./forms.ts"
 import { makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
@@ -1584,6 +1585,45 @@ export class EditorDoc {
       if (!done) throw new Error(skipped ? "这些批注没有外观，无法固化" : "没有可以固化的批注")
       return { done, skipped }
     })
+  }
+
+  // ---- 表单（填写记入撤销记录） ----
+
+  /** 一页上的表单域 */
+  fields(i: number): FieldView[] {
+    return fieldList(this.doc.loadPage(i), this.doc)
+  }
+
+  /** 每页表单域的个数（没有表单时为空数组） */
+  formCounts(): number[] {
+    const af = this.doc.getTrailer().get("Root").get("AcroForm")
+    if (!af.isDictionary() || !af.get("Fields").isArray() || af.get("Fields").length === 0) return []
+    const out: number[] = []
+    for (let i = 0; i < this.pageCount; i++) out.push(widgetList(this.doc.loadPage(i)).length)
+    return out.some((n) => n) ? out : []
+  }
+
+  /** 表单外观用的字体：优先无衬线（微软雅黑、黑体） */
+  private formFontId(): string {
+    return this.fonts.fallbackChain({ font: "Microsoft YaHei", serif: false } as CharStyle)[0]?.id ?? ""
+  }
+
+  /** 填写文本框、下拉框、列表框（列表框多选时用换行分隔） */
+  async setFieldValue(i: number, id: number, value: string): Promise<FieldView> {
+    const w = findWidget(this.doc.loadPage(i), id)
+    const kind = w.getFieldType()
+    const texts = [value]
+    if (kind === "listbox" || kind === "combobox") texts.push(...fieldList(this.doc.loadPage(i), this.doc).find((f) => f.id === id)!.options)
+    const shaper = needsOwnAppearance(texts) ? await makeShaper(this.fonts, this.formFontId(), texts) : null
+    return this.annotOp(i, "填写表单", (p) => {
+      setFieldValue(this.doc, p, id, value, shaper)
+      return fieldList(p, this.doc).find((f) => f.id === id)!
+    })
+  }
+
+  /** 勾选 / 取消复选框，选中单选框 */
+  toggleField(i: number, id: number) {
+    this.annotOp(i, "填写表单", (p) => toggleField(p, id))
   }
 
   deleteAnnots(i: number, ids: number[]) {

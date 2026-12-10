@@ -914,5 +914,98 @@ console.log("== 批注：列表、固化")
   check(red.allAnnots().length === 0, "固化后批注列表为空")
 }
 
+console.log("== 表单：填写")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "05-表单.pdf"), fonts)
+  d.ready()
+  // 测试用：直接改文件（要在一次操作里）
+  const tweak = (doc: mupdf.PDFDocument, fn: () => void) => {
+    doc.beginOperation("测试")
+    fn()
+    doc.endOperation()
+  }
+  // 模拟要求阅读器重新生成外观的文件
+  tweak(d.doc, () => d.doc.getTrailer().get("Root").get("AcroForm").put("NeedAppearances", true))
+  const counts = d.formCounts()
+  check(counts.length === d.pageCount && counts[0] === 6, `每页表单域个数（${counts.join(",")}）`)
+  const fs0 = d.fields(0)
+  const by = (name: string, k = 0) => fs0.filter((f) => f.name === name)[k]
+  check(by("name").kind === "text" && by("dept").kind === "combo" && by("gender").kind === "radio" && by("agree").kind === "checkbox", "表单域类型")
+  check(by("memo").multiline && by("dept").options.join("|") === "R&D|Sales|Admin" && by("dept").value === "R&D", "多行、下拉选项、当前值")
+  check(by("gender", 0).checked && !by("gender", 1).checked && !by("agree").checked, "单选、复选的初始状态")
+  const apText = (doc: mupdf.PDFDocument, id: number, page = 0) => {
+    const w = doc.loadPage(page).getWidgets().find((x) => x.getObject().asIndirect() === id)!
+    return w.toDisplayList().toStructuredText("").asText().replace(/\s+/g, "")
+  }
+
+  const v1 = await d.setFieldValue(0, by("name").id, "张三 Zhang 测试")
+  check(v1.value === "张三 Zhang 测试", "文本框填入中文")
+  check(apText(d.doc, by("name").id) === "张三Zhang测试", `文本框外观里的字不缺（${apText(d.doc, by("name").id)}）`)
+  check(d.doc.getTrailer().get("Root").get("AcroForm").get("NeedAppearances").isNull(), "写了自己的外观后去掉 NeedAppearances")
+  const memo = "备注：第一行很长很长的中文内容，用来测试自动换行是否正确，English words mixed in.\n第二行"
+  await d.setFieldValue(0, by("memo").id, memo)
+  const mt = apText(d.doc, by("memo").id)
+  check(mt === memo.replace(/\s+/g, ""), `多行文本框换行且不缺字（${mt}）`)
+  const ml = d.doc.loadPage(0).getWidgets().find((x) => x.getObject().asIndirect() === by("memo").id)!.toDisplayList().toStructuredText("").asText().trim().split("\n").length
+  check(ml >= 3, `多行文本框分成了 ${ml} 行`)
+  await d.setFieldValue(0, by("dept").id, "Sales")
+  check(d.fields(0).find((f) => f.name === "dept")!.value === "Sales" && apText(d.doc, by("dept").id) === "Sales", "下拉框选择")
+  d.toggleField(0, by("gender", 1).id)
+  let g = d.fields(0).filter((f) => f.name === "gender")
+  check(!g[0].checked && g[1].checked, "单选框：选第二个，第一个取消")
+  d.toggleField(0, by("agree").id)
+  check(d.fields(0).find((f) => f.name === "agree")!.checked, "复选框勾选")
+  d.undo()
+  check(!d.fields(0).find((f) => f.name === "agree")!.checked, "撤销勾选")
+  d.redo()
+  check(d.fields(0).find((f) => f.name === "agree")!.checked, "重做勾选")
+  let err = ""
+  try {
+    await d.setFieldValue(0, by("agree").id, "x")
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(err.includes("不能输入文字"), "复选框不能填文字")
+  // 只读
+  tweak(d.doc, () => d.doc.loadPage(0).getWidgets().find((x) => x.getName() === "name")!.getObject().put("Ff", 1))
+  err = ""
+  try {
+    await d.setFieldValue(0, by("name").id, "李四")
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(err.includes("只读") && d.fields(0).find((f) => f.name === "name")!.readOnly, "只读的文本框不能填")
+  tweak(d.doc, () => d.doc.loadPage(0).getWidgets().find((x) => x.getName() === "name")!.getObject().put("Ff", 0))
+
+  png(d, 0, "表单-填写.png")
+  const sd = new EditorDoc(d.save(), fonts)
+  sd.ready()
+  const sf = sd.fields(0)
+  const sb = (n: string, k = 0) => sf.filter((f) => f.name === n)[k]
+  check(sb("name").value === "张三 Zhang 测试" && sb("memo").value === memo && sb("dept").value === "Sales", "保存后：文字值都在")
+  check(!sb("gender", 0).checked && sb("gender", 1).checked && sb("agree").checked, "保存后：勾选状态都在")
+  check(apText(sd.doc, sb("name").id) === "张三Zhang测试" && apText(sd.doc, sb("memo").id) === memo.replace(/\s+/g, ""), "保存后：中文外观还在")
+  check(sd.doc.loadPage(0).toDisplayList(true).toStructuredText("").asText().replace(/\s+/g, "").includes("张三Zhang测试"), "保存后：页面上能看到填的字")
+
+  // 下拉框选项是中文
+  const c = new EditorDoc(fs.readFileSync(S + "05-表单.pdf"), fonts)
+  c.ready()
+  const dept = c.doc.loadPage(0).getWidgets().find((x) => x.getName() === "dept")!
+  tweak(c.doc, () => {
+    const opt = c.doc.newArray()
+    opt.push(c.doc.newString("研发部"))
+    opt.push(c.doc.newString("销售部"))
+    dept.getObject().put("Opt", opt)
+  })
+  const cid = dept.getObject().asIndirect()
+  check(c.fields(0).find((f) => f.id === cid)!.options.join("|") === "研发部|销售部", "中文选项")
+  await c.setFieldValue(0, cid, "销售部")
+  check(apText(c.doc, cid) === "销售部", "下拉框选中文选项，外观不缺字")
+  // 没有表单的文件
+  const n = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  n.ready()
+  check(n.formCounts().length === 0, "没有表单的文件")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)
