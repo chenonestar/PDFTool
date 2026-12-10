@@ -1,7 +1,7 @@
 <script lang="ts">
   // 批注工具条：选子工具；设颜色、透明度。选中了批注时，颜色和透明度改的是这个批注。
   import type { AnnotStyle, AnnotView } from "../engine/annots.ts"
-  import { annotForm, hexOf, OPACITIES, PALETTE, rememberAnnot, rgbOf, SUBS, type AnnotSub } from "./annot.svelte"
+  import { annotForm, hexOf, isMarkup, isShape, OPACITIES, PALETTE, rememberAnnot, rgbOf, SUBS, WIDTHS, type AnnotSub } from "./annot.svelte"
 
   interface Props {
     selected: AnnotView | null
@@ -19,11 +19,24 @@
   const opacity = $derived(selected ? Math.round(selected.opacity * 100) : (tool?.opacity ?? 100))
   const colorOn = $derived(selected ? !selected.locked && !!selected.color : !!tool)
   const opacityOn = $derived(selected ? !selected.locked : !!tool)
+  // 线宽：绘图工具，或选中的批注有边框（矩形、直线、画笔等）
+  const width = $derived(selected ? selected.width : (tool?.width ?? null))
+  const showWidth = $derived(selected ? selected.width !== null && !isMarkup(annotTypeSub(selected.type)) : tool?.width !== undefined)
+  function annotTypeSub(t: string): AnnotSub {
+    return ({ Highlight: "highlight", Underline: "underline", StrikeOut: "strike", Squiggly: "squiggly" } as Record<string, AnnotSub>)[t] ?? "pointer"
+  }
+  const groups = [SUBS.slice(0, 1), SUBS.filter((s) => isMarkup(s.id)), SUBS.filter((s) => isShape(s.id))]
 
   function setColor(hex: string) {
     if (selected) return onstyle({ color: rgbOf(hex) })
     if (!tool) return
     tool.color = hex
+    rememberAnnot()
+  }
+  function setWidth(v: number) {
+    if (selected) return onstyle({ width: v })
+    if (!tool) return
+    tool.width = v
     rememberAnnot()
   }
   function setOpacity(v: number) {
@@ -37,16 +50,22 @@
       ? `已选中：${selected.label}${selected.locked ? "（已锁定，不能修改）" : ""}`
       : sub === "pointer"
         ? "点选页面上的批注"
-        : "拖动鼠标选取要标记的文字",
+        : isMarkup(sub)
+          ? "拖动鼠标选取要标记的文字"
+          : sub === "ink"
+            ? "按住鼠标书写"
+            : "在页面上拖动绘制",
   )
 </script>
 
 <div class="annot-bar" data-testid="annot-bar">
-  <div class="seg" role="group" aria-label="批注工具">
-    {#each SUBS as s (s.id)}
-      <button class:on={sub === s.id} title={s.title} onclick={() => onsub(s.id)} data-testid="annot-{s.id}">{s.label}</button>
-    {/each}
-  </div>
+  {#each groups as g, gi (gi)}
+    <div class="seg" role="group" aria-label="批注工具">
+      {#each g as s (s.id)}
+        <button class:on={sub === s.id} title={s.title} onclick={() => onsub(s.id)} data-testid="annot-{s.id}">{s.label}</button>
+      {/each}
+    </div>
+  {/each}
   <span class="sep"></span>
   <span class="swatches" class:off={!colorOn} role="group" aria-label="颜色">
     {#each PALETTE as c (c)}
@@ -74,6 +93,16 @@
       {/each}
     </select>
   </label>
+  {#if showWidth && width !== null}
+    <label class="op" title="线宽（磅）">
+      线宽
+      <select value={width} disabled={(selected?.locked ?? false) || busy} onchange={(e) => setWidth(Number((e.target as HTMLSelectElement).value))} data-testid="annot-width">
+        {#each [...new Set([...WIDTHS, width])].sort((a, b) => a - b) as v (v)}
+          <option value={v}>{v}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
   <span class="sep"></span>
   <span class="hint" data-testid="annot-hint">{hint}</span>
   {#if selected}

@@ -424,6 +424,17 @@
         engine.addMarkup(t.docId, page, kind, rects, styleOf(kind)),
       )
     },
+    addShape(page, kind, geom) {
+      annotSel = null
+      annotAction("已添加" + ({ square: "矩形", circle: "椭圆", line: "直线", arrow: "箭头", ink: "画笔" } as const)[kind], page, (t) =>
+        engine.addShape(t.docId, page, kind, geom, styleOf(kind)),
+      )
+    },
+    move(page, id, to) {
+      annotAction("已移动批注", page, (t) => engine.moveAnnot(t.docId, page, id, to), () => {
+        if (annotSel?.id === id) annotSel = { ...annotSel, bbox: to }
+      })
+    },
     notice(msg) {
       say("", msg)
     },
@@ -433,7 +444,13 @@
     const sel = annotSel
     if (!sel) return
     annotAction("已修改批注", sel.page, (t) => engine.setAnnotStyle(t.docId, sel.page, sel.id, s), () => {
-      if (annotSel?.id === sel.id) annotSel = { ...annotSel, ...(s.color ? { color: s.color } : {}), ...(s.opacity !== undefined ? { opacity: s.opacity } : {}) }
+      if (annotSel?.id === sel.id)
+        annotSel = {
+          ...annotSel,
+          ...(s.color ? { color: s.color } : {}),
+          ...(s.opacity !== undefined ? { opacity: s.opacity } : {}),
+          ...(s.width !== undefined ? { width: s.width } : {}),
+        }
     })
   }
 
@@ -1185,7 +1202,7 @@
       <button class:on={tool === "add"} onclick={() => setTool("add")} title="添加文字：在页面上点一下或拖出一个框" data-testid="tool-add">添加文字</button>
       <button class:on={tool === "image"} onclick={() => setTool("image")} title="编辑图片：点选图片后移动、缩放、替换、导出、删除" data-testid="tool-image">编辑图片</button>
       <button class:on={tool === "redact"} onclick={() => setTool("redact")} title="涂黑：框选区域或按关键词标记，真正删除其中的内容" data-testid="tool-redact">涂黑</button>
-      <button class:on={tool === "annot"} onclick={() => setTool("annot")} title="批注：高亮、下划线、删除线、波浪线等，可修改颜色、删除" data-testid="tool-annot">批注</button>
+      <button class:on={tool === "annot"} onclick={() => setTool("annot")} title="批注：高亮、下划线、删除线、波浪线，矩形、椭圆、直线、箭头、画笔" data-testid="tool-annot">批注</button>
       <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>

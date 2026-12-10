@@ -1,6 +1,21 @@
 // 文档编辑核心：在 Worker 中运行，也可以在 Node 中直接测试。
-import { annotList, addMarkup, deleteAnnots, setAnnotStyle, viewOf, MARKUP_LABELS, type AnnotStyle, type AnnotView, type MarkupKind } from "./annots.ts"
 import * as mupdf from "mupdf"
+import {
+  addMarkup,
+  addShape,
+  annotList,
+  deleteAnnots,
+  MARKUP_LABELS,
+  moveAnnot,
+  setAnnotStyle,
+  SHAPE_LABELS,
+  viewOf,
+  type AnnotStyle,
+  type AnnotView,
+  type MarkupKind,
+  type ShapeGeom,
+  type ShapeKind,
+} from "./annots.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
@@ -1454,6 +1469,14 @@ export class EditorDoc {
 
   addMarkup(i: number, kind: MarkupKind, rects: Rect4[], style: AnnotStyle, author = ""): number {
     return this.annotOp(i, "添加" + MARKUP_LABELS[kind], (p) => addMarkup(p, kind, rects, style, author))
+  }
+
+  addShape(i: number, kind: ShapeKind, geom: ShapeGeom, style: AnnotStyle, author = ""): number {
+    return this.annotOp(i, "添加" + SHAPE_LABELS[kind], (p) => addShape(p, kind, geom, style, author))
+  }
+
+  moveAnnot(i: number, id: number, to: Rect4) {
+    this.annotOp(i, "移动批注", (p) => moveAnnot(p, id, to))
   }
 
   setAnnotStyle(i: number, id: number, style: AnnotStyle) {

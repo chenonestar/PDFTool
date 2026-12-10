@@ -32,6 +32,17 @@ const LABELS: Record<string, string> = {
   Redact: "待涂黑区域",
 }
 
+/** 绘图的种类 */
+export const SHAPE_LABELS = { square: "矩形", circle: "椭圆", line: "直线", arrow: "箭头", ink: "画笔" } as const
+export type ShapeKind = keyof typeof SHAPE_LABELS
+export type Point = [number, number]
+/** 图形的位置：矩形、椭圆用 rect；直线、箭头用 line；画笔用 ink（一笔一组点） */
+export interface ShapeGeom {
+  rect?: Rect4
+  line?: [Point, Point]
+  ink?: Point[][]
+}
+
 export interface AnnotStyle {
   color?: RGB
   opacity?: number // 0–1
@@ -50,10 +61,13 @@ export interface AnnotView {
   contents: string
   author: string
   locked: boolean // 原文件把它设成了锁定 / 只读
+  movable: boolean // 能拖动、缩放（文字标记跟着文字，不能移动）
 }
 
 // 不在批注层里处理的类型：链接、弹出窗口（属于便签等批注）、表单控件
 const SKIP = new Set(["Link", "Popup", "Widget"])
+// 能移动、缩放的类型（其他类型的几何信息不好按外框变换，或者跟着文字走）
+const MOVABLE = new Set(["Square", "Circle", "Line", "Ink", "Polygon", "PolyLine", "FreeText", "Stamp", "Text", "FileAttachment", "Sound", "Caret"])
 const FLAG_HIDDEN = 2
 const FLAG_READONLY = 64
 const FLAG_LOCKED = 128
@@ -106,6 +120,7 @@ export function viewOf(a: mupdf.PDFAnnotation): AnnotView {
     contents: a.getContents(),
     author: a.hasAuthor() ? a.getAuthor() : "",
     locked: (flags & (FLAG_READONLY | FLAG_LOCKED)) !== 0,
+    movable: MOVABLE.has(type),
   }
 }
 
@@ -151,4 +166,69 @@ export function deleteAnnots(page: mupdf.PDFPage, ids: number[]) {
     }
     page.deleteAnnotation(a)
   }
+}
+
+export function addShape(page: mupdf.PDFPage, kind: ShapeKind, g: ShapeGeom, style: AnnotStyle, author = ""): number {
+  let a: mupdf.PDFAnnotation
+  if (kind === "square" || kind === "circle") {
+    const r = g.rect
+    if (!r || r[2] - r[0] < 1 || r[3] - r[1] < 1) throw new Error("图形太小")
+    a = page.createAnnotation(kind === "square" ? "Square" : "Circle")
+    a.setRect(r as unknown as mupdf.Rect)
+  } else if (kind === "line" || kind === "arrow") {
+    const l = g.line
+    if (!l || Math.hypot(l[1][0] - l[0][0], l[1][1] - l[0][1]) < 1) throw new Error("线太短")
+    a = page.createAnnotation("Line")
+    a.setLine(l[0] as unknown as mupdf.Point, l[1] as unknown as mupdf.Point)
+    if (kind === "arrow") {
+      a.setLineEndingStyles("None", "OpenArrow")
+      a.setIntent("LineArrow")
+    }
+  } else if (kind === "ink") {
+    const strokes = (g.ink ?? []).filter((s) => s.length > 0)
+    if (!strokes.length) throw new Error("没有笔画")
+    a = page.createAnnotation("Ink")
+    // 只有一个点（点了一下）时补一个点，画出一个圆点
+    a.setInkList(strokes.map((s) => (s.length === 1 ? [s[0], [s[0][0] + 0.01, s[0][1]]] : s)) as unknown as mupdf.Point[][])
+  } else throw new Error("不支持的图形")
+  if (author) a.setAuthor(author)
+  applyStyle(a, style)
+  a.update()
+  return a.getObject().asIndirect()
+}
+
+/** 移动 / 缩放：把批注从当前外框变换到 to（页面坐标） */
+export function moveAnnot(page: mupdf.PDFPage, id: number, to: Rect4) {
+  const a = findAnnot(page, id)
+  const v = viewOf(a)
+  if (v.locked) throw new Error("这个批注已被锁定，不能移动")
+  if (!v.movable) throw new Error(`${v.label}跟着文字走，不能移动`)
+  const from = v.bbox
+  const fw = from[2] - from[0]
+  const fh = from[3] - from[1]
+  const sx = fw > 0.01 ? (to[2] - to[0]) / fw : 1
+  const sy = fh > 0.01 ? (to[3] - to[1]) / fh : 1
+  const map = (p: ArrayLike<number>): Point => [to[0] + (p[0] - from[0]) * sx, to[1] + (p[1] - from[1]) * sy]
+  const type = v.type
+  if (type === "Line") {
+    const [p, q] = a.getLine()
+    a.setLine(map(p) as unknown as mupdf.Point, map(q) as unknown as mupdf.Point)
+  } else if (type === "Ink") {
+    a.setInkList(a.getInkList().map((s) => s.map(map)) as unknown as mupdf.Point[][])
+  } else if (type === "Polygon" || type === "PolyLine") {
+    a.setVertices(a.getVertices().map(map) as unknown as mupdf.Point[])
+  } else if (type === "Text" || type === "FileAttachment" || type === "Sound") {
+    // 图标大小固定，只移动
+    const r = a.getRect()
+    const dx = to[0] - from[0]
+    const dy = to[1] - from[1]
+    a.setRect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy])
+  } else {
+    const r = a.getRect()
+    const p = map([r[0], r[1]])
+    const q = map([r[2], r[3]])
+    a.setRect([p[0], p[1], q[0], q[1]])
+  }
+  a.setModificationDate(new Date())
+  a.update()
 }

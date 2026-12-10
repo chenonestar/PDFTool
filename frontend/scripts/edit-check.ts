@@ -582,5 +582,58 @@ console.log("== 批注：文字标记")
   check(types.includes("Stamp") && !types.includes("Link") && !types.includes("Popup"), `已有批注：${types.join("、")}`)
 }
 
+console.log("== 批注：绘图")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  d.ready()
+  const near = (a: number[], b: number[], tol = 3) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < tol)
+  const st = { color: [1, 0, 0] as [number, number, number], opacity: 1, width: 3 }
+  const sq = d.addShape(0, "square", { rect: [100, 400, 250, 480] }, st)
+  const ci = d.addShape(0, "circle", { rect: [300, 400, 450, 480] }, { ...st, opacity: 0.5 })
+  const ln = d.addShape(0, "line", { line: [[100, 520], [300, 560]] }, st)
+  const ar = d.addShape(0, "arrow", { line: [[320, 520], [500, 520]] }, st)
+  const ink = d.addShape(0, "ink", { ink: [[[100, 600], [120, 620], [140, 600], [160, 630]]] }, { ...st, width: 2 })
+  const dot = d.addShape(0, "ink", { ink: [[[200, 600]]] }, st)
+  const v = (id: number) => d.annots(0).find((a) => a.id === id)!
+  check(["Square", "Circle", "Line", "Line", "Ink", "Ink"].every((t, i) => v([sq, ci, ln, ar, ink, dot][i]).type === t), "画出矩形、椭圆、直线、箭头、画笔（包括单点）")
+  check(near(v(sq).bbox, [100, 400, 250, 480], 2.5) && v(sq).width === 3 && v(sq).movable && Math.abs(v(ci).opacity - 0.5) < 0.01, "矩形的位置、线宽，椭圆的不透明度")
+  const arrowObj = d.doc.loadPage(0).getAnnotations().find((a) => a.getObject().asIndirect() === ar)!
+  check(arrowObj.getLineEndingStyles().end === "OpenArrow", "箭头的终点是箭头")
+  // 移动矩形：外框整体平移
+  const b0 = v(sq).bbox
+  d.moveAnnot(0, sq, [b0[0] + 50, b0[1] + 20, b0[2] + 50, b0[3] + 20])
+  check(near(v(sq).bbox, [b0[0] + 50, b0[1] + 20, b0[2] + 50, b0[3] + 20], 0.5), "移动矩形")
+  // 缩放直线：两个端点跟着外框缩放
+  const lb = v(ln).bbox
+  d.moveAnnot(0, ln, [lb[0], lb[1], lb[0] + (lb[2] - lb[0]) * 2, lb[3]])
+  const lineObj = d.doc.loadPage(0).getAnnotations().find((a) => a.getObject().asIndirect() === ln)!
+  const [p0, p1] = lineObj.getLine()
+  check(Math.abs(p1[0] - p0[0] - 400) < 10 && Math.abs(p1[1] - p0[1] - 40) < 1, "拉宽直线：横向长度变成两倍")
+  // 移动画笔
+  const ib = v(ink).bbox
+  d.moveAnnot(0, ink, [ib[0], ib[1] + 100, ib[2], ib[3] + 100])
+  check(near(v(ink).bbox, [ib[0], ib[1] + 100, ib[2], ib[3] + 100], 0.5), "移动画笔笔迹")
+  // 改线宽
+  d.setAnnotStyle(0, ci, { width: 6 })
+  check(v(ci).width === 6, "改线宽")
+  // 文字标记不能移动
+  const hl = d.addMarkup(0, "highlight", d.select(0, [100, 118], [420, 118]).rects, { color: [1, 1, 0] })
+  let err = ""
+  try {
+    d.moveAnnot(0, hl, [0, 0, 10, 10])
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(!v(hl).movable && err.includes("不能移动"), "文字标记不能移动")
+  d.undo()
+  d.undo()
+  d.undo()
+  d.undo()
+  check(near(v(ink).bbox, ib, 0.5) && v(ci).width === 3, "撤销移动和改线宽")
+  const d2 = new EditorDoc(d.save(), fonts)
+  d2.ready()
+  check(d2.annots(0).length === 6 && pageText(d2.doc, 0) === pageText(new mupdf.PDFDocument(fs.readFileSync(S + "01-通知-混合字体.pdf")), 0), "保存后图形都在，正文不变")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)
