@@ -385,13 +385,17 @@
     padding: 2px;
     display: grid;
     place-items: center;
+    overflow: hidden;
     background: #fff;
     border: 1px solid var(--line);
     border-radius: 4px;
   }
   .thumb img {
-    max-width: 100%;
-    max-height: 100%;
+    /* 按比例缩小放进框里：圆形印章等高图片不会超出 */
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    object-fit: contain;
   }
   .thumb.on {
     border-color: var(--accent);

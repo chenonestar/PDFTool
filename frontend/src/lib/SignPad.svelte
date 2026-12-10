@@ -283,9 +283,13 @@
     place-items: center;
     background: repeating-conic-gradient(#f2f2f2 0 25%, #fff 0 50%) 0 0 / 16px 16px;
   }
+  .pad.img {
+    overflow: hidden;
+  }
   .pad.img img {
-    max-width: 95%;
-    max-height: 95%;
+    width: 95%;
+    height: 95%;
+    object-fit: contain;
   }
   .ph {
     position: absolute;

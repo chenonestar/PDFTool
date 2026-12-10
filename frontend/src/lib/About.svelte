@@ -43,6 +43,7 @@
     </div>
     <table>
       <tbody>
+        <tr><th>作者</th><td data-testid="about-author">cyx_98</td></tr>
         {#if commit || info?.buildTime}
           <tr><th>构建</th><td>{[commit, info?.buildTime].filter(Boolean).join(" · ")}</td></tr>
         {/if}
