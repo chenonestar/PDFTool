@@ -559,7 +559,7 @@ console.log("== 批注：文字标记")
   const near = (a: number[], b: number[], tol = 3) => a.every((x, i) => Math.abs(x - b[i]) < tol)
   check(list.length === 2 && v.type === "Highlight" && v.label === "高亮" && v.author === "测试" && near(v.bbox, sel.rects[0]), "高亮的范围和选中的文字一致")
   check(list.find((a) => a.id === ul)!.quads.length === two.rects.length && two.rects.length === 2, "跨两行的下划线有两段")
-  d.setAnnotStyle(0, hl, { color: [1, 0, 0], opacity: 0.5 })
+  await d.setAnnotStyle(0, hl, { color: [1, 0, 0], opacity: 0.5 })
   const v2 = d.annots(0).find((a) => a.id === hl)!
   check(near(v2.color!, [1, 0, 0], 0.01) && Math.abs(v2.opacity - 0.5) < 0.01, "改颜色、不透明度")
   d.deleteAnnots(0, [ul])
@@ -601,26 +601,26 @@ console.log("== 批注：绘图")
   check(arrowObj.getLineEndingStyles().end === "OpenArrow", "箭头的终点是箭头")
   // 移动矩形：外框整体平移
   const b0 = v(sq).bbox
-  d.moveAnnot(0, sq, [b0[0] + 50, b0[1] + 20, b0[2] + 50, b0[3] + 20])
+  await d.moveAnnot(0, sq, [b0[0] + 50, b0[1] + 20, b0[2] + 50, b0[3] + 20])
   check(near(v(sq).bbox, [b0[0] + 50, b0[1] + 20, b0[2] + 50, b0[3] + 20], 0.5), "移动矩形")
   // 缩放直线：两个端点跟着外框缩放
   const lb = v(ln).bbox
-  d.moveAnnot(0, ln, [lb[0], lb[1], lb[0] + (lb[2] - lb[0]) * 2, lb[3]])
+  await d.moveAnnot(0, ln, [lb[0], lb[1], lb[0] + (lb[2] - lb[0]) * 2, lb[3]])
   const lineObj = d.doc.loadPage(0).getAnnotations().find((a) => a.getObject().asIndirect() === ln)!
   const [p0, p1] = lineObj.getLine()
   check(Math.abs(p1[0] - p0[0] - 400) < 10 && Math.abs(p1[1] - p0[1] - 40) < 1, "拉宽直线：横向长度变成两倍")
   // 移动画笔
   const ib = v(ink).bbox
-  d.moveAnnot(0, ink, [ib[0], ib[1] + 100, ib[2], ib[3] + 100])
+  await d.moveAnnot(0, ink, [ib[0], ib[1] + 100, ib[2], ib[3] + 100])
   check(near(v(ink).bbox, [ib[0], ib[1] + 100, ib[2], ib[3] + 100], 0.5), "移动画笔笔迹")
   // 改线宽
-  d.setAnnotStyle(0, ci, { width: 6 })
+  await d.setAnnotStyle(0, ci, { width: 6 })
   check(v(ci).width === 6, "改线宽")
   // 文字标记不能移动
   const hl = d.addMarkup(0, "highlight", d.select(0, [100, 118], [420, 118]).rects, { color: [1, 1, 0] })
   let err = ""
   try {
-    d.moveAnnot(0, hl, [0, 0, 10, 10])
+    await d.moveAnnot(0, hl, [0, 0, 10, 10])
   } catch (e) {
     err = (e as Error).message
   }
@@ -633,6 +633,83 @@ console.log("== 批注：绘图")
   const d2 = new EditorDoc(d.save(), fonts)
   d2.ready()
   check(d2.annots(0).length === 6 && pageText(d2.doc, 0) === pageText(new mupdf.PDFDocument(fs.readFileSync(S + "01-通知-混合字体.pdf")), 0), "保存后图形都在，正文不变")
+}
+
+console.log("== 批注：文本框、便签")
+{
+  const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  d.ready()
+  const near = (a: number[], b: number[], tol = 3) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < tol)
+  const orig = pageText(new mupdf.PDFDocument(fs.readFileSync(S + "01-通知-混合字体.pdf")), 0)
+  const spec = { fontId: "", size: 12, color: [0.8, 0, 0] as [number, number, number], border: true, fill: null, opacity: 1 }
+  const text = "请于本周五前补充材料：合同第 3 条、附件 2（扫描件）。Please check the 2026 budget."
+  const tb = await d.addTextBox(0, [80, 450, 280, 450], text, spec)
+  const v = () => d.annots(0).find((a) => a.id === tb)!
+  const h1 = v().bbox[3] - v().bbox[1]
+  check(v().type === "FreeText" && near([v().bbox[0], v().bbox[1], v().bbox[2]], [80, 450, 280], 0.5) && h1 > 12 * 1.3 * 3, `文本框自动加高到放下全部文字（${h1.toFixed(0)} 磅高）`)
+  check(v().box?.size === 12 && near(v().box!.color, [0.8, 0, 0], 0.01) && v().contents === text, "文本框记下了字号、颜色和文字")
+  const png = d.renderImage(0, 1.3)
+  fs.writeFileSync(path.join(OUT, "文本框.png"), png)
+  // 外观里的字形能还原成原文（ToUnicode 正确）
+  const saved = d.save()
+  const sd = new mupdf.PDFDocument(saved)
+  const a0 = sd.loadPage(0).getAnnotations().find((a) => a.getType() === "FreeText")!
+  const apText = a0.toDisplayList().toStructuredText("").asText().replace(/\s+/g, "")
+  check(apText === text.replace(/\s+/g, ""), "文本框的字都在（没有缺字），复制出来是原文")
+  check(pageText(d, 0) === orig || !pageText(d, 0).includes("请于本周五"), "文本框不算正文（编辑文字时不会被当成段落）")
+  // 改文字、改颜色、拉宽、平移
+  await d.setAnnotContents(0, tb, "改成一行")
+  check(v().contents === "改成一行" && Math.abs(v().bbox[3] - v().bbox[1] - h1) < 0.5, "改文字（框的高度不缩小）")
+  await d.setAnnotStyle(0, tb, { color: [0, 0, 1], opacity: 0.6 })
+  check(near(v().box!.color, [0, 0, 1], 0.01) && Math.abs(v().opacity - 0.6) < 0.01, "改文字颜色、不透明度")
+  const b = v().bbox
+  await d.moveAnnot(0, tb, [b[0] + 30, b[1] + 40, b[2] + 30, b[3] + 40])
+  check(near(v().bbox, [b[0] + 30, b[1] + 40, b[2] + 30, b[3] + 40], 0.5), "平移文本框")
+  await d.setAnnotContents(0, tb, text)
+  const b2 = v().bbox
+  await d.moveAnnot(0, tb, [b2[0], b2[1], b2[0] + 120, b2[1] + 10])
+  check(Math.abs(v().bbox[2] - v().bbox[0] - 120) < 0.01 && v().bbox[3] - v().bbox[1] > h1, "改窄后重新换行，自动加高")
+  d.undo()
+  check(near(v().bbox, b2, 0.5), "撤销改宽")
+
+  // 便签
+  const note = d.addNote(0, [500, 120], "这里的日期要核对", { color: [1, 0.83, 0], opacity: 1 })
+  const nv = d.annots(0).find((a) => a.id === note)!
+  check(nv.type === "Text" && nv.label === "便签" && nv.contents === "这里的日期要核对", "添加便签")
+  await d.setAnnotContents(0, note, "日期已核对")
+  check(d.annots(0).find((a) => a.id === note)!.contents === "日期已核对", "改便签内容")
+  // 其他批注也能加备注
+  const sq = d.addShape(0, "square", { rect: [300, 600, 400, 650] }, { color: [1, 0, 0], width: 2 })
+  await d.setAnnotContents(0, sq, "这块要删")
+  check(d.annots(0).find((a) => a.id === sq)!.contents === "这块要删", "矩形加备注")
+
+  // 页面带旋转时文本框里的字也是正的
+  const r = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
+  r.doc.loadPage(0).getObject().put("Rotate", 90)
+  r.ready()
+  const rt = await r.addTextBox(0, [60, 60, 300, 60], "旋转页面上的文本框", spec)
+  const rv = r.annots(0).find((a) => a.id === rt)!
+  check(Math.abs(rv.bbox[2] - rv.bbox[0] - 240) < 0.5 && rv.bbox[3] - rv.bbox[1] < 30, "旋转的页面：文本框横着放（显示方向）")
+  fs.writeFileSync(path.join(OUT, "文本框-旋转页.png"), r.renderImage(0, 1))
+  const rl = new mupdf.PDFDocument(r.save()).loadPage(0).getAnnotations().find((a) => a.getType() === "FreeText")!
+  const st = rl.toDisplayList().toStructuredText("").asJSON()
+  const line = JSON.parse(st).blocks[0].lines[0]
+  check(line.text === "旋转页面上的文本框" && line.bbox.w > line.bbox.h * 5, "旋转的页面：文字是横排的")
+
+  // 图章：改不透明度、移动时保留原来的外观
+  const red = new EditorDoc(fs.readFileSync(S + "10-红章.pdf"), fonts)
+  red.ready()
+  const st0 = red.annots(0).find((a) => a.type === "Stamp")!
+  const apNum = () => red.doc.loadPage(0).getAnnotations().find((a) => a.getObject().asIndirect() === st0.id)!.getObject().get("AP").get("N")
+  const orig0 = apNum().asIndirect()
+  await red.setAnnotStyle(0, st0.id, { opacity: 0.4 })
+  check(apNum().get("PTWrap").asIndirect() === orig0, "图章改不透明度：原外观包在里面，没有被重新生成")
+  await red.setAnnotStyle(0, st0.id, { opacity: 1 })
+  check(apNum().asIndirect() === orig0, "改回 100%：还是原来的外观")
+  const sb = st0.bbox
+  await red.moveAnnot(0, st0.id, [sb[0] + 20, sb[1] + 20, sb[2] + 60, sb[3] + 60])
+  check(apNum().asIndirect() === orig0 && near(red.annots(0).find((a) => a.id === st0.id)!.bbox, [sb[0] + 20, sb[1] + 20, sb[2] + 60, sb[3] + 60], 0.5), "图章移动、放大：保留原外观")
+  fs.writeFileSync(path.join(OUT, "图章放大.png"), red.renderImage(0, 1))
 }
 
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")

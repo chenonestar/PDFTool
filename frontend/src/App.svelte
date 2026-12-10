@@ -31,8 +31,9 @@
   import Sidebar from "./lib/Sidebar.svelte"
   import TabBar from "./lib/TabBar.svelte"
   import AnnotBar from "./lib/AnnotBar.svelte"
-  import { annotForm, styleOf, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
+  import { annotForm, ensureAnnotFont, styleOf, type AnnotEdit, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
   import type { AnnotStyle, AnnotView } from "./engine/annots.ts"
+  import type { TextBoxSpec } from "./engine/textbox.ts"
   import Toolbox from "./lib/Toolbox.svelte"
   import StampForm from "./lib/StampForm.svelte"
   import StampPreview from "./lib/StampPreview.svelte"
@@ -383,12 +384,14 @@
   // ---------- 批注 ----------
 
   let annotSel: (AnnotView & { page: number }) | null = $state(null)
+  let annotEdit: AnnotEdit | null = $state(null)
 
+  /** 执行批注操作；成功后重新读取选中批注的最新属性（外框、颜色、文本框样式等） */
   async function annotAction(
     label: string,
     page: number,
-    run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean } | null>,
-    after?: () => void,
+    run: (t: Tab) => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean; annot?: number } | null>,
+    selectNew = false,
   ) {
     const t = tab
     if (!t || busy) return
@@ -398,7 +401,11 @@
       if (h) {
         t.hist = { canUndo: h.canUndo, canRedo: h.canRedo, dirty: h.dirty }
         bump(t, page)
-        after?.()
+        const want = selectNew && h.annot !== undefined ? h.annot : annotSel?.page === page ? annotSel.id : null
+        if (want !== null) {
+          const v = (await engine.annots(t.docId, page)).find((a) => a.id === want)
+          annotSel = v ? { ...v, page } : null
+        }
         say(label)
       }
     } catch (e) {
@@ -414,6 +421,9 @@
     },
     get busy() {
       return busy
+    },
+    get editing() {
+      return annotEdit
     },
     select(page, view) {
       annotSel = view ? { ...view, page } : null
@@ -431,38 +441,82 @@
       )
     },
     move(page, id, to) {
-      annotAction("已移动批注", page, (t) => engine.moveAnnot(t.docId, page, id, to), () => {
-        if (annotSel?.id === id) annotSel = { ...annotSel, bbox: to }
-      })
+      annotAction("已移动批注", page, (t) => engine.moveAnnot(t.docId, page, id, to))
     },
     notice(msg) {
       say("", msg)
     },
+    edit(e) {
+      annotEdit = e
+    },
+    commit(text) {
+      const e = annotEdit
+      annotEdit = null
+      if (!e) return
+      const page = e.page
+      if (e.id !== null) {
+        const id = e.id
+        if (text === e.text) return
+        if (e.kind === "textbox" && !text.trim()) return deleteAnnotById(page, id, "已删除文本框")
+        annotAction(e.kind === "textbox" ? "已修改文本框" : e.kind === "note" ? "已修改便签" : "已修改备注", page, (t) => engine.setAnnotContents(t.docId, page, id, text))
+        return
+      }
+      if (!text.trim()) return
+      if (e.kind === "textbox" && e.rect && e.spec) {
+        const rect = e.rect
+        const spec = e.spec
+        annotAction("已添加文本框", page, (t) => engine.addTextBox(t.docId, page, rect, text, spec), true)
+      } else if (e.kind === "note" && e.at) {
+        const at = e.at
+        annotAction("已添加便签", page, (t) => engine.addNote(t.docId, page, at, text, styleOf("note")), true)
+      }
+    },
+    cancel() {
+      annotEdit = null
+    },
+    fontFamily(id) {
+      return fonts.find((f) => f.id === id)?.family ?? ""
+    },
   }
+
+  $effect(() => ensureAnnotFont(fonts))
 
   function styleAnnot(s: AnnotStyle) {
     const sel = annotSel
     if (!sel) return
-    annotAction("已修改批注", sel.page, (t) => engine.setAnnotStyle(t.docId, sel.page, sel.id, s), () => {
-      if (annotSel?.id === sel.id)
-        annotSel = {
-          ...annotSel,
-          ...(s.color ? { color: s.color } : {}),
-          ...(s.opacity !== undefined ? { opacity: s.opacity } : {}),
-          ...(s.width !== undefined ? { width: s.width } : {}),
-        }
+    annotAction("已修改批注", sel.page, (t) => engine.setAnnotStyle(t.docId, sel.page, sel.id, s))
+  }
+
+  function styleBox(spec: Partial<TextBoxSpec>) {
+    const sel = annotSel
+    if (!sel?.box) return
+    annotAction("已修改文本框", sel.page, (t) => engine.editTextBox(t.docId, sel.page, sel.id, { spec }))
+  }
+
+  /** 工具条上的“编辑文字 / 编辑内容 / 备注” */
+  function editAnnot() {
+    const sel = annotSel
+    if (!sel || sel.locked) return
+    if (sel.box) annotEdit = { page: sel.page, kind: "textbox", id: sel.id, rect: sel.bbox, text: sel.contents, spec: sel.box }
+    else annotEdit = { page: sel.page, kind: sel.type === "Text" ? "note" : "comment", id: sel.id, anchor: sel.bbox, text: sel.contents, label: sel.label }
+  }
+
+  function deleteAnnotById(page: number, id: number, label: string) {
+    annotAction(label, page, (t) => engine.deleteAnnots(t.docId, page, [id])).then(() => {
+      if (annotSel?.id === id) annotSel = null
     })
   }
 
   function deleteAnnot() {
     const sel = annotSel
     if (!sel || sel.locked) return
-    annotAction(`已删除${sel.label}`, sel.page, (t) => engine.deleteAnnots(t.docId, sel.page, [sel.id]), () => (annotSel = null))
+    deleteAnnotById(sel.page, sel.id, `已删除${sel.label}`)
   }
 
   function setAnnotSub(s: AnnotSub) {
     annotForm.sub = s
     annotSel = null
+    annotEdit = null
     selection = null
   }
 
@@ -563,6 +617,7 @@
     cropDraft = null
     imageSel = null
     annotSel = null
+    annotEdit = null
     editing = null
     selection = null
     fitAsk = null
@@ -575,6 +630,7 @@
     if (kind === "undo" ? !t.hist.canUndo : !t.hist.canRedo) return
     editing = null
     annotSel = null
+    annotEdit = null
     t.hist = kind === "undo" ? await engine.undo(t.docId) : await engine.redo(t.docId)
     // 撤销的可能是页面操作（页数、页面大小、方向会变），重新读取页面信息
     await refreshDoc(t)
@@ -1296,7 +1352,7 @@
           </div>
         {/if}
         {#if tool === "annot"}
-          <AnnotBar selected={annotSel} {busy} onstyle={styleAnnot} ondelete={deleteAnnot} onsub={setAnnotSub} />
+          <AnnotBar selected={annotSel} {busy} {fonts} onstyle={styleAnnot} onbox={styleBox} ondelete={deleteAnnot} onedit={editAnnot} onsub={setAnnotSub} />
         {/if}
         {#if tool === "redact"}
           <div class="redact-bar" data-testid="redact-bar">

@@ -3,7 +3,8 @@
   // - 单击选中已有批注；选中后拖动移动、拖控制点缩放
   // - 拖动按当前子工具添加新批注：文字标记拖选文字，绘图工具拖出图形
   import type { AnnotView, Point, ShapeGeom } from "../engine/annots.ts"
-  import { annotForm, isMarkup, isShape, type AnnotOps, type AnnotSub } from "./annot.svelte"
+  import AnnotEditor from "./AnnotEditor.svelte"
+  import { annotForm, boxSpec, isMarkup, isShape, type AnnotOps, type AnnotSub } from "./annot.svelte"
   import type { Engine } from "./engine"
   import type { Rect4, Selection } from "./types"
 
@@ -88,6 +89,8 @@
 
   function down(e: MouseEvent) {
     if (e.button !== 0 || ops.busy) return
+    // 正在输入：文本框点到别处算确定（由输入框失去焦点触发）；便签卡片要点“确定”或“取消”
+    if (ops.editing) return
     e.preventDefault()
     const a = toPage(e)
     const handle = (e.target as HTMLElement).dataset?.h
@@ -102,6 +105,52 @@
     }
     if (isMarkup(sub)) return startMarkup(e, a)
     if (isShape(sub)) return startShape(e, a)
+    if (sub === "textbox") return startTextBox(e, a)
+    if (sub === "note")
+      return track(
+        e,
+        () => {},
+        (moved) => {
+          const h = hit(a)
+          if (h || moved) return clickSelect(a)
+          ops.select(index, null)
+          ops.edit({ page: index, kind: "note", id: null, at: a, text: "" })
+        },
+      )
+  }
+
+  // ---- 文本框：拖出一个框，或者点一下（默认宽度） ----
+  function startTextBox(e: MouseEvent, a: Point) {
+    track(
+      e,
+      (p) => {
+        ops.select(index, null)
+        draft = { rect: [Math.min(a[0], p[0]), Math.min(a[1], p[1]), Math.max(a[0], p[0]), Math.max(a[1], p[1])] }
+      },
+      (moved) => {
+        const g = draft
+        draft = null
+        if (!moved) {
+          if (hit(a)) return clickSelect(a)
+          ops.select(index, null)
+          // 点一下：宽 200 磅（不超出页面右边），高度按文字自动加高
+          const w = Math.max(60, Math.min(200, bounds[2] - a[0] - 10))
+          return ops.edit({ page: index, kind: "textbox", id: null, rect: [a[0], a[1], a[0] + w, a[1]], text: "", spec: boxSpec() })
+        }
+        const r = g?.rect
+        if (!r || r[2] - r[0] < 8) return
+        ops.edit({ page: index, kind: "textbox", id: null, rect: [r[0], r[1], r[2], r[3] - r[1] < 8 ? r[1] : r[3]], text: "", spec: boxSpec() })
+      },
+    )
+  }
+
+  /** 双击：文本框改文字，便签和其他批注改备注 */
+  function dblclick(e: MouseEvent) {
+    const h = hit(toPage(e))
+    if (!h || h.locked) return
+    ops.select(index, h)
+    if (h.type === "FreeText" && h.box) ops.edit({ page: index, kind: "textbox", id: h.id, rect: h.bbox, text: h.contents, spec: h.box })
+    else ops.edit({ page: index, kind: h.type === "Text" ? "note" : "comment", id: h.id, anchor: h.bbox, text: h.contents, label: h.label })
   }
 
   // ---- 移动、缩放 ----
@@ -247,10 +296,11 @@
 <div
   class="annot-layer"
   class:text={isMarkup(sub) && hover === null}
-  class:cross={isShape(sub) && hover === null}
+  class:cross={(isShape(sub) || sub === "textbox" || sub === "note") && hover === null}
   class:point={hover !== null && !overSel}
   class:moving={overSel || !!drag}
   onmousedown={down}
+  ondblclick={dblclick}
   onmousemove={hoverMove}
   onmouseleave={() => (hover = null)}
   data-testid="annot-layer"
@@ -263,7 +313,7 @@
     {/if}
     <div class="slot" style={box(a.bbox)} data-annot={a.id} data-type={a.type}></div>
   {/each}
-  {#if selView}
+  {#if selView && !(ops.editing && ops.editing.id === selView.id)}
     <div class="sel" class:ghost={!!drag} style={box(selView.bbox, 3)} data-testid="annot-selected">
       {#if !drag}<span class="tag">{selView.label}{selView.locked ? "（已锁定）" : ""}</span>{/if}
     </div>
@@ -276,7 +326,14 @@
   {#if drag}
     <div class="sel" style={box(drag, 3)} data-testid="annot-drag"></div>
   {/if}
-  {#if draft && draftStyle}
+  {#if ops.editing && ops.editing.page === index}
+    {#key `${ops.editing.kind}-${ops.editing.id}-${ops.editing.rect?.join()}-${ops.editing.at?.join()}`}
+      <AnnotEditor edit={ops.editing} {bounds} {zoom} family={ops.fontFamily(ops.editing.spec?.fontId ?? "")} oncommit={ops.commit} oncancel={ops.cancel} />
+    {/key}
+  {/if}
+  {#if draft?.rect && sub === "textbox"}
+    <div class="sel" style={box(draft.rect)}></div>
+  {:else if draft && draftStyle}
     {@const sw = Math.max(1, (draftStyle.width ?? 2) * zoom)}
     <svg class="draft" style="opacity:{draftStyle.opacity / 100}">
       <defs>

@@ -1,5 +1,6 @@
 // 批注：列出、添加、修改样式、删除。坐标都是页面坐标（左上角为原点，已含页面旋转和裁剪框）。
 import * as mupdf from "mupdf"
+import { boxSpecOf, type TextBoxSpec } from "./textbox.ts"
 import type { Rect4, RGB } from "./types.ts"
 
 /** 文字标记的种类（界面用的名字 → PDF 批注类型） */
@@ -62,12 +63,15 @@ export interface AnnotView {
   author: string
   locked: boolean // 原文件把它设成了锁定 / 只读
   movable: boolean // 能拖动、缩放（文字标记跟着文字，不能移动）
+  box: TextBoxSpec | null // 文本框的字体、字号、颜色等
 }
 
 // 不在批注层里处理的类型：链接、弹出窗口（属于便签等批注）、表单控件
 const SKIP = new Set(["Link", "Popup", "Widget"])
 // 能移动、缩放的类型（其他类型的几何信息不好按外框变换，或者跟着文字走）
 const MOVABLE = new Set(["Square", "Circle", "Line", "Ink", "Polygon", "PolyLine", "FreeText", "Stamp", "Text", "FileAttachment", "Sound", "Caret"])
+// 外观来自原文件、MuPDF 重新生成会走样的类型（比如其他软件做的图章、电子印章）：修改时保留原外观
+const KEEP_AP = new Set(["Stamp", "FileAttachment", "Sound", "Screen", "Movie", "RichMedia", "3D", "Watermark", "Projection"])
 const FLAG_HIDDEN = 2
 const FLAG_READONLY = 64
 const FLAG_LOCKED = 128
@@ -112,7 +116,7 @@ export function viewOf(a: mupdf.PDFAnnotation): AnnotView {
     id: a.getObject().asIndirect(),
     type,
     label: LABELS[type] ?? type,
-    bbox: r4(a.getBounds()),
+    bbox: r4(type === "FreeText" ? a.getRect() : a.getBounds()), // 文本框用 Rect：外观的边框线不算，改大小时不会越改越大
     quads,
     color,
     opacity: a.getOpacity(),
@@ -121,6 +125,7 @@ export function viewOf(a: mupdf.PDFAnnotation): AnnotView {
     author: a.hasAuthor() ? a.getAuthor() : "",
     locked: (flags & (FLAG_READONLY | FLAG_LOCKED)) !== 0,
     movable: MOVABLE.has(type),
+    box: type === "FreeText" ? boxSpecOf(a, "") : null,
   }
 }
 
@@ -146,12 +151,82 @@ function applyStyle(a: mupdf.PDFAnnotation, s: AnnotStyle) {
   if (s.width !== undefined && a.hasBorder()) a.setBorderWidth(Math.max(0, s.width))
 }
 
-export function setAnnotStyle(page: mupdf.PDFPage, id: number, s: AnnotStyle) {
-  const a = findAnnot(page, id)
-  if (viewOf(a).locked) throw new Error("这个批注已被锁定，不能修改")
-  applyStyle(a, s)
+/** 改批注的属性后更新外观；外观来自原文件的类型保留原外观（位置变了时，阅读器会把原外观缩放到新位置） */
+function updateKeeping(doc: mupdf.PDFDocument, a: mupdf.PDFAnnotation, fn: () => void): boolean {
+  const o = a.getObject()
+  const keep = KEEP_AP.has(a.getType()) && o.get("AP").isDictionary()
+  // MuPDF 更新外观时直接改原来的 AP 字典，所以把里面的各项（都是对外观对象的引用）记下来
+  const saved: [string, mupdf.PDFObject][] = []
+  if (keep) o.get("AP").forEach((v, k) => saved.push([String(k), v]))
+  const as = o.get("AS")
+  fn()
   a.setModificationDate(new Date())
   a.update()
+  if (keep) {
+    const dict = doc.newDictionary()
+    for (const [k, v] of saved) dict.put(k, v)
+    o.put("AP", dict)
+    if (!as.isNull()) o.put("AS", as)
+  }
+  return keep
+}
+
+/** 保留下来的外观：用一层带透明度的外观包住（MuPDF 绘制时不认批注上的 /CA） */
+function bakeOpacity(doc: mupdf.PDFDocument, a: mupdf.PDFAnnotation, opacity: number) {
+  const o = a.getObject()
+  let n = o.get("AP").get("N")
+  if (!n.isIndirect() || !n.isStream()) return // 多状态外观，不处理
+  const inner = n.get("PTWrap")
+  if (inner.isIndirect()) n = inner // 之前包过：换掉外层
+  const ap = doc.newDictionary()
+  if (opacity >= 0.999) {
+    ap.put("N", n)
+    o.put("AP", ap)
+    return
+  }
+  const bb = n.get("BBox")
+  const mx = n.get("Matrix")
+  const num = (arr: mupdf.PDFObject, i: number, d: number) => (arr.isArray() && arr.length > i ? Number(arr.get(i).valueOf()) : d)
+  const bbox = [0, 1, 2, 3].map((i) => num(bb, i, 0)) as unknown as mupdf.Rect
+  const m = [num(mx, 0, 1), num(mx, 1, 0), num(mx, 2, 0), num(mx, 3, 1), num(mx, 4, 0), num(mx, 5, 0)] as unknown as mupdf.Matrix
+  const tb = mupdf.Rect.transform(bbox, m)
+  const res = doc.newDictionary()
+  const xo = doc.newDictionary()
+  xo.put("X", n)
+  res.put("XObject", xo)
+  const gs = doc.newDictionary()
+  gs.put("G", doc.addObject({ Type: "ExtGState", ca: opacity, CA: opacity }))
+  res.put("ExtGState", gs)
+  const wrap = doc.addStream("/G gs /X Do\n", { Type: "XObject", Subtype: "Form", BBox: [tb[0], tb[1], tb[2], tb[3]], Resources: res })
+  wrap.put("PTWrap", n)
+  ap.put("N", wrap)
+  o.put("AP", ap)
+}
+
+export function setAnnotStyle(doc: mupdf.PDFDocument, page: mupdf.PDFPage, id: number, s: AnnotStyle) {
+  const a = findAnnot(page, id)
+  if (viewOf(a).locked) throw new Error("这个批注已被锁定，不能修改")
+  const kept = updateKeeping(doc, a, () => applyStyle(a, s))
+  if (kept && s.opacity !== undefined) bakeOpacity(doc, a, Math.min(1, Math.max(0.05, s.opacity)))
+}
+
+/** 改批注的备注文字（便签的内容） */
+export function setAnnotContents(doc: mupdf.PDFDocument, page: mupdf.PDFPage, id: number, text: string) {
+  const a = findAnnot(page, id)
+  if (viewOf(a).locked) throw new Error("这个批注已被锁定，不能修改")
+  updateKeeping(doc, a, () => a.setContents(text))
+}
+
+/** 便签：在 at（页面坐标）放一个图标，内容在弹出窗口里 */
+export function addNote(page: mupdf.PDFPage, at: Point, text: string, style: AnnotStyle, author = ""): number {
+  const a = page.createAnnotation("Text")
+  a.setRect([at[0] - 10, at[1] - 10, at[0] + 10, at[1] + 10])
+  a.setIcon("Comment")
+  a.setContents(text)
+  if (author) a.setAuthor(author)
+  applyStyle(a, style)
+  a.update()
+  return a.getObject().asIndirect()
 }
 
 export function deleteAnnots(page: mupdf.PDFPage, ids: number[]) {
@@ -198,7 +273,7 @@ export function addShape(page: mupdf.PDFPage, kind: ShapeKind, g: ShapeGeom, sty
 }
 
 /** 移动 / 缩放：把批注从当前外框变换到 to（页面坐标） */
-export function moveAnnot(page: mupdf.PDFPage, id: number, to: Rect4) {
+export function moveAnnot(doc: mupdf.PDFDocument, page: mupdf.PDFPage, id: number, to: Rect4) {
   const a = findAnnot(page, id)
   const v = viewOf(a)
   if (v.locked) throw new Error("这个批注已被锁定，不能移动")
@@ -210,25 +285,26 @@ export function moveAnnot(page: mupdf.PDFPage, id: number, to: Rect4) {
   const sy = fh > 0.01 ? (to[3] - to[1]) / fh : 1
   const map = (p: ArrayLike<number>): Point => [to[0] + (p[0] - from[0]) * sx, to[1] + (p[1] - from[1]) * sy]
   const type = v.type
-  if (type === "Line") {
-    const [p, q] = a.getLine()
-    a.setLine(map(p) as unknown as mupdf.Point, map(q) as unknown as mupdf.Point)
-  } else if (type === "Ink") {
-    a.setInkList(a.getInkList().map((s) => s.map(map)) as unknown as mupdf.Point[][])
-  } else if (type === "Polygon" || type === "PolyLine") {
-    a.setVertices(a.getVertices().map(map) as unknown as mupdf.Point[])
-  } else if (type === "Text" || type === "FileAttachment" || type === "Sound") {
-    // 图标大小固定，只移动
-    const r = a.getRect()
-    const dx = to[0] - from[0]
-    const dy = to[1] - from[1]
-    a.setRect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy])
-  } else {
-    const r = a.getRect()
-    const p = map([r[0], r[1]])
-    const q = map([r[2], r[3]])
-    a.setRect([p[0], p[1], q[0], q[1]])
-  }
-  a.setModificationDate(new Date())
-  a.update()
+  if (type === "FreeText") throw new Error("文本框要重新排字，请用 editTextBox")
+  updateKeeping(doc, a, () => {
+    if (type === "Line") {
+      const [p, q] = a.getLine()
+      a.setLine(map(p) as unknown as mupdf.Point, map(q) as unknown as mupdf.Point)
+    } else if (type === "Ink") {
+      a.setInkList(a.getInkList().map((s) => s.map(map)) as unknown as mupdf.Point[][])
+    } else if (type === "Polygon" || type === "PolyLine") {
+      a.setVertices(a.getVertices().map(map) as unknown as mupdf.Point[])
+    } else if (type === "Text" || type === "FileAttachment" || type === "Sound") {
+      // 图标大小固定，只移动
+      const r = a.getRect()
+      const dx = to[0] - from[0]
+      const dy = to[1] - from[1]
+      a.setRect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy])
+    } else {
+      const r = a.getRect()
+      const p = map([r[0], r[1]])
+      const q = map([r[2], r[3]])
+      a.setRect([p[0], p[1], q[0], q[1]])
+    }
+  })
 }

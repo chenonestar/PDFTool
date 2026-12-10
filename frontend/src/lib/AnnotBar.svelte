@@ -1,31 +1,59 @@
 <script lang="ts">
-  // 批注工具条：选子工具；设颜色、透明度。选中了批注时，颜色和透明度改的是这个批注。
+  // 批注工具条：第一行选子工具；第二行设颜色、透明度、线宽、文本框字体等。
+  // 选中了批注时，第二行改的是这个批注。
   import type { AnnotStyle, AnnotView } from "../engine/annots.ts"
-  import { annotForm, hexOf, isMarkup, isShape, OPACITIES, PALETTE, rememberAnnot, rgbOf, SUBS, WIDTHS, type AnnotSub } from "./annot.svelte"
+  import type { TextBoxSpec } from "../engine/textbox.ts"
+  import { annotForm, FILLS, hexOf, isMarkup, isShape, OPACITIES, PALETTE, rememberAnnot, rgbOf, SIZES, SUBS, TEXTS, WIDTHS, type AnnotSub } from "./annot.svelte"
+  import type { FontChoice } from "./types"
 
   interface Props {
     selected: AnnotView | null
     busy: boolean
+    fonts: FontChoice[]
     onstyle: (s: AnnotStyle) => void
+    onbox: (s: Partial<TextBoxSpec>) => void
     ondelete: () => void
+    onedit: () => void
     onsub: (s: AnnotSub) => void
   }
-  let { selected, busy, onstyle, ondelete, onsub }: Props = $props()
+  let { selected, busy, fonts, onstyle, onbox, ondelete, onedit, onsub }: Props = $props()
 
   const sub = $derived(annotForm.sub)
   const tool = $derived(sub === "pointer" ? null : annotForm.styles[sub])
+  // 文本框：选中的文本框，或者文本框工具
+  const box = $derived(selected ? selected.box : sub === "textbox" ? annotForm.styles.textbox : null)
+  const boxColor = $derived(selected?.box ? hexOf(selected.box.color) : null)
   // 正在设置的颜色 / 透明度：选中的批注，或者当前工具
-  const color = $derived(selected ? hexOf(selected.color) : (tool?.color ?? "#000000"))
+  const color = $derived(selected ? (boxColor ?? hexOf(selected.color)) : (tool?.color ?? "#000000"))
   const opacity = $derived(selected ? Math.round(selected.opacity * 100) : (tool?.opacity ?? 100))
-  const colorOn = $derived(selected ? !selected.locked && !!selected.color : !!tool)
-  const opacityOn = $derived(selected ? !selected.locked : !!tool)
-  // 线宽：绘图工具，或选中的批注有边框（矩形、直线、画笔等）
+  const locked = $derived(selected?.locked ?? false)
+  const colorOn = $derived(selected ? !locked && (!!selected.color || !!selected.box) : !!tool)
+  const opacityOn = $derived(selected ? !locked : !!tool)
+  // 线宽：绘图工具，或选中的批注有边框（矩形、直线、画笔等）；文本框用“边框”勾选
   const width = $derived(selected ? selected.width : (tool?.width ?? null))
-  const showWidth = $derived(selected ? selected.width !== null && !isMarkup(annotTypeSub(selected.type)) : tool?.width !== undefined)
+  const showWidth = $derived(selected ? selected.width !== null && !selected.box && !isMarkup(annotTypeSub(selected.type)) : tool?.width !== undefined)
   function annotTypeSub(t: string): AnnotSub {
     return ({ Highlight: "highlight", Underline: "underline", StrikeOut: "strike", Squiggly: "squiggly" } as Record<string, AnnotSub>)[t] ?? "pointer"
   }
-  const groups = [SUBS.slice(0, 1), SUBS.filter((s) => isMarkup(s.id)), SUBS.filter((s) => isShape(s.id))]
+  const groups = [SUBS.slice(0, 1), SUBS.filter((s) => isMarkup(s.id)), SUBS.filter((s) => isShape(s.id)), SUBS.filter((s) => TEXTS.includes(s.id))]
+
+  // 文本框的字体、字号、边框、底色
+  const boxFont = $derived(selected?.box ? selected.box.fontId : (annotForm.styles.textbox.fontId ?? ""))
+  const boxSize = $derived(selected?.box ? selected.box.size : (annotForm.styles.textbox.size ?? 12))
+  const boxBorder = $derived(selected?.box ? selected.box.border : (annotForm.styles.textbox.border ?? true))
+  const boxFill = $derived(selected?.box ? (selected.box.fill ? hexOf(selected.box.fill) : "") : (annotForm.styles.textbox.fill ?? ""))
+  function setBox(patch: { fontId?: string; size?: number; border?: boolean; fill?: string }) {
+    if (selected?.box) {
+      const p: Partial<TextBoxSpec> = {}
+      if (patch.fontId !== undefined) p.fontId = patch.fontId
+      if (patch.size !== undefined) p.size = patch.size
+      if (patch.border !== undefined) p.border = patch.border
+      if (patch.fill !== undefined) p.fill = patch.fill ? rgbOf(patch.fill) : null
+      return onbox(p)
+    }
+    Object.assign(annotForm.styles.textbox, patch)
+    rememberAnnot()
+  }
 
   function setColor(hex: string) {
     if (selected) return onstyle({ color: rgbOf(hex) })
@@ -47,67 +75,100 @@
   }
   const hint = $derived(
     selected
-      ? `已选中：${selected.label}${selected.locked ? "（已锁定，不能修改）" : ""}`
+      ? `已选中：${selected.label}${locked ? "（已锁定，不能修改）" : ""}`
       : sub === "pointer"
-        ? "点选页面上的批注"
+        ? "点选页面上的批注；双击修改文字或备注"
         : isMarkup(sub)
           ? "拖动鼠标选取要标记的文字"
           : sub === "ink"
             ? "按住鼠标书写"
-            : "在页面上拖动绘制",
+            : sub === "textbox"
+              ? "点一下或拖出一个框，然后输入文字"
+              : sub === "note"
+                ? "在要加便签的地方点一下"
+                : "在页面上拖动绘制",
   )
+  const editLabel = $derived(selected ? (selected.box ? "编辑文字" : selected.type === "Text" ? "编辑内容" : selected.contents ? "编辑备注" : "添加备注") : "")
+  const fontOptions = $derived(fonts.some((f) => f.id === boxFont) || !boxFont ? fonts : [{ id: boxFont, name: "（原字体）", family: "", cjk: true }, ...fonts])
 </script>
 
 <div class="annot-bar" data-testid="annot-bar">
-  {#each groups as g, gi (gi)}
-    <div class="seg" role="group" aria-label="批注工具">
-      {#each g as s (s.id)}
-        <button class:on={sub === s.id} title={s.title} onclick={() => onsub(s.id)} data-testid="annot-{s.id}">{s.label}</button>
-      {/each}
-    </div>
-  {/each}
-  <span class="sep"></span>
-  <span class="swatches" class:off={!colorOn} role="group" aria-label="颜色">
-    {#each PALETTE as c (c)}
-      <button
-        class="sw"
-        class:on={color.toLowerCase() === c}
-        style="background:{c}"
-        title={c}
-        aria-label={"颜色 " + c}
-        disabled={!colorOn || busy}
-        onclick={() => setColor(c)}
-        data-testid="annot-color"
-        data-color={c}
-      ></button>
+  <div class="row">
+    {#each groups as g, gi (gi)}
+      <div class="seg" role="group" aria-label="批注工具">
+        {#each g as s (s.id)}
+          <button class:on={sub === s.id} title={s.title} onclick={() => onsub(s.id)} data-testid="annot-{s.id}">{s.label}</button>
+        {/each}
+      </div>
     {/each}
-    <label class="custom" title="其他颜色">
-      <input type="color" value={color} disabled={!colorOn || busy} onchange={(e) => setColor((e.target as HTMLInputElement).value)} data-testid="annot-color-custom" />
-    </label>
-  </span>
-  <label class="op" title="不透明度">
-    不透明度
-    <select value={opacity} disabled={!opacityOn || busy} onchange={(e) => setOpacity(Number((e.target as HTMLSelectElement).value))} data-testid="annot-opacity">
-      {#each [...new Set([...OPACITIES, opacity])].sort((a, b) => b - a) as v (v)}
-        <option value={v}>{v}%</option>
+  </div>
+  <div class="row">
+    <span class="swatches" class:off={!colorOn} role="group" aria-label="颜色">
+      {#each PALETTE as c (c)}
+        <button
+          class="sw"
+          class:on={color.toLowerCase() === c}
+          style="background:{c}"
+          title={c}
+          aria-label={"颜色 " + c}
+          disabled={!colorOn || busy}
+          onclick={() => setColor(c)}
+          data-testid="annot-color"
+          data-color={c}
+        ></button>
       {/each}
-    </select>
-  </label>
-  {#if showWidth && width !== null}
-    <label class="op" title="线宽（磅）">
-      线宽
-      <select value={width} disabled={(selected?.locked ?? false) || busy} onchange={(e) => setWidth(Number((e.target as HTMLSelectElement).value))} data-testid="annot-width">
-        {#each [...new Set([...WIDTHS, width])].sort((a, b) => a - b) as v (v)}
-          <option value={v}>{v}</option>
+      <label class="custom" title="其他颜色">
+        <input type="color" value={color} disabled={!colorOn || busy} onchange={(e) => setColor((e.target as HTMLInputElement).value)} data-testid="annot-color-custom" />
+      </label>
+    </span>
+    <label class="op" title="不透明度">
+      不透明度
+      <select value={opacity} disabled={!opacityOn || busy} onchange={(e) => setOpacity(Number((e.target as HTMLSelectElement).value))} data-testid="annot-opacity">
+        {#each [...new Set([...OPACITIES, opacity])].sort((a, b) => b - a) as v (v)}
+          <option value={v}>{v}%</option>
         {/each}
       </select>
     </label>
-  {/if}
-  <span class="sep"></span>
-  <span class="hint" data-testid="annot-hint">{hint}</span>
-  {#if selected}
-    <button onclick={ondelete} disabled={busy || selected.locked} title="删除这个批注（Delete）" data-testid="annot-delete">删除</button>
-  {/if}
+    {#if showWidth && width !== null}
+      <label class="op" title="线宽（磅）">
+        线宽
+        <select value={width} disabled={locked || busy} onchange={(e) => setWidth(Number((e.target as HTMLSelectElement).value))} data-testid="annot-width">
+          {#each [...new Set([...WIDTHS, width])].sort((a, b) => a - b) as v (v)}
+            <option value={v}>{v}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+    {#if box}
+      <select class="font" value={boxFont} disabled={locked || busy} onchange={(e) => setBox({ fontId: (e.target as HTMLSelectElement).value })} title="字体" data-testid="annot-font">
+        {#each fontOptions as f (f.id)}
+          <option value={f.id}>{f.name}</option>
+        {/each}
+      </select>
+      <select value={boxSize} disabled={locked || busy} onchange={(e) => setBox({ size: Number((e.target as HTMLSelectElement).value) })} title="字号（磅）" data-testid="annot-size">
+        {#each [...new Set([...SIZES, boxSize])].sort((a, b) => a - b) as v (v)}
+          <option value={v}>{v}</option>
+        {/each}
+      </select>
+      <label class="op" title="文本框加边框（文字颜色）">
+        <input type="checkbox" checked={boxBorder} disabled={locked || busy} onchange={(e) => setBox({ border: (e.target as HTMLInputElement).checked })} data-testid="annot-border" />边框
+      </label>
+      <label class="op" title="文本框底色">
+        底色
+        <select value={boxFill} disabled={locked || busy} onchange={(e) => setBox({ fill: (e.target as HTMLSelectElement).value })} data-testid="annot-fill">
+          {#each FILLS.some((x) => x.value === boxFill) ? FILLS : [...FILLS, { label: "原底色", value: boxFill }] as x (x.value)}
+            <option value={x.value}>{x.label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+    <span class="sep"></span>
+    <span class="hint" data-testid="annot-hint">{hint}</span>
+    {#if selected}
+      <button onclick={onedit} disabled={busy || locked} title="双击批注也可以" data-testid="annot-edit">{editLabel}</button>
+      <button onclick={ondelete} disabled={busy || locked} title="删除这个批注（Delete）" data-testid="annot-delete">删除</button>
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -118,9 +179,9 @@
     transform: translateX(-50%);
     z-index: 21;
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
     width: max-content;
     max-width: calc(100% - 24px);
     padding: 5px 8px;
@@ -130,6 +191,19 @@
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
     font-size: 13px;
     white-space: nowrap;
+  }
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .font {
+    max-width: 150px;
+  }
+  .annot-bar select {
+    font: inherit;
+    font-size: 13px;
   }
   .seg {
     display: inline-flex;

@@ -2,20 +2,25 @@
 import * as mupdf from "mupdf"
 import {
   addMarkup,
+  addNote,
   addShape,
   annotList,
   deleteAnnots,
+  findAnnot,
   MARKUP_LABELS,
   moveAnnot,
+  setAnnotContents,
   setAnnotStyle,
   SHAPE_LABELS,
   viewOf,
   type AnnotStyle,
   type AnnotView,
   type MarkupKind,
+  type Point,
   type ShapeGeom,
   type ShapeKind,
 } from "./annots.ts"
+import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from "./textbox.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
@@ -1475,12 +1480,58 @@ export class EditorDoc {
     return this.annotOp(i, "添加" + SHAPE_LABELS[kind], (p) => addShape(p, kind, geom, style, author))
   }
 
-  moveAnnot(i: number, id: number, to: Rect4) {
-    this.annotOp(i, "移动批注", (p) => moveAnnot(p, id, to))
+  async moveAnnot(i: number, id: number, to: Rect4) {
+    const a = findAnnot(this.doc.loadPage(i), id)
+    if (a.getType() === "FreeText") {
+      const v = viewOf(a)
+      if (v.locked) throw new Error("这个批注已被锁定，不能移动")
+      const b = v.bbox
+      // 只是平移：直接挪外观；大小变了要重新排字
+      if (Math.abs(to[2] - to[0] - (b[2] - b[0])) < 0.5 && Math.abs(to[3] - to[1] - (b[3] - b[1])) < 0.5)
+        return this.annotOp(i, "移动批注", (p) => translateBox(p, findAnnot(p, id), to))
+      return this.editTextBox(i, id, { rect: to }, "调整文本框")
+    }
+    this.annotOp(i, "移动批注", (p) => moveAnnot(this.doc, p, id, to))
   }
 
-  setAnnotStyle(i: number, id: number, style: AnnotStyle) {
-    this.annotOp(i, "修改批注", (p) => setAnnotStyle(p, id, style))
+  async setAnnotStyle(i: number, id: number, style: AnnotStyle) {
+    if (findAnnot(this.doc.loadPage(i), id).getType() === "FreeText") {
+      const spec: Partial<TextBoxSpec> = {}
+      if (style.color) spec.color = style.color
+      if (style.opacity !== undefined) spec.opacity = style.opacity
+      if (style.width !== undefined) spec.border = style.width > 0
+      return this.editTextBox(i, id, { spec }, "修改批注")
+    }
+    this.annotOp(i, "修改批注", (p) => setAnnotStyle(this.doc, p, id, style))
+  }
+
+  /** 改备注文字；文本框改的是框里的文字 */
+  async setAnnotContents(i: number, id: number, text: string) {
+    if (findAnnot(this.doc.loadPage(i), id).getType() === "FreeText") return this.editTextBox(i, id, { text }, "修改文本框")
+    this.annotOp(i, "修改备注", (p) => setAnnotContents(this.doc, p, id, text))
+  }
+
+  addNote(i: number, at: Point, text: string, style: AnnotStyle, author = ""): number {
+    return this.annotOp(i, "添加便签", (p) => addNote(p, at, text, style, author))
+  }
+
+  /** 文本框：rect 的高度不够时向下加高 */
+  async addTextBox(i: number, rect: Rect4, text: string, spec: TextBoxSpec, author = ""): Promise<number> {
+    if (!text.trim()) throw new Error("文本框是空的")
+    const shaper = await prepareBox(this.fonts, spec, text)
+    return this.annotOp(i, "添加文本框", (p) => writeBox(this.doc, p, null, rect, text, spec, shaper, author).getObject().asIndirect())
+  }
+
+  async editTextBox(i: number, id: number, patch: { text?: string; spec?: Partial<TextBoxSpec>; rect?: Rect4 }, name = "修改文本框") {
+    const a = findAnnot(this.doc.loadPage(i), id)
+    const v = viewOf(a)
+    if (v.locked) throw new Error("这个批注已被锁定，不能修改")
+    const spec = { ...boxSpecOf(a, ""), ...patch.spec }
+    const text = patch.text ?? a.getContents()
+    if (!text.trim()) throw new Error("文本框是空的")
+    const rect = patch.rect ?? v.bbox
+    const shaper = await prepareBox(this.fonts, spec, text)
+    this.annotOp(i, name, (p) => writeBox(this.doc, p, findAnnot(p, id), rect, text, spec, shaper))
   }
 
   deleteAnnots(i: number, ids: number[]) {
