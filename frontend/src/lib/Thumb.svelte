@@ -36,7 +36,7 @@
     if (!visible || k === key) return
     key = k
     engine.render(docId, index, scale * (window.devicePixelRatio || 1)).then((r) => {
-      if (key !== k) return
+      if (key !== k || !canvas) return
       canvas.width = r.width
       canvas.height = r.height
       canvas.getContext("2d")!.putImageData(new ImageData(r.data as Uint8ClampedArray<ArrayBuffer>, r.width, r.height), 0, 0)

@@ -379,6 +379,13 @@ function appearanceOf(a: mupdf.PDFAnnotation): mupdf.PDFObject | null {
 export function flattenAnnots(doc: mupdf.PDFDocument, page: mupdf.PDFPage, ids?: number[]): { done: number; skipped: number } {
   const want = ids ? new Set(ids) : null
   const list = annotList(page).filter((a) => !want || want.has(a.getObject().asIndirect()))
+  const { gone, skipped } = drawAppearances(doc, page, list)
+  if (gone.length) deleteAnnots(page, gone)
+  return { done: gone.length, skipped }
+}
+
+/** 把批注（或表单控件）的外观画进页面内容，返回画好的对象编号；调用方负责删除它们 */
+export function drawAppearances(doc: mupdf.PDFDocument, page: mupdf.PDFPage, list: mupdf.PDFAnnotation[]): { gone: number[]; skipped: number } {
   const pageObj = page.getObject()
   let ops = ""
   const gone: number[] = []
@@ -424,6 +431,5 @@ export function flattenAnnots(doc: mupdf.PDFDocument, page: mupdf.PDFPage, ids?:
     gone.push(o.asIndirect())
   }
   if (ops) addContent(doc, pageObj, ops, false)
-  if (gone.length) deleteAnnots(page, gone)
-  return { done: gone.length, skipped }
+  return { gone, skipped }
 }

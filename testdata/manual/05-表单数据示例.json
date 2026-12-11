@@ -1,0 +1,11 @@
+{
+  "说明": "PDFTool 表单数据示例：配合 05-表单.pdf 测试「导入数据」",
+  "fields": {
+    "name": "李小明",
+    "dept": "Sales",
+    "gender": "f",
+    "agree": true,
+    "memo": "这是从 JSON 导入的备注。\n第二行：中文、English、123 混排。",
+    "不存在的域": "导入时会提示文档里没有这个域"
+  }
+}

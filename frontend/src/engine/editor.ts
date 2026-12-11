@@ -28,6 +28,29 @@ import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type Plac
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
+import {
+  addField,
+  deleteField,
+  exportForm,
+  fieldList,
+  fieldTexts,
+  findWidget,
+  flattenForm,
+  importForm,
+  moveField,
+  needsOwnAppearance,
+  resetForm,
+  setFieldProps,
+  setFieldValue,
+  toggleField,
+  widgetList,
+  widgetTexts,
+  FIELD_LABELS,
+  type FieldProps,
+  type FieldView,
+  type FormData,
+  type NewFieldKind,
+} from "./forms.ts"
 import { makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
@@ -1583,6 +1606,113 @@ export class EditorDoc {
       }
       if (!done) throw new Error(skipped ? "这些批注没有外观，无法固化" : "没有可以固化的批注")
       return { done, skipped }
+    })
+  }
+
+  // ---- 表单（填写记入撤销记录） ----
+
+  /** 一页上的表单域 */
+  fields(i: number): FieldView[] {
+    return fieldList(this.doc.loadPage(i), this.doc)
+  }
+
+  /** 每页表单域的个数（没有表单时为空数组） */
+  formCounts(): number[] {
+    const af = this.doc.getTrailer().get("Root").get("AcroForm")
+    if (!af.isDictionary() || !af.get("Fields").isArray() || af.get("Fields").length === 0) return []
+    const out: number[] = []
+    for (let i = 0; i < this.pageCount; i++) out.push(widgetList(this.doc.loadPage(i)).length)
+    return out.some((n) => n) ? out : []
+  }
+
+  /** 表单外观用的字体：优先无衬线（微软雅黑、黑体） */
+  private formFontId(): string {
+    return this.fonts.fallbackChain({ font: "Microsoft YaHei", serif: false } as CharStyle)[0]?.id ?? ""
+  }
+
+  /** 填写文本框、下拉框、列表框（列表框多选时用换行分隔） */
+  async setFieldValue(i: number, id: number, value: string): Promise<FieldView> {
+    const w = findWidget(this.doc.loadPage(i), id)
+    const kind = w.getFieldType()
+    const texts = [value]
+    if (kind === "listbox" || kind === "combobox") texts.push(...fieldList(this.doc.loadPage(i), this.doc).find((f) => f.id === id)!.options)
+    const shaper = needsOwnAppearance(texts) ? await makeShaper(this.fonts, this.formFontId(), texts) : null
+    return this.annotOp(i, "填写表单", (p) => {
+      setFieldValue(this.doc, p, id, value, shaper)
+      return fieldList(p, this.doc).find((f) => f.id === id)!
+    })
+  }
+
+  /** 勾选 / 取消复选框，选中单选框 */
+  toggleField(i: number, id: number) {
+    this.annotOp(i, "填写表单", (p) => toggleField(p, id))
+  }
+
+  /** 文字里有中文时载入系统字体（自己生成表单外观用），否则 null */
+  private async formShaper(texts: string[]) {
+    return needsOwnAppearance(texts) ? makeShaper(this.fonts, this.formFontId(), texts) : null
+  }
+
+  private fieldView(i: number, id: number): FieldView {
+    const v = this.fields(i).find((f) => f.id === id)
+    if (!v) throw new Error("找不到这个表单域")
+    return v
+  }
+
+  /** 添加表单域，返回控件编号 */
+  async addField(i: number, kind: NewFieldKind, rect: Rect4, props: FieldProps = {}): Promise<number> {
+    const shaper = await this.formShaper([props.value ?? "", ...(props.options ?? [])])
+    return this.annotOp(i, "添加" + FIELD_LABELS[kind], (p) => addField(this.doc, p, kind, rect, props, shaper))
+  }
+
+  async setFieldProps(i: number, id: number, props: FieldProps): Promise<FieldView> {
+    const cur = this.fieldView(i, id)
+    const shaper = await this.formShaper([props.value ?? cur.value, ...(props.options ?? cur.options)])
+    return this.annotOp(i, "修改表单域", (p) => {
+      setFieldProps(this.doc, p, id, props, shaper)
+      return fieldList(p, this.doc).find((f) => f.id === id)!
+    })
+  }
+
+  async moveField(i: number, id: number, rect: Rect4) {
+    const shaper = await this.formShaper(widgetTexts(findWidget(this.doc.loadPage(i), id)))
+    this.annotOp(i, "移动表单域", (p) => moveField(this.doc, p, id, rect, shaper))
+  }
+
+  deleteField(i: number, id: number) {
+    this.annotOp(i, "删除表单域", (p) => deleteField(this.doc, p, id))
+  }
+
+  /** 导出表单数据（域名 → 值） */
+  exportForm(): FormData {
+    return exportForm(this.doc)
+  }
+
+  async importForm(data: FormData) {
+    const texts = Object.values(data).filter((v): v is string => typeof v === "string")
+    const shaper = await this.formShaper(texts)
+    return this.pageOp("导入表单数据", () => {
+      const r = importForm(this.doc, data, shaper)
+      // 什么也没填：抛出错误，操作作废，不留撤销记录
+      if (!r.done) throw new Error(r.unknown.length ? "文件里的表单域名称和这个文档对不上" : "没有可以填写的表单域")
+      return r
+    })
+  }
+
+  async resetForm() {
+    const shaper = await this.formShaper(fieldTexts(this.doc))
+    const n = this.pageOp("重置表单", () => resetForm(this.doc, shaper))
+    if (!n) throw new Error("没有表单域")
+    return n
+  }
+
+  async flattenForm(pages: number[]) {
+    const list = this.pageList(pages)
+    const shaper = await this.formShaper(fieldTexts(this.doc))
+    return this.pageOp("固化表单", () => {
+      const r = flattenForm(this.doc, list, shaper)
+      if (!r.done && !r.skipped) throw new Error("这些页上没有表单域")
+      return r
     })
   }
 
