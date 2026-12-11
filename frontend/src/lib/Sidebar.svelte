@@ -119,7 +119,7 @@
       anchor = i
       onjump(i)
     }
-    menu = { x: Math.min(e.clientX, window.innerWidth - 200), y: Math.max(4, Math.min(e.clientY, window.innerHeight - 330)) }
+    menu = { x: Math.min(e.clientX, window.innerWidth - 200), y: Math.max(4, Math.min(e.clientY, window.innerHeight - 360)) }
   }
 
   // 拖动缩略图调整顺序：拖到某页上半部分插到它前面，下半部分插到它后面
@@ -319,7 +319,6 @@
         {/if}
       </div>
       <button onclick={doExtract} disabled={pageOps.busy} title="把选中的页提取为新文件" data-testid="pg-extract">提取</button>
-      <button onclick={() => pageOps.ocr(targets)} disabled={pageOps.busy} title="文字识别（OCR）：让选中的扫描页可以搜索、复制" data-testid="pg-ocr">识别</button>
     </div>
     <div class="hint" data-testid="pg-sel" title="点缩略图选中；Ctrl 点选多页，Shift 连选；拖动调整顺序；右键更多操作">
       {sel.length > 1 ? `已选 ${sel.length} 页` : `第 ${targets[0] + 1} 页`} · 拖动可排序
@@ -421,6 +420,7 @@
     <button onclick={doImages}>在后面插入图片…</button>
     <hr />
     <button onclick={doExtract}>提取为新文件…</button>
+    <button onclick={() => ((menu = null), pageOps.ocr(targets))} data-testid="pg-ocr">文字识别（OCR）…</button>
     <button onclick={() => ((menu = null), selectAll())}>全选 (Ctrl+A)</button>
     <hr />
     <button class="danger" onclick={doRemove} disabled={targets.length >= tab.bounds.length} data-testid="pg-menu-delete">删除 (Delete)</button>
