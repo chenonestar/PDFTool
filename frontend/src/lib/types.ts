@@ -34,7 +34,7 @@ export interface FontChoice {
   cjk: boolean
 }
 
-export type Tool = "select" | "edit" | "add" | "image" | "redact" | "crop" | "annot" | "form"
+export type Tool = "select" | "edit" | "add" | "image" | "redact" | "crop" | "annot" | "form" | "ocr"
 
 export interface ImageView {
   id: number

@@ -1254,6 +1254,33 @@ console.log("== 表单：重置、导入导出、固化")
     const rh = d.search(1, "扫描件测试")[0]
     check(!!rh && rh.every((r) => r[0] >= rb[0] - 2 && r[2] <= rb[2] + 2 && r[1] >= rb[1] - 2 && r[3] <= rb[3] + 2), "旋转页上搜索命中位置对得上")
     check(new EditorDoc(fs.readFileSync(path.join(S, "01-通知-混合字体.pdf")), fonts).ocrPageState(0) === "text", "有正文的页判断为已有文字")
+
+    // 工具箱批量识别：加了打开密码的扫描件，生成的文件保留密码；原文件不变
+    const plain = toolbox.openFile(fs.readFileSync(path.join(S, "04-扫描件.pdf")))
+    const encBytes = toolbox.protect(plain.fid, { method: "aes-256", userPassword: "abc", ownerPassword: "", print: true, copy: true, edit: true, annotate: true }).bytes
+    toolbox.closeFile(plain.fid)
+    const ef = toolbox.openFile(encBytes)
+    toolbox.authFile(ef.fid, "abc")
+    check(toolbox.ocrStates(ef.fid).join() === "none,none", "工具箱：两页都需要识别")
+    const n1 = await toolbox.ocrPage(ef.fid, 1, be, dict, 200)
+    toolbox.ocrAbort(ef.fid)
+    let threw = false
+    try {
+      toolbox.ocrFinish(ef.fid)
+    } catch {
+      threw = true
+    }
+    check(n1 > 400 && threw, "停止后结果作废")
+    toolbox.ocrStates(ef.fid)
+    let tbChars = 0
+    for (const p of [0, 1]) tbChars += await toolbox.ocrPage(ef.fid, p, be, dict, 200)
+    const out = toolbox.ocrFinish(ef.fid)
+    check(out.pages === 2 && out.chars === tbChars && tbChars > 1000, `工具箱：识别 ${out.pages} 页 ${out.chars} 个字`)
+    check(toolbox.ocrStates(ef.fid).join() === "none,none", "原文件没有被改")
+    toolbox.closeFile(ef.fid)
+    const od = new mupdf.PDFDocument(out.bytes)
+    check(od.needsPassword() && od.authenticatePassword("abc") > 0, "生成的文件仍要打开密码")
+    check([0, 1].every((i) => od.loadPage(i).toStructuredText("").asText().replace(/\s+/g, "").includes("王五")), "生成的文件两页都有文字")
   }
 }
 

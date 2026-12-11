@@ -4,6 +4,7 @@
 // 编码 Identity-H，字码就是 Unicode（BMP），所有 CID 都映射到空字形，ToUnicode 原样映射回 Unicode。
 // 每个字单独用 Tm 定位、缩放到它在图上的位置和大小，选中时高亮和图上的字对得上。
 import * as mupdf from "mupdf"
+import { recognize, type OcrBackend } from "./ocr.ts"
 import { addResource } from "./stamp.ts"
 
 type Pt = [number, number]
@@ -189,4 +190,75 @@ export function writeOcrLayer(doc: mupdf.PDFDocument, page: mupdf.PDFPage, lines
   mine.put(MARK, true)
   arr.push(mine)
   pageObj.put("Contents", arr)
+}
+
+/** 页面上至少有这么多字才算“已有文字”，OCR 时默认跳过 */
+const OCR_TEXT_MIN = 30
+
+/** 页面上的文字情况：ocr = 已有 OCR 文字层；text = 有正文；none = 没有文字（扫描件） */
+export function ocrPageState(doc: mupdf.PDFDocument, i: number): "ocr" | "text" | "none" {
+  const page = doc.loadPage(i)
+  if (hasOcrLayer(page.getObject())) return "ocr"
+  const st = page.toStructuredText("")
+  const n = st.asText().replace(/\s/g, "").length
+  st.destroy()
+  return n >= OCR_TEXT_MIN ? "text" : "none"
+}
+
+/**
+ * 识别一页：按 dpi 渲染页面内容（不含批注、表单），返回页面坐标下的文字行。不改文档。
+ * rect：只识别页面上的这块区域（区域识别）
+ */
+export async function ocrRecognizePage(
+  doc: mupdf.PDFDocument,
+  i: number,
+  backend: OcrBackend,
+  dict: string[],
+  dpi = 200,
+  rect?: [number, number, number, number],
+): Promise<PageOcrLine[]> {
+  const page = doc.loadPage(i)
+  const b = rect ?? page.getBounds()
+  const w = b[2] - b[0]
+  const h = b[3] - b[1]
+  if (w <= 1 || h <= 1) return []
+  // 像素上限：长边 4000、总数 1600 万
+  let scale = dpi / 72
+  scale *= Math.min(1, 4000 / (Math.max(w, h) * scale), Math.sqrt(16e6 / (w * h * scale * scale)))
+  const m = mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(scale, scale))
+  const W = Math.max(1, Math.round(w * scale))
+  const H = Math.max(1, Math.round(h * scale))
+  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], false)
+  pix.clear(255)
+  const dev = new mupdf.DrawDevice(mupdf.Matrix.identity, pix)
+  page.runPageContents(dev, m)
+  dev.close()
+  dev.destroy()
+  const stride = pix.getStride()
+  const src = pix.getPixels()
+  const data = new Uint8Array(W * H * 4)
+  for (let y = 0; y < H; y++)
+    for (let x = 0, si = y * stride, di = y * W * 4; x < W; x++, si += 3, di += 4) {
+      data[di] = src[si]
+      data[di + 1] = src[si + 1]
+      data[di + 2] = src[si + 2]
+      data[di + 3] = 255
+    }
+  pix.destroy()
+  const detMaxSide = Math.min(2560, Math.max(1600, Math.round(Math.max(W, H) * 0.68)))
+  const lines = await recognize({ data, width: W, height: H }, backend, dict, { detMaxSide })
+  const toPage = ([x, y]: [number, number]): [number, number] => [b[0] + x / scale, b[1] + y / scale]
+  return lines.map((l) => ({ text: l.text, quad: l.quad.map(toPage) as PageOcrLine["quad"], chars: l.chars }))
+}
+
+/** 把识别结果写成文字层（lines 为空的页只删掉旧的文字层），返回写入的字数 */
+export function applyOcr(doc: mupdf.PDFDocument, results: { page: number; lines: PageOcrLine[] }[]): number {
+  const pages = results.map((r) => doc.loadPage(r.page))
+  const font = ocrFont(doc, pages.map((p) => p.getObject()))
+  let chars = 0
+  results.forEach((r, k) => {
+    writeOcrLayer(doc, pages[k], r.lines, font)
+    for (const l of r.lines) chars += l.chars.length
+  })
+  return chars
 }

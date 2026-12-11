@@ -939,6 +939,8 @@
     toolboxOpen = false
     tool = t
     cropDraft = null
+    ocrArea = null
+    ocrMenu = false
     imageSel = null
     annotSel = null
     annotEdit = null
@@ -1338,6 +1340,7 @@
   async function openOcr(picked: number[] = []) {
     if (!tab || busy) return
     addOpen = false
+    ocrMenu = false
     ocrAsk = { scope: picked.length > 1 ? "picked" : "all", range: "", picked: picked.length > 1 ? picked : [], skip: true, status: null, err: "" }
     try {
       const st = await ocrStatus()
@@ -1412,6 +1415,41 @@
     }
   }
 
+  // 区域识别：框选一块，识别出文字后可以修改、复制
+  let ocrMenu = $state(false)
+  let ocrArea: { page: number; rect: Rect4; text: string; running: boolean; err: string; seq: number } | null = $state(null)
+  let ocrAreaSeq = 0
+
+  async function recognizeArea(page: number, rect: Rect4) {
+    const t = tab
+    if (!t || ocrArea?.running) return
+    const seq = ++ocrAreaSeq
+    ocrArea = { page, rect, text: "", running: true, err: "", seq }
+    say("正在识别框里的文字…")
+    try {
+      const st = await ocrStatus(true)
+      if (!st.available || st.error) throw new Error(st.error || "无法使用文字识别")
+      // 区域一般不大，用 300 DPI 识别小字更准
+      const lines = await engine.ocrPage(t.docId, page, 300, rect)
+      if (ocrArea?.seq !== seq) return // 已经退出了
+      ocrArea.text = lines.map((l) => l.text).join("\n")
+      ocrArea.running = false
+      const n = [...ocrArea.text.replace(/\s/g, "")].length
+      say(n ? `识别出 ${n} 个字，可以修改后复制` : "", n ? "" : "框里没有识别出文字")
+    } catch (e) {
+      if (ocrArea?.seq !== seq) return
+      ocrArea.running = false
+      ocrArea.err = (e as Error).message
+      say("", "文字识别失败：" + ocrArea.err)
+    }
+  }
+
+  async function copyArea() {
+    if (!ocrArea?.text) return
+    await copyText(ocrArea.text)
+    say(`已复制 ${[...ocrArea.text.replace(/\s/g, "")].length} 个字`)
+  }
+
   async function removeOcr() {
     const t = tab
     const a = ocrAsk
@@ -1460,6 +1498,11 @@
       if (e.key === "Escape") formFlattenAsk = null
       return
     }
+    if (ocrAsk) {
+      if (e.key === "Escape" && !busy) ocrAsk = null
+      return
+    }
+    if (ocrRun) return
     const target = e.target as HTMLElement
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
@@ -1512,6 +1555,8 @@
       else if (annotSel) annotSel = null
       else if (formAdding) formAdding = null
       else if (formSel) formSel = null
+      else if (tool === "ocr" && ocrArea && !ocrArea.running) ocrArea = null
+      else if (tool === "ocr") setTool("select")
       else return
     } else return
     e.preventDefault()
@@ -1711,9 +1756,19 @@
       <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
-    <button onclick={() => openOcr()} disabled={!tab || busy} title="文字识别（OCR）：识别扫描件里的文字，让它可以搜索、选择复制，页面看起来不变" data-testid="ocr-btn"
-      >文字识别</button
-    >
+    <div class="menu-wrap">
+      <button class:on={tool === "ocr"} onclick={() => (ocrMenu = !ocrMenu)} disabled={!tab || busy} title="文字识别（OCR）：识别扫描件里的文字" data-testid="ocr-btn">文字识别 ▾</button>
+      {#if ocrMenu && tab}
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+        <div class="menu-bg" onclick={() => (ocrMenu = false)}></div>
+        <div class="menu small" data-testid="ocr-menu">
+          <button class="mi" onclick={() => openOcr()} title="识别整页，叠加不可见的文字层，页面看起来不变，可以搜索、选择复制" data-testid="ocr-pages"
+            ><span class="ck"></span>整页识别（生成可搜索 PDF）…</button
+          >
+          <button class="mi" onclick={() => setTool("ocr")} title="在页面上拖出一个框，识别框里的文字，修改后复制" data-testid="ocr-area"><span class="ck"></span>框选识别文字</button>
+        </div>
+      {/if}
+    </div>
     <span class="grow"></span>
     <button class:on={toolboxOpen} onclick={() => (toolboxOpen ? (toolboxOpen = false) : openToolbox())} title="工具箱：合并、拆分等批量处理" data-testid="toolbox-btn"
       >工具箱</button
@@ -1766,6 +1821,8 @@
             onadd={addAt}
             {imageOps}
             {onmark}
+            ocrRect={ocrArea}
+            onocr={recognizeArea}
             crop={cropDraft}
             oncrop={(page, rect) => {
               cropDraft = { page, rect }
@@ -1811,6 +1868,31 @@
             <button onclick={() => (cropDraft = null)} disabled={!cropDraft}>清除框</button>
             <button class="primary" onclick={() => applyCrop(true)} disabled={busy || !cropDraft} data-testid="crop-apply">裁剪</button>
           </div>
+        {/if}
+        {#if tool === "ocr" && tab}
+          <div class="redact-bar cropbar" data-testid="ocr-bar">
+            {#if !ocrArea}
+              <span class="rb-hint">在页面上拖出一个框，识别框里的文字</span>
+            {:else if ocrArea.running}
+              <span class="rb-hint">正在识别第 {ocrArea.page + 1} 页框里的文字…</span>
+            {:else if ocrArea.err}
+              <span class="rb-hint warn">⚠ {ocrArea.err}</span>
+            {:else}
+              <span class="rb-count">识别出 {[...ocrArea.text.replace(/\s/g, "")].length} 个字；可以再框别处</span>
+            {/if}
+            <span class="sep"></span>
+            <button onclick={() => setTool("select")} data-testid="ocr-exit">退出 (Esc)</button>
+          </div>
+          {#if ocrArea && !ocrArea.running && !ocrArea.err}
+            <div class="ocrpanel" data-testid="ocr-result">
+              <textarea bind:value={ocrArea.text} rows="6" spellcheck="false" placeholder="框里没有识别出文字" data-testid="ocr-text"></textarea>
+              <div class="row">
+                <span class="hint">可以先修改再复制；识别结果不会写进文件</span>
+                <button class="ghost" onclick={() => (ocrArea = null)}>关闭</button>
+                <button class="primary" onclick={copyArea} disabled={!ocrArea.text.trim()} data-testid="ocr-copy">复制</button>
+              </div>
+            </div>
+          {/if}
         {/if}
         {#if tool === "form"}
           <FormBar
@@ -2529,6 +2611,36 @@
   }
   .cropbar {
     border-color: var(--line);
+  }
+  .rb-hint.warn {
+    color: var(--warn);
+  }
+  .ocrpanel {
+    position: absolute;
+    top: 52px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 21;
+    width: min(560px, calc(100% - 32px));
+    padding: 10px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+  }
+  .ocrpanel textarea {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    font-size: 14px;
+    line-height: 1.6;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    resize: vertical;
+  }
+  .ocrpanel .row {
+    margin-top: 8px;
   }
   .redact-bar input.range {
     width: 90px;

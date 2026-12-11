@@ -393,6 +393,18 @@ const methods = {
   async tbStamp(fid: number, pages: number[], kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, image?: ArrayBuffer) {
     return toolbox.stamp(fid, pages, kind, spec, await fonts(), image ? new Uint8Array(image) : undefined)
   },
+  tbOcrStates(fid: number) {
+    return toolbox.ocrStates(fid)
+  },
+  async tbOcrPage(fid: number, page: number, dpi: number) {
+    return toolbox.ocrPage(fid, page, ocrBackend, await dict(), dpi)
+  },
+  tbOcrFinish(fid: number) {
+    return toolbox.ocrFinish(fid)
+  },
+  tbOcrAbort(fid: number) {
+    toolbox.ocrAbort(fid)
+  },
   close(id: number) {
     docs.get(id)?.doc.destroy()
     docs.delete(id)
