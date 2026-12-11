@@ -1605,6 +1605,90 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
     check(doc.loadPage(0).getWidgets().length === 0 && doc.loadPage(0).toStructuredText("").asText().includes("王五"), "保存后：没有表单，填的字在页面里")
   }
 }
+console.log("== 文字识别（OCR）")
+{
+  const mupdf = await import("mupdf")
+  const src = path.join(OUT, `扫描件-${Date.now()}.pdf`)
+  fs.copyFileSync(path.join(ROOT, "testdata/samples/04-扫描件.pdf"), src)
+  await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  const st = await (await fetch(BASE + "/api/ocr/status")).json()
+  if (!st.available) {
+    console.log("  - 跳过：没有 OCR 文件（scripts/fetch-ocr.sh build/ocr linux）")
+  } else {
+    // 识别前搜不到
+    await page.keyboard.press("Control+f")
+    await page.getByTestId("search-input").fill("王五")
+    await page.getByTestId("search-input").press("Enter")
+    await page.waitForFunction(() => /没有找到/.test(document.querySelector('[data-testid="search-info"]')?.innerText ?? ""))
+    check(true, "识别前搜不到「王五」：" + (await page.getByTestId("search-info").innerText()))
+    await page.keyboard.press("Escape")
+
+    await page.getByTestId("ocr-btn").click()
+    await page.getByTestId("ocr-dialog").waitFor()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="ocr-go"]')?.disabled)
+    check(await page.getByTestId("ocr-all").isChecked(), "默认识别全部页")
+    check(await page.getByTestId("ocr-skip").isChecked(), "默认跳过已有文字的页")
+    await page.screenshot({ path: path.join(OUT, "40-OCR对话框.png") })
+    const s0 = await seq()
+    await page.getByTestId("ocr-go").click()
+    await page.getByTestId("ocr-progress").waitFor()
+    await page.screenshot({ path: path.join(OUT, "41-OCR进度.png") })
+    await page.waitForFunction(
+      (s0) => Number(document.querySelector('[data-testid="status"]').dataset.seq) > s0 && /已识别第 1-2 页/.test(document.querySelector('[data-testid="status"]').innerText),
+      s0,
+      { timeout: 60000 },
+    )
+    check(true, await status())
+    check((await page.getByTestId("ocr-progress").count()) === 0, "进度框关闭")
+    check((await page.title()).startsWith("●"), "文档变为未保存")
+    await page.keyboard.press("Control+f")
+    await page.getByTestId("search-input").fill("王五")
+    await page.getByTestId("search-input").press("Enter")
+    await page.waitForFunction(() => /\d+ \/ 4$/.test(document.querySelector('[data-testid="search-info"]')?.innerText ?? ""))
+    check(true, "识别后搜到「王五」：" + (await page.getByTestId("search-info").innerText()))
+    await page.screenshot({ path: path.join(OUT, "42-OCR后搜索.png") })
+    await page.keyboard.press("Escape")
+
+    // 再点识别：都已识别过，提示
+    await page.getByTestId("ocr-btn").click()
+    await page.getByTestId("ocr-dialog").waitFor()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="ocr-go"]')?.disabled)
+    await page.getByTestId("ocr-go").click()
+    await page.getByTestId("ocr-err").waitFor()
+    check((await page.getByTestId("ocr-err").innerText()).includes("已经有文字"), "全都识别过时提示：" + (await page.getByTestId("ocr-err").innerText()))
+    // 删除当前页的文字层
+    await page.getByTestId("ocr-current").check()
+    await act(() => page.getByTestId("ocr-remove").click(), /已删除 1 页的 OCR 文字层/)
+    check(true, await status())
+    await act(() => page.keyboard.press("Control+z"), /撤销/)
+    // 缩略图选两页 → 识别按钮带入“选中的页”
+    await page.getByTestId("side-thumbs").click().catch(() => {})
+    const thumbs = page.locator("[data-thumb]")
+    if ((await thumbs.count()) >= 2) {
+      await thumbs.nth(0).click()
+      await thumbs.nth(1).click({ modifiers: ["Shift"] })
+      await page.getByTestId("pg-ocr").click()
+      await page.getByTestId("ocr-dialog").waitFor()
+      check(await page.getByTestId("ocr-picked").isChecked(), "缩略图多选后打开：范围是选中的 2 页")
+      await page.getByTestId("ocr-skip").uncheck()
+      const s1 = await seq()
+      await page.getByTestId("ocr-go").click()
+      await page.getByTestId("ocr-progress").waitFor()
+      await page.getByTestId("ocr-cancel").click()
+      await page.waitForFunction((s1) => Number(document.querySelector('[data-testid="status"]').dataset.seq) > s1 && /已取消/.test(document.querySelector('[data-testid="status"]').innerText), s1, {
+        timeout: 60000,
+      })
+      check(/已取消，已识别第 1 页/.test(await status()), "中途停止：已识别的页保留：" + (await status()))
+    } else check(false, "缩略图没找到")
+    await act(() => page.keyboard.press("Control+s"), /已保存/)
+    {
+      const doc = new mupdf.PDFDocument(fs.readFileSync(src))
+      const txt = [0, 1].map((i) => doc.loadPage(i).toStructuredText("").asText().replace(/\s+/g, ""))
+      check(txt.every((x) => x.includes("为贯彻落实年度工作部署")) && txt.every((x) => (x.match(/王五/g) ?? []).length === 2), "保存后：两页都有文字层，文字不重复")
+    }
+  }
+}
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

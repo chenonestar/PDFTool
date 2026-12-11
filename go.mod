@@ -3,6 +3,7 @@ module pdftool
 go 1.26.0
 
 require (
+	github.com/ebitengine/purego v0.9.0
 	github.com/wailsapp/go-webview2 v1.0.22
 	github.com/wailsapp/wails/v2 v2.17.1
 	golang.org/x/sys v0.50.0

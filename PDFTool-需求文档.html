@@ -128,9 +128,9 @@
 <header>
   <h1><span>PDFTool</span> 需求文档</h1>
   <div class="meta">
-    <div>版本：<b>v1.0</b></div>
-    <div>日期：<b>2026-11-25</b></div>
-    <div>状态：<b>阶段 2 开发完成，待 Windows 实测</b></div>
+    <div>版本：<b>v1.1</b></div>
+    <div>日期：<b>2026-12-11</b></div>
+    <div>状态：<b>阶段 6（OCR）开发中</b></div>
     <div>使用范围：<b>个人自用</b></div>
   </div>
 </header>
@@ -179,9 +179,10 @@
 ├── PDFTool.exe              <span class="c"># 主程序（Wails 打包，前端资源内嵌）</span>
 ├── webview2/                <span class="c"># 可选，默认不带：WebView2 固定版本运行时，仅系统缺少 WebView2 时使用</span>
 ├── ocr/                     <span class="c"># OCR 模型与运行库</span>
-│   ├── onnxruntime.dll      <span class="c"># 仅 Go 端推理方案需要，见 3.1</span>
-│   ├── det.onnx             <span class="c"># 文字检测模型</span>
-│   ├── rec.onnx             <span class="c"># 文字识别模型</span>
+│   ├── onnxruntime.dll      <span class="c"># ONNX Runtime CPU 版（Go 端推理，见 3.1）</span>
+│   ├── msvcp140*.dll 等      <span class="c"># onnxruntime.dll 依赖的 VC++ 运行库，随程序带上，不要求另装</span>
+│   ├── det.onnx             <span class="c"># 文字检测模型（PP-OCRv4 mobile）</span>
+│   ├── rec.onnx             <span class="c"># 文字识别模型（PP-OCRv4 mobile）</span>
 │   └── keys.txt             <span class="c"># 字典</span>
 └── data/                    <span class="c"># 程序首次运行时自动创建</span>
     ├── settings.json        <span class="c"># 设置</span>
@@ -222,9 +223,9 @@
   <tr><td class="nowrap">前端</td><td>Vite + TypeScript + Svelte</td><td>Svelte 5（已确定）</td></tr>
   <tr><td class="nowrap">PDF 引擎</td><td>MuPDF（mupdf.js，WASM）</td><td>在前端的 Web Worker 中运行，负责渲染、结构化文字提取、内容编辑、批注、表单、页面操作、保存。放在 Worker 里，处理大文件时界面不卡。撤销 / 重做使用 MuPDF 自带的 journal（操作日志）机制</td></tr>
   <tr><td class="nowrap">中文字体</td><td>系统字体</td><td>由 Go 后端从 <code>C:\Windows\Fonts</code>（及用户字体目录）读取宋体、黑体、微软雅黑、楷体等，不打包大字体；保存时只嵌入用到的字（字体子集化），控制文件体积。注意宋体（<code>simsun.ttc</code>）、微软雅黑（<code>msyh.ttc</code>）等是 TTC 字体集合，加载时要指定子字体索引。MuPDF 只能对 TrueType 轮廓的字体做子集化，CFF 轮廓（OpenType/PostScript，如思源 / Noto）会整个嵌入，因此写入时优先 TrueType 字体</td></tr>
-  <tr><td class="nowrap">Go 后端</td><td>Go 标准库 + Wails 绑定</td><td>文件读写、覆盖保存与备份、系统字体枚举与读取、OCR 推理（如采用 Go 端方案）、调用 Office/WPS 转换、打印、命令行参数（支持双击 PDF 用本程序打开）、设置存储</td></tr>
+  <tr><td class="nowrap">Go 后端</td><td>Go 标准库 + Wails 绑定</td><td>文件读写、覆盖保存与备份、系统字体枚举与读取、OCR 推理、调用 Office/WPS 转换、打印、命令行参数（支持双击 PDF 用本程序打开）、设置存储</td></tr>
   <tr><td class="nowrap">文件传输</td><td>Wails AssetServer 自定义 Handler</td><td>Wails 绑定调用会把 <code>[]byte</code> 转成 base64 JSON 传递，大文件又慢又占内存。PDF、字体等二进制数据一律走 AssetServer 的自定义 Handler：前端用 <code>fetch</code> 直接取得 ArrayBuffer，保存时以 POST 回传。绑定调用只传路径、参数等小数据</td></tr>
-  <tr><td class="nowrap">OCR</td><td>PaddleOCR（PP-OCR）模型 + ONNX Runtime</td><td>中文识别准确率明显好于 Tesseract。推理位置两种方案待阶段 6 前实测决定：<br>① <b>Go 端</b>：速度快；但常见的 Go 绑定（如 onnxruntime_go）依赖 cgo，需要 MinGW 工具链，构建变复杂（Wails v2 在 Windows 上本身不需要 cgo）；<br>② <b>前端</b>：用 onnxruntime-web（WASM）在 Worker 中推理，免 cgo，发布更简单，不需要 <code>onnxruntime.dll</code>，但速度较慢</td></tr>
+  <tr><td class="nowrap">OCR</td><td>PaddleOCR（PP-OCR）模型 + ONNX Runtime</td><td>中文识别准确率明显好于 Tesseract。采用 PP-OCRv4 mobile 模型（检测 4.7MB + 识别 10.9MB）。<br><b>已确定：Go 端推理</b>（阶段 6 选型验证，4 核、200 DPI 扫描页）：<br>① Go 端原生 ONNX Runtime：每页约 1.6 秒；<code>onnxruntime.dll</code>（CPU 版）14.2MB；<b>不用 cgo</b>——Windows 上直接 LoadLibrary 加载 DLL、按 C API 函数表调用（其他系统用 purego），构建和以前一样不需要 MinGW；<br>② 前端 onnxruntime-web（WASM）：单线程每页约 10.9 秒，4 线程约 3.9 秒（还要求 WebView2 开启跨源隔离），wasm 文件 14.8MB，体积与 ① 相当；<br>两种方案识别结果相同（字准确率 99.0%–99.7%）。Go 端快约 2.5 倍、体积不增加，因此选 ①。<br>分工：前端 Worker 做前后处理（缩放、找文字行、裁剪拉正、CTC 解码、写文字层），Go 端只跑模型；图片以 RGB 原始字节经 AssetServer 的 <code>/api/ocr/</code> 接口传递，不走 base64</td></tr>
   <tr><td class="nowrap">Office 转 PDF</td><td>COM 自动化</td><td>调用本机已安装的 Microsoft Office 或 WPS 导出 PDF；本机没装时该功能不可用</td></tr>
   <tr><td class="nowrap">打印</td><td>WebView2 打印预览</td><td>页面由 Worker 渲染成图片（150–300 DPI），按每页实际尺寸排好后调用 WebView2 的打印（与 Edge 相同的打印流程，适配各种打印机驱动），在打印预览里选择打印机、页码、份数、方向、缩放。曾尝试由 Go 直接调用 Windows GDI 输出位图，实测在部分打印机驱动上会丢失内容，已放弃</td></tr>
 </table>
@@ -461,6 +462,7 @@
   <div class="body">
     <h4>OCR</h4>
     <p>先做 OCR 推理放置位置的选型验证：Go 端（onnxruntime + cgo）与前端（onnxruntime-web）各跑一遍，比较速度、构建复杂度和发布体积，再实现 4.6 节功能。</p>
+    <p>进度：选型已完成，采用 Go 端推理且不用 cgo（结果见 3.1 节）。分 3 步：① 可搜索 PDF（工具栏「文字识别」，或缩略图多选后点「识别」：全部 / 当前页 / 选中的页 / 指定页码，标准 200 DPI 或高精度 300 DPI，默认跳过已有文字的页；识别后在页面上叠加不可见的文字层，看起来不变，可以搜索、选择复制，旋转过的页也对得上；显示进度，可中途停止并保留已识别的页；可撤销；可删除文字层；重新识别会替换旧的文字层）——已完成；② 区域识别、工具箱批量 OCR；③ 识别后编辑（转成真实文字）。</p>
   </div>
 </div>
 <div class="phase">
@@ -478,7 +480,7 @@
   <tr><td>正文编辑效果达不到预期</td><td>核心功能体验差</td><td>阶段 0 先用真实文件验证；不达标时降级为"擦除原文字 + 原位重写"的方式</td></tr>
   <tr><td>原 PDF 字体是子集，缺字</td><td>新输入的字显示不出来</td><td>自动回退到相近的系统中文字体；保存时嵌入新字体子集</td></tr>
   <tr><td>mupdf.js 在 WebView2 中处理大文件的性能和内存</td><td>大文件卡顿</td><td>在 Worker 中运行；按需渲染；阶段 0 顺带测试大文件</td></tr>
-  <tr><td>OCR 模型体积与识别精度</td><td>程序变大或识别不准</td><td>采用 PP-OCR 轻量模型；阶段 6 前做选型验证</td></tr>
+  <tr><td>OCR 模型体积与识别精度</td><td>程序变大或识别不准</td><td>采用 PP-OCRv4 轻量模型，模型约 15.6MB，加运行库后 ocr/ 文件夹约 31MB（压缩后约 15MB）；扫描样本字准确率 99% 以上（已验证）</td></tr>
   <tr><td>PDF 转 Word 效果有限</td><td>复杂版式还原差</td><td>定为 P2，"尽力还原"，不作为核心功能</td></tr>
   <tr><td>电脑缺少 WebView2</td><td>程序无法启动</td><td>启动时按"系统 → <code>webview2/</code> 目录"顺序查找；都没有时中文提示，用户可把固定版本运行时放进 <code>webview2/</code> 后直接使用</td></tr>
   <tr><td>WebView2 默认往 AppData 写用户数据</td><td>违反绿色免安装要求</td><td>设置 <code>WebviewUserDataPath</code> 指向 <code>data/webview/</code>；阶段 0 检查 AppData 下没有新建目录</td></tr>
@@ -486,7 +488,7 @@
   <tr><td>删除原文字时误删表格线、底纹</td><td>改字后版面被破坏</td><td>redaction 参数设为只删文字；阶段 0 用带表格的文件验证</td></tr>
   <tr><td>段落排版需自己实现</td><td>工作量大，中文断行效果不理想</td><td>阶段 0 先做最简版（单一字体、左对齐 + 避头尾），阶段 2 再补两端对齐、混合字体等</td></tr>
   <tr><td>mupdf.js 未暴露所需接口（journal、docx 输出等）</td><td>撤销 / 重做或 PDF 转 Word 要另想办法</td><td>阶段 0 逐项确认；journal 不可用时改为保存文档快照做撤销；docx 不可用时 PDF 转 Word 延后</td></tr>
-  <tr><td>OCR 放在 Go 端需要 cgo</td><td>构建需要 MinGW，交叉编译和打包更复杂</td><td>阶段 6 前对比 Go 端和前端（onnxruntime-web）两种方案后再定</td></tr>
+  <tr><td>OCR 放在 Go 端需要 cgo</td><td>构建需要 MinGW，交叉编译和打包更复杂</td><td>已解决：不用 cgo，直接加载 DLL 调用 C API（3.1 节）</td></tr>
   <tr><td>系统字体为 CFF 轮廓（思源、Noto 等）</td><td>无法子集化，整个字体嵌入，文件增大几十 MB</td><td>写入和缺字回退只用 TrueType 字体；原字体是 CFF 时换用相近的 TrueType 字体并提示（阶段 0 已实现）</td></tr>
   <tr><td>打印质量和速度</td><td>位图打印文件大、速度慢</td><td>按打印机实际 DPI 渲染、逐页提交；阶段 1 实测</td></tr>
 </table>
@@ -566,10 +568,16 @@
       <li>阶段 2 开发完成：新增 / 删除文本块、选中文字改格式、图片编辑、涂黑；重排时保留中英文间距；选取复制按阅读顺序（7 节）</li>
     </ul>
   </td></tr>
+  <tr><td class="nowrap">v1.1</td><td class="nowrap">2026-12-11</td><td>
+    <ul>
+      <li>OCR 选型确定：Go 端推理、不用 cgo，PP-OCRv4 mobile 模型；补充实测速度与体积（2.1、3.1、8 节）</li>
+      <li>阶段 6 第 1 步：可搜索 PDF（7 节）</li>
+    </ul>
+  </td></tr>
 </table>
 
 <footer>
-  PDFTool 需求文档 v1.0 · 2026-12-03
+  PDFTool 需求文档 v1.1 · 2026-12-11
 </footer>
 
 </div>

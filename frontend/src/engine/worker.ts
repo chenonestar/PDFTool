@@ -8,6 +8,8 @@ import type { TextBoxSpec } from "./textbox.ts"
 import type { PlaceKind, Placement, StampSpec } from "./placed.ts"
 import type { FieldProps, FormData, NewFieldKind } from "./forms.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
+import { httpOcrBackend } from "./ocr.ts"
+import type { PageOcrLine } from "./ocrlayer.ts"
 
 const docs = new Map<number, EditorDoc>()
 let nextId = 1
@@ -18,6 +20,20 @@ const fonts = () => {
     fontsReady = r.init().then(() => r)
   }
   return fontsReady
+}
+
+// OCR：推理走 Go 后端；字典只读一次
+const ocrBackend = httpOcrBackend("")
+let ocrDict: Promise<string[]> | null = null
+const dict = () => {
+  if (!ocrDict) {
+    ocrDict = fetch("/api/ocr/keys").then(async (r) => {
+      if (!r.ok) throw new Error("读取 OCR 字典失败")
+      return (await r.text()).split(/\r?\n/)
+    })
+    ocrDict.catch(() => (ocrDict = null))
+  }
+  return ocrDict
 }
 
 const state = (d: EditorDoc) => ({ canUndo: d.canUndo(), canRedo: d.canRedo(), dirty: d.dirty })
@@ -321,6 +337,24 @@ const methods = {
   },
   select(id: number, page: number, a: [number, number], b: [number, number]) {
     return get(id).select(page, a, b)
+  },
+  // ---- OCR ----
+  ocrStates(id: number, pages: number[]) {
+    const d = get(id)
+    return pages.map((p) => d.ocrPageState(p))
+  },
+  async ocrPage(id: number, page: number, dpi = 200, rect?: Rect4) {
+    return get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect)
+  },
+  ocrApply(id: number, results: { page: number; lines: PageOcrLine[] }[]) {
+    const d = get(id)
+    const chars = d.ocrApply(results)
+    return { chars, ...state(d) }
+  },
+  ocrRemove(id: number, pages: number[]) {
+    const d = get(id)
+    const n = d.ocrRemove(pages)
+    return { n, ...state(d) }
   },
   // ---- 工具箱 ----
   tbOpen(bytes: ArrayBuffer) {

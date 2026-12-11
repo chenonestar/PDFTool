@@ -319,6 +319,7 @@
         {/if}
       </div>
       <button onclick={doExtract} disabled={pageOps.busy} title="把选中的页提取为新文件" data-testid="pg-extract">提取</button>
+      <button onclick={() => pageOps.ocr(targets)} disabled={pageOps.busy} title="文字识别（OCR）：让选中的扫描页可以搜索、复制" data-testid="pg-ocr">识别</button>
     </div>
     <div class="hint" data-testid="pg-sel" title="点缩略图选中；Ctrl 点选多页，Shift 连选；拖动调整顺序；右键更多操作">
       {sel.length > 1 ? `已选 ${sel.length} 页` : `第 ${targets[0] + 1} 页`} · 拖动可排序

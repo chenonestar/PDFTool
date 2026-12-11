@@ -5,6 +5,7 @@ import * as mupdf from "mupdf"
 import { EditorDoc, flatOutline } from "../src/engine/editor.ts"
 import * as toolbox from "../src/engine/toolbox.ts"
 import { FontResolver, httpFontProvider } from "../src/engine/fonts.ts"
+import { httpOcrBackend } from "../src/engine/ocr.ts"
 
 const S = "../testdata/samples/"
 const OUT = "../testdata/out/"
@@ -1160,6 +1161,100 @@ console.log("== 表单：重置、导入导出、固化")
   const sd = new EditorDoc(d.save(), fonts)
   sd.ready()
   check(sd.fields(0).length === 0 && pageText(sd, 0).includes("赵六"), "保存后：没有表单，字在页面里")
+}
+
+{
+  console.log("== OCR：可搜索 PDF、区域识别")
+  const API = process.env.API ?? "http://127.0.0.1:34115"
+  const st = await (await fetch(API + "/api/ocr/status?load=1")).json()
+  if (!st.available) {
+    console.log("  - 跳过：没有 OCR 文件（scripts/fetch-ocr.sh build/ocr linux）", st.error)
+  } else {
+    const be = httpOcrBackend(API)
+    const dict = (await (await fetch(API + "/api/ocr/keys")).text()).split(/\r?\n/)
+    const d = new EditorDoc(fs.readFileSync(path.join(S, "04-扫描件.pdf")), fonts)
+    d.ready()
+    check(d.ocrPageState(0) === "none", "扫描页没有文字")
+    const PARAS = [
+      "为贯彻落实年度工作部署，进一步提升文档处理效率，现将有关事项通知如下。各部门应结合实际情况，认真组织实施，确保各项任务按期完成。",
+      "本项目于2026年3月启动，计划投入资金约120万元，覆盖华东、华南两个区域。项目组由张三、李四等8人组成，负责需求分析、系统设计与上线运维（含Windows10/11环境）。",
+      "根据第三方测试报告，系统在100页以内文档的平均打开时间为0.8秒，PDF渲染准确率达到99.5%。对于扫描件，OCR识别率约为96%，仍有提升空间。",
+      "请各单位于11月30日前将书面材料报送至办公室，联系人：王五，电话：010-12345678。逾期未报送的，视为无异议。",
+    ]
+    const want = ("扫描件测试第1页" + PARAS.join("") + PARAS.join("")).replace(/\s+/g, "")
+    const dist = (a: string[], b: string[]) => {
+      let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+      for (let i = 1; i <= a.length; i++) {
+        const cur = [i]
+        for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+        prev = cur
+      }
+      return prev[b.length]
+    }
+    const acc = (got: string) => 1 - dist([...got], [...want]) / want.length
+    let t = performance.now()
+    const lines = await d.ocrPage(0, be, dict)
+    const ms = performance.now() - t
+    const got = lines.map((l) => l.text).join("").replace(/\s+/g, "")
+    check(acc(got) > 0.98, `识别 ${lines.length} 行，字准确率 ${(acc(got) * 100).toFixed(2)}%（${ms.toFixed(0)} ms）`)
+    const title = lines[0]
+    check(title.text.includes("扫描件测试第1页"), "第一行是标题：" + title.text)
+    const pix = (doc: mupdf.PDFDocument) => doc.loadPage(0).toPixmap(mupdf.Matrix.scale(1, 1), mupdf.ColorSpace.DeviceRGB, false, true).getPixels().slice()
+    const before = pix(d.doc)
+    const chars = d.ocrApply([{ page: 0, lines }])
+    const after = pix(d.doc)
+    let diff = 0
+    for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) diff++
+    check(diff === 0, `加文字层后看起来完全不变（${diff} 个像素不同），写入 ${chars} 个字`)
+    check(d.ocrPageState(0) === "ocr" && pageText(d, 0).includes("为贯彻落实年度工作部署"), "页面上有了文字，状态为已 OCR")
+    // 搜索命中位置和图上的字对得上
+    const bboxOf = (q: [number, number][]) => [Math.min(...q.map((p) => p[0])), Math.min(...q.map((p) => p[1])), Math.max(...q.map((p) => p[0])), Math.max(...q.map((p) => p[1]))]
+    const tb = bboxOf(title.quad)
+    const hit = d.search(0, "扫描件测试")[0]
+    const inside = !!hit && hit.every((r) => r[0] >= tb[0] - 2 && r[2] <= tb[2] + 2 && r[1] >= tb[1] - 2 && r[3] <= tb[3] + 2)
+    check(inside, `搜索「扫描件测试」命中在标题行的位置 ${JSON.stringify(hit?.map((r) => r.map(Math.round)))} ⊂ ${JSON.stringify(tb.map(Math.round))}`)
+    const sel = d.select(0, [tb[0] + 1, (tb[1] + tb[3]) / 2], [tb[2] - 1, (tb[1] + tb[3]) / 2])
+    check(sel.text.replace(/\s+/g, "").includes("扫描件测试第1页"), "拖选标题行复制得到：" + sel.text)
+    // 撤销 / 重做
+    d.undo()
+    check(d.ocrPageState(0) === "none", "撤销后文字层没了")
+    d.redo()
+    check(d.ocrPageState(0) === "ocr", "重做后又有了")
+    // 保存（会做字体子集化）后重新打开
+    const saved = d.save()
+    const sd = new EditorDoc(saved, fonts)
+    sd.ready()
+    check(acc(pageText(sd, 0)) > 0.98 && sd.search(0, "王五").length === 2, "保存后重新打开：文字还在，能搜到「王五」2 处")
+    const other = new mupdf.PDFDocument(saved)
+    const font = other.loadPage(0).getObject().get("Resources").get("Font")
+    let fname = ""
+    font.forEach((v) => (fname = v.get("BaseFont").asName()))
+    check(fname.endsWith("PDFToolGlyphLess"), "文字层字体：" + fname)
+    // 重新识别：替换旧的文字层，不重复
+    d.ocrApply([{ page: 0, lines }])
+    check((pageText(d, 0).match(/为贯彻落实/g) ?? []).length === 2, "重新识别后文字不重复")
+    const marks = (() => {
+      let n = 0
+      d.doc.loadPage(0).getObject().get("Contents").forEach((v) => (n += v.get("PDFToolOCR").asBoolean() ? 1 : 0))
+      return n
+    })()
+    check(marks === 1, "页面上只有一个文字层")
+    check(d.ocrRemove([0]) === 1 && d.ocrPageState(0) === "none", "删除文字层")
+    // 区域识别：只框标题
+    const region = await d.ocrPage(0, be, dict, 200, [tb[0] - 4, tb[1] - 4, tb[2] + 4, tb[3] + 4])
+    check(region.length === 1 && region[0].text.includes("扫描件测试第1页"), "区域识别：" + region.map((l) => l.text).join(" / "))
+    // 旋转过的页面：文字层仍对得上
+    d.rotatePages([1], 90)
+    const rl = await d.ocrPage(1, be, dict)
+    const rgot = rl.map((l) => l.text).join("").replace(/\s+/g, "")
+    check(rgot.includes("为贯彻落实年度工作部署"), `旋转 90° 的页识别 ${rl.length} 行`)
+    d.ocrApply([{ page: 1, lines: rl }])
+    const rt = rl.find((l) => l.text.includes("扫描件测试"))!
+    const rb = bboxOf(rt.quad)
+    const rh = d.search(1, "扫描件测试")[0]
+    check(!!rh && rh.every((r) => r[0] >= rb[0] - 2 && r[2] <= rb[2] + 2 && r[1] >= rb[1] - 2 && r[3] <= rb[3] + 2), "旋转页上搜索命中位置对得上")
+    check(new EditorDoc(fs.readFileSync(path.join(S, "01-通知-混合字体.pdf")), fonts).ocrPageState(0) === "text", "有正文的页判断为已有文字")
+  }
 }
 
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")

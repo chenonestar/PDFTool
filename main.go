@@ -14,10 +14,11 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 
 	"pdftool/internal/backend"
+	"pdftool/internal/ocr"
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
-const Version = "0.5.0"
+const Version = "0.6.0"
 
 //go:embed all:frontend/dist
 var assets embed.FS
@@ -53,6 +54,7 @@ func main() {
 		Fonts:        &backend.FontIndex{Dirs: backend.DefaultFontDirs()},
 		StartupFiles: pdfArgs(os.Args[1:]),
 		Version:      Version,
+		OCR:          &ocr.Engine{Dir: filepath.Join(exeDir, "ocr")},
 	}
 	app := NewApp()
 

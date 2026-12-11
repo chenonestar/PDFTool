@@ -6,6 +6,8 @@
     copyText,
     getSettings,
     inWails,
+    ocrStatus,
+    type OcrStatus,
     onEvent,
     onFileDrop,
     pickImage,
@@ -1024,6 +1026,7 @@
     get busy() {
       return busy
     },
+    ocr: (pages) => openOcr(pages),
     remove: (pages) =>
       pageAction(async (t) => {
         await engine.deletePages(t.docId, pages)
@@ -1320,6 +1323,114 @@
     }
   }
 
+  // ---------- 文字识别（OCR） ----------
+
+  type OcrScope = "all" | "current" | "range" | "picked"
+  let ocrAsk: { scope: OcrScope; range: string; picked: number[]; skip: boolean; status: OcrStatus | null; err: string } | null = $state(null)
+  let ocrDpi = $state(200)
+  let ocrRun: { done: number; total: number; page: number; cancel: boolean } | null = $state(null)
+  try {
+    ocrDpi = Number(localStorage.getItem("pdftool.ocrDpi")) === 300 ? 300 : 200
+  } catch {
+    // 读不到就用默认
+  }
+
+  async function openOcr(picked: number[] = []) {
+    if (!tab || busy) return
+    addOpen = false
+    ocrAsk = { scope: picked.length > 1 ? "picked" : "all", range: "", picked: picked.length > 1 ? picked : [], skip: true, status: null, err: "" }
+    try {
+      const st = await ocrStatus()
+      if (ocrAsk) ocrAsk.status = st
+    } catch (e) {
+      if (ocrAsk) ocrAsk.err = (e as Error).message
+    }
+  }
+
+  /** 对话框里选的页；不对时返回错误文字 */
+  function ocrTargets(t: Tab): number[] | string {
+    const a = ocrAsk
+    if (!a) return []
+    const n = t.bounds.length
+    if (a.scope === "current") return [t.page]
+    if (a.scope === "picked") return a.picked.filter((p) => p < n)
+    if (a.scope === "range") return parseRange(a.range, n) ?? (a.range.trim() ? `页码范围「${a.range}」不对，例如：1-3, 5` : "请输入页码范围")
+    return Array.from({ length: n }, (_, i) => i)
+  }
+
+  async function doOcr() {
+    const t = tab
+    const a = ocrAsk
+    if (!t || !a || busy) return
+    const pages = ocrTargets(t)
+    if (typeof pages === "string" || !pages.length) return (a.err = typeof pages === "string" ? pages : "范围里没有页面")
+    try {
+      localStorage.setItem("pdftool.ocrDpi", String(ocrDpi))
+    } catch {
+      // 存不了就算了
+    }
+    busy = true
+    a.err = ""
+    try {
+      const states = await engine.ocrStates(t.docId, pages)
+      const todo = a.skip ? pages.filter((_, i) => states[i] === "none") : pages
+      if (!todo.length) {
+        a.err = "这些页都已经有文字了。要重新识别，请取消勾选「跳过已有文字的页」"
+        return
+      }
+      ocrAsk = null
+      ocrRun = { done: 0, total: todo.length, page: todo[0], cancel: false }
+      say("正在加载文字识别模型…")
+      const st = await ocrStatus(true)
+      if (st.error) throw new Error(st.error)
+      const results: { page: number; lines: Awaited<ReturnType<typeof engine.ocrPage>> }[] = []
+      const t0 = performance.now()
+      for (const p of todo) {
+        if (ocrRun?.cancel) break
+        if (ocrRun) ocrRun.page = p
+        say(`正在识别第 ${p + 1} 页…`)
+        results.push({ page: p, lines: await engine.ocrPage(t.docId, p, ocrDpi) })
+        if (ocrRun) ocrRun.done++
+      }
+      const canceled = results.length < todo.length
+      if (!results.length) return say("已取消文字识别")
+      const r = await engine.ocrApply(t.docId, results)
+      await refreshDoc(t)
+      const skipped = pages.length - todo.length
+      const secs = ((performance.now() - t0) / 1000).toFixed(1)
+      say(
+        `${canceled ? "已取消，" : ""}已识别第 ${rangeText(results.map((x) => x.page))} 页，共 ${r.chars} 个字（${secs} 秒）` +
+          (skipped ? `；跳过 ${skipped} 页已有文字的页` : "") +
+          "。现在可以搜索、选择复制；可撤销，保存后写入文件",
+        r.chars ? "" : "没有识别出文字",
+      )
+    } catch (e) {
+      say("", "文字识别失败：" + (e as Error).message)
+    } finally {
+      ocrRun = null
+      busy = false
+    }
+  }
+
+  async function removeOcr() {
+    const t = tab
+    const a = ocrAsk
+    if (!t || !a || busy) return
+    const pages = ocrTargets(t)
+    if (typeof pages === "string" || !pages.length) return (a.err = typeof pages === "string" ? pages : "范围里没有页面")
+    busy = true
+    try {
+      const r = await engine.ocrRemove(t.docId, pages)
+      ocrAsk = null
+      await refreshDoc(t)
+      say(`已删除 ${r.n} 页的 OCR 文字层（可撤销）`)
+    } catch (e) {
+      a.err = (e as Error).message
+    } finally {
+      busy = false
+    }
+  }
+
   // ---------- 设置 ----------
 
   function openSettings() {
@@ -1600,6 +1711,9 @@
       <button class:on={tool === "crop"} onclick={() => setTool("crop")} title="裁剪页面：拖出要保留的区域，只改可见范围，不删除内容" data-testid="tool-crop">裁剪</button>
     </div>
     <button onclick={openSearch} disabled={!tab} title="搜索 (Ctrl+F)" data-testid="search-btn">搜索</button>
+    <button onclick={() => openOcr()} disabled={!tab || busy} title="文字识别（OCR）：识别扫描件里的文字，让它可以搜索、选择复制，页面看起来不变" data-testid="ocr-btn"
+      >文字识别</button
+    >
     <span class="grow"></span>
     <button class:on={toolboxOpen} onclick={() => (toolboxOpen ? (toolboxOpen = false) : openToolbox())} title="工具箱：合并、拆分等批量处理" data-testid="toolbox-btn"
       >工具箱</button
@@ -1962,6 +2076,73 @@
         <span class="hint">添加后可以撤销（Ctrl+Z）；保存后写入文件</span>
         <button class="ghost" onclick={() => (stampAsk = null)} disabled={busy}>取消</button>
         <button class="primary" onclick={applyStamp} disabled={busy || typeof stampTgt === "string"} data-testid="stamp-apply">添加</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if ocrAsk && tab}
+  <div class="modal-bg">
+    <form
+      class="modal wide"
+      data-testid="ocr-dialog"
+      onsubmit={(e) => {
+        e.preventDefault()
+        doOcr()
+      }}
+    >
+      <h3>文字识别（OCR）</h3>
+      <div class="field">
+        <span class="lbl">识别范围</span>
+        <div class="radios">
+          <label><input type="radio" bind:group={ocrAsk.scope} value="all" data-testid="ocr-all" /> 全部（{tab.bounds.length} 页）</label>
+          <label><input type="radio" bind:group={ocrAsk.scope} value="current" data-testid="ocr-current" /> 当前页（第 {tab.page + 1} 页）</label>
+          {#if ocrAsk.picked.length}
+            <label><input type="radio" bind:group={ocrAsk.scope} value="picked" data-testid="ocr-picked" /> 缩略图里选中的 {ocrAsk.picked.length} 页（第 {rangeText(ocrAsk.picked)} 页）</label>
+          {/if}
+          <label class="inline">
+            <input type="radio" bind:group={ocrAsk.scope} value="range" /> 指定页码
+            <input class="range" placeholder="例如 1-3, 5" bind:value={ocrAsk.range} onfocus={() => ocrAsk && (ocrAsk.scope = "range")} data-testid="ocr-range" />
+          </label>
+        </div>
+      </div>
+      <div class="field">
+        <label for="ocr-dpi">精度</label>
+        <select id="ocr-dpi" bind:value={ocrDpi} data-testid="ocr-dpi">
+          <option value={200}>标准（200 DPI）</option>
+          <option value={300}>高（300 DPI，小字更准，较慢）</option>
+        </select>
+      </div>
+      <div class="field check">
+        <label><input type="checkbox" bind:checked={ocrAsk.skip} data-testid="ocr-skip" /> 跳过已有文字的页（本来就有文字的页、已经识别过的页）</label>
+      </div>
+      <p class="pwhint">识别简体中文、英文和数字。识别后页面看起来不变，文字可以搜索、选择复制；可撤销，保存后写入文件，其他 PDF 软件也能搜索。</p>
+      {#if ocrAsk.status && !ocrAsk.status.available}
+        <p class="err" data-testid="ocr-missing">⚠ 无法使用文字识别：{ocrAsk.status.error}。请使用完整的发布包（程序目录里要有 ocr 文件夹）。</p>
+      {/if}
+      {#if ocrAsk.err}<p class="err" data-testid="ocr-err">⚠ {ocrAsk.err}</p>{/if}
+      <div class="row">
+        <button type="button" class="ghost" style="margin-right:auto" onclick={removeOcr} disabled={busy} title="删除范围内页面上的 OCR 文字层（不影响页面原有的文字）" data-testid="ocr-remove"
+          >删除文字层</button
+        >
+        <button type="button" class="ghost" onclick={() => (ocrAsk = null)} disabled={busy}>取消</button>
+        <!-- svelte-ignore a11y_autofocus -->
+        <button type="submit" class="primary" autofocus disabled={busy || !ocrAsk.status?.available} data-testid="ocr-go">开始识别</button>
+      </div>
+    </form>
+  </div>
+{/if}
+
+{#if ocrRun}
+  <div class="modal-bg">
+    <div class="modal" data-testid="ocr-progress">
+      <h3>正在识别文字…</h3>
+      <p>第 {ocrRun.page + 1} 页 · 已完成 {ocrRun.done} / {ocrRun.total} 页</p>
+      <div class="bar"><div style="width:{(ocrRun.done / ocrRun.total) * 100}%"></div></div>
+      <div class="row">
+        <button class="ghost" disabled={ocrRun.cancel} onclick={() => ocrRun && (ocrRun.cancel = true)} data-testid="ocr-cancel"
+          >{ocrRun.cancel ? "正在停止…" : "停止（已识别的页保留）"}</button
+        >
       </div>
     </div>
   </div>

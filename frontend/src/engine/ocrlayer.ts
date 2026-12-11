@@ -1,0 +1,192 @@
+// 可搜索 PDF：把 OCR 结果写成页面上不可见的文字层（文字渲染模式 3），能搜索、选择、复制，看起来不变。
+//
+// 字体用 Tesseract 的 GlyphLessFont 做法：嵌入一个只有空字形的小 TrueType 字体，
+// 编码 Identity-H，字码就是 Unicode（BMP），所有 CID 都映射到空字形，ToUnicode 原样映射回 Unicode。
+// 每个字单独用 Tm 定位、缩放到它在图上的位置和大小，选中时高亮和图上的字对得上。
+import * as mupdf from "mupdf"
+import { addResource } from "./stamp.ts"
+
+type Pt = [number, number]
+
+/** 一行识别结果（页面显示坐标，y 向下） */
+export interface PageOcrLine {
+  text: string
+  /** 按阅读方向：起点上、终点上、终点下、起点下 */
+  quad: [Pt, Pt, Pt, Pt]
+  /** 每个字在行内的位置（0 到 1，沿阅读方向） */
+  chars: { ch: string; x0: number; x1: number }[]
+}
+
+/** 文字层内容流的标记（流字典里的键），重新识别或删除时据此找到 */
+const MARK = "PDFToolOCR"
+const FONT_NAME = "PDFToolGlyphLess"
+
+// Tesseract 的 pdf.ttf（Apache-2.0）：572 字节，两个字形（.notdef 和空字形），ascent 1em、descent ≈ 0
+const GLYPHLESS_TTF = "AAEAAAAKAIAAAwAgT1MvMlbeyJQAAAEoAAAAYGNtYXAACgA0AAABkAAAAB5nbHlmFSJBJAAAAbgAAAAYaGVhZAt48WUAAACsAAAANmhoZWEMAgQCAAAA5AAAACRobXR4BAAAAAAAAYgAAAAIbG9jYQAMAAAAAAGwAAAABm1heHAABAAFAAABCAAAACBuYW1l8usW2gAAAdAAAABLcG9zdAABAAEAAAIcAAAAIAABAAAAAQAAsJRxEF8PPPUEBwgAAAAAAM+a/G4AAAAA1MOn8gAAAAAEAAgAAAAAEAACAAAAAAAAAAEAAAgA//8AAAQAAAAAAAQAAAEAAAAAAAAAAAAAAAAAAAACAAEAAAACAAQAAQAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAUAAQABAAAAAAAAAAAAAAAAAAAAAAAAAAAAR09PRwBAAAAAAAAB//8AAAABAAGAAAAAAAAAAAAAAAAAAAABAAAAAAAABAAAAAAAAAIAAQAAAAAAFAADAAAAAAAUAAYACgAAAAAAAAAAAAAAAAAMAAAAAQAAAAAEAAgAAAMAADEhESEEAPwACAAAAAADACoAAAADAAAABQAWAAAAAQAAAAAABQALABYAAwABBAkABQAWAAAAVgBlAHIAcwBpAG8AbgAgADEALgAwVmVyc2lvbiAxLjAAAAEAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAA="
+
+function b64(s: string): Uint8Array {
+  const bin = atob(s)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+/** 文档里已有的 OCR 字体（从页面资源里找），没有就新建 */
+export function ocrFont(doc: mupdf.PDFDocument, pages: mupdf.PDFObject[]): mupdf.PDFObject {
+  for (const p of pages) {
+    const fonts = p.getInheritable("Resources").get("Font")
+    if (!fonts.isDictionary()) continue
+    let found: mupdf.PDFObject | null = null
+    fonts.forEach((v) => {
+      if (!found && v.isIndirect() && v.get("BaseFont").asName().endsWith(FONT_NAME)) found = v // 保存时子集化会加前缀
+    })
+    if (found) return found
+  }
+  const ttf = b64(GLYPHLESS_TTF)
+  const fontFile = doc.addStream(ttf, { Length1: ttf.length })
+  // 所有 CID → 字形 1
+  const map = new Uint8Array(65536 * 2)
+  for (let i = 1; i < map.length; i += 2) map[i] = 1
+  const cidToGid = doc.addStream(map, {})
+  const ranges: string[] = []
+  for (let hi = 0; hi < 256; hi++) {
+    const h = hi.toString(16).padStart(2, "0")
+    ranges.push(`<${h}00> <${h}ff> <${h}00>`)
+  }
+  const blocks: string[] = []
+  for (let i = 0; i < ranges.length; i += 100) {
+    const part = ranges.slice(i, i + 100)
+    blocks.push(`${part.length} beginbfrange\n${part.join("\n")}\nendbfrange`)
+  }
+  const cmap = `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+${blocks.join("\n")}
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+`
+  const desc = doc.addObject(
+    doc.newDictionary(),
+  )
+  desc.put("Type", doc.newName("FontDescriptor"))
+  desc.put("FontName", doc.newName(FONT_NAME))
+  desc.put("Flags", 5)
+  desc.put("FontBBox", [0, 0, 500, 1000])
+  desc.put("ItalicAngle", 0)
+  desc.put("Ascent", 1000)
+  desc.put("Descent", 0)
+  desc.put("CapHeight", 1000)
+  desc.put("StemV", 80)
+  desc.put("FontFile2", fontFile)
+  const cid = doc.addObject(doc.newDictionary())
+  cid.put("Type", doc.newName("Font"))
+  cid.put("Subtype", doc.newName("CIDFontType2"))
+  cid.put("BaseFont", doc.newName(FONT_NAME))
+  const info = doc.newDictionary()
+  info.put("Registry", doc.newString("Adobe"))
+  info.put("Ordering", doc.newString("Identity"))
+  info.put("Supplement", 0)
+  cid.put("CIDSystemInfo", info)
+  cid.put("FontDescriptor", desc)
+  cid.put("DW", 1000)
+  cid.put("CIDToGIDMap", cidToGid)
+  const font = doc.addObject(doc.newDictionary())
+  font.put("Type", doc.newName("Font"))
+  font.put("Subtype", doc.newName("Type0"))
+  font.put("BaseFont", doc.newName(FONT_NAME))
+  font.put("Encoding", doc.newName("Identity-H"))
+  const arr = doc.newArray()
+  arr.push(cid)
+  font.put("DescendantFonts", arr)
+  font.put("ToUnicode", doc.addStream(cmap, {}))
+  return font
+}
+
+function contentsList(pageObj: mupdf.PDFObject): mupdf.PDFObject[] {
+  const c = pageObj.get("Contents")
+  const out: mupdf.PDFObject[] = []
+  if (c.isArray()) c.forEach((v) => out.push(v))
+  else if (!c.isNull()) out.push(c)
+  return out
+}
+
+const isMine = (s: mupdf.PDFObject) => s.isStream() && s.get(MARK).asBoolean()
+
+export function hasOcrLayer(pageObj: mupdf.PDFObject): boolean {
+  return contentsList(pageObj).some(isMine)
+}
+
+/** 删掉页面上的 OCR 文字层，返回是否有 */
+export function removeOcrLayer(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject): boolean {
+  const list = contentsList(pageObj)
+  const keep = list.filter((s) => !isMine(s))
+  if (keep.length === list.length) return false
+  const arr = doc.newArray()
+  for (const s of keep) arr.push(s)
+  pageObj.put("Contents", arr)
+  return true
+}
+
+const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
+
+/** 每个字占的范围：相邻两个字中心的中点为界，首尾向外延半个字距（不超出这一行） */
+function charSpans(chars: PageOcrLine["chars"]): [number, number][] {
+  const c = chars.map((ch) => (ch.x0 + ch.x1) / 2)
+  const n = c.length
+  if (n === 1) return [[0, 1]]
+  return c.map((ci, i) => {
+    const a = i === 0 ? Math.max(0, ci - (c[1] - c[0]) / 2) : (c[i - 1] + ci) / 2
+    const b = i === n - 1 ? Math.min(1, ci + (ci - c[i - 1]) / 2) : (ci + c[i + 1]) / 2
+    return [a, b]
+  })
+}
+
+/** 文字层的内容流（页面显示坐标 → PDF 坐标用 inv） */
+export function ocrContent(lines: PageOcrLine[], fontName: string, inv: mupdf.Matrix): string {
+  const out: string[] = [`BT 3 Tr /${fontName} 1 Tf`]
+  const lerp = (a: Pt, b: Pt, t: number): Pt => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+  for (const l of lines) {
+    const [q0, q1, q2, q3] = l.quad
+    const chars = l.chars.filter((ch) => ch.ch.codePointAt(0)! <= 0xffff)
+    if (!chars.length) continue
+    const spans = charSpans(chars)
+    chars.forEach((ch, i) => {
+      const [t0, t1] = spans[i]
+      if (t1 <= t0) return
+      // 字形空间：宽 1（DW 1000、字号 1）、高 1（ascent 1em），原点在字的左下
+      const o = lerp(q3, q2, t0)
+      const e = lerp(q3, q2, t1)
+      const top = lerp(q0, q1, t0)
+      const m = mupdf.Matrix.concat([e[0] - o[0], e[1] - o[1], top[0] - o[0], top[1] - o[1], o[0], o[1]], inv)
+      const code = ch.ch.codePointAt(0)!.toString(16).padStart(4, "0")
+      out.push(`${m.map(f).join(" ")} Tm <${code}> Tj`)
+    })
+  }
+  out.push("ET")
+  return out.join("\n") + "\n"
+}
+
+/** 给页面写 OCR 文字层（先删掉旧的）。原内容包在 q/Q 里，文字层的图形状态不影响别的内容 */
+export function writeOcrLayer(doc: mupdf.PDFDocument, page: mupdf.PDFPage, lines: PageOcrLine[], font: mupdf.PDFObject) {
+  const pageObj = page.getObject()
+  removeOcrLayer(doc, pageObj)
+  if (!lines.length) return
+  const name = addResource(doc, pageObj, "Font", "OCR", font)
+  const content = ocrContent(lines, name, mupdf.Matrix.invert(page.getTransform()))
+  const arr = doc.newArray()
+  arr.push(doc.addStream("q\n", {}))
+  for (const s of contentsList(pageObj)) arr.push(s)
+  arr.push(doc.addStream("\nQ\n", {}))
+  const mine = doc.addStream(`q\n${content}Q\n`, {})
+  mine.put(MARK, true)
+  arr.push(mine)
+  pageObj.put("Contents", arr)
+}
