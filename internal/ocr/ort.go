@@ -119,6 +119,12 @@ func (o *ort) fn(i int) uintptr {
 }
 
 // call 调用返回 OrtStatus* 的函数，非空即出错。
+//
+// 参数里的 uintptr(unsafe.Pointer(&x)) 必须让 x 逃逸到堆上：否则 x 在栈上，
+// 调用过程中栈增长会把 x 搬走，C 那边写到旧地址（表现为 “NULL input supplied”）。
+// purego.SyscallN 自己有这个标记，但经过这里转一层就失效了，所以这里也要标。
+//
+//go:uintptrescapes
 func (o *ort) call(i int, args ...uintptr) error {
 	st, _, _ := purego.SyscallN(o.fn(i), args...)
 	if st == 0 {

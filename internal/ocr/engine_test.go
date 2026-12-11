@@ -76,3 +76,31 @@ func TestEngine(t *testing.T) {
 		t.Errorf("白图识别出 %d/%d 个非空白", len(r.Idx)-blank, len(r.Idx))
 	}
 }
+
+// 在新协程里、不同的调用深度下跑模型，让调用途中发生栈增长（协程栈会被搬到新地址）。
+// 传给 C 的出参如果留在栈上，就会出现 “NULL input supplied”。
+func TestStackGrowth(t *testing.T) {
+	e := testEngine(t)
+	rgb := make([]byte, 48*64*3)
+	for i := range rgb {
+		rgb[i] = 255
+	}
+	var deep func(n int) error
+	deep = func(n int) error {
+		var pad [64]byte // 每层占点栈
+		if n > 0 {
+			err := deep(n - 1)
+			pad[0]++
+			return err
+		}
+		_, err := e.Recognize(rgb, 1, 48, 64)
+		return err
+	}
+	for depth := 0; depth < 120; depth++ {
+		errc := make(chan error, 1)
+		go func() { errc <- deep(depth) }()
+		if err := <-errc; err != nil {
+			t.Fatalf("深度 %d：%v", depth, err)
+		}
+	}
+}

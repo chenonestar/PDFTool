@@ -61,7 +61,7 @@ jobs:
           ls -l build/bin build/bin/ocr
       # 在 Windows 上实际加载 onnxruntime.dll 跑一次模型
       - shell: bash
-        run: PDFTOOL_OCR_DIR="$PWD/build/bin/ocr" go test -v -run TestEngine ./internal/ocr
+        run: PDFTOOL_OCR_DIR="$PWD/build/bin/ocr" go test -v ./internal/ocr
       - uses: actions/upload-artifact@v4
         with:
           name: PDFTool-windows-amd64
