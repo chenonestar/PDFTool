@@ -74,7 +74,8 @@
   let progress = $state("")
   let error = $state("")
   // kind：pdf 可以在标签页里打开；file 用系统默认程序打开；dir 是放结果的文件夹
-  let results: { path: string; pages: number; note?: string; kind?: "pdf" | "file" | "dir" }[] = $state([])
+  /** first：文件夹里的第一个文件（可以直接打开看） */
+  let results: { path: string; pages: number; note?: string; kind?: "pdf" | "file" | "dir"; first?: string; firstLabel?: string }[] = $state([])
 
   // 合并选项
   let fileBookmarks = $state(true)
@@ -813,7 +814,7 @@
         }
         results.push(
           ownFolder
-            ? { path: dir, pages: list.length, note: `${list.length} 张 ${imgFormat.toUpperCase()} 图片（第一张 ${size} 像素）`, kind: "dir" }
+            ? { path: dir, pages: list.length, note: `${list.length} 张 ${imgFormat.toUpperCase()} 图片（第一张 ${size} 像素）`, kind: "dir", first, firstLabel: list.length > 1 ? "打开第一张" : "打开图片" }
             : { path: first, pages: list.length, note: `${list.length} 张 ${imgFormat.toUpperCase()} 图片，和原文件放在一起`, kind: "file" },
         )
       }
@@ -846,8 +847,12 @@
         const note = `${out.chars} 个字` + (out.empty ? `，${out.empty} 页没有文字` : "")
         if (txtPerPage) {
           const dir = await outDir(r, "文字", true)
-          for (const part of out.parts) await writeNewFile(joinPath(dir, `${part.label}.txt`), part.bytes)
-          results.push({ path: dir, pages: list.length, note: `${out.parts.length} 个 TXT，` + note, kind: "dir" })
+          let first = ""
+          for (const part of out.parts) {
+            const path = await writeNewFile(joinPath(dir, `${part.label}.txt`), part.bytes)
+            first ||= path
+          }
+          results.push({ path: dir, pages: list.length, note: `${out.parts.length} 个 TXT，` + note, kind: "dir", first, firstLabel: out.parts.length > 1 ? "打开第一个" : "打开" })
         } else {
           const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}.txt`), out.parts[0].bytes)
           results.push({ path, pages: list.length, note, kind: "file" })
@@ -1310,6 +1315,7 @@
               ><b>{fileName(r.path)}{r.kind === "dir" ? "（文件夹）" : ""}</b><small>{r.pages} 页{r.note ? ` · ${r.note}` : ""} · {dirName(r.path)}</small></span
             >
             {#if r.kind === "dir"}
+              {#if inWails() && r.first}<button class="ghost" onclick={() => openWithDefault(r.first!)} title={r.first} data-testid="tb-open-first">{r.firstLabel}</button>{/if}
               {#if inWails()}<button class="ghost" onclick={() => openWithDefault(r.path)} data-testid="tb-open-dir">打开文件夹</button>{/if}
             {:else if r.kind === "file"}
               {#if inWails()}<button class="ghost" onclick={() => openWithDefault(r.path)} data-testid="tb-open-file">打开</button>{/if}
