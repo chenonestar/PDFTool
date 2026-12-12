@@ -1780,6 +1780,138 @@ console.log("== 文字识别（OCR）")
     }
   }
 }
+console.log("== 格式转换：PDF 转图片、PDF 转文字、图片转 PDF")
+{
+  const S = (n) => path.join(ROOT, "testdata/samples", n)
+  const CV = path.join(OUT, "convert")
+  fs.rmSync(CV, { recursive: true, force: true })
+  fs.mkdirSync(CV, { recursive: true })
+  const mupdf = await import("mupdf")
+  await page.goto(BASE)
+  await page.getByTestId("empty-toolbox").click()
+  await page.getByTestId("toolbox").waitFor()
+  const rows = page.getByTestId("tb-row")
+  // 点「开始」并等这一次的结果（上一次的结果先做标记，免得误认）
+  const run = async () => {
+    await page.evaluate(() => document.querySelectorAll('[data-testid="tb-result"],[data-testid="tb-error"]').forEach((e) => (e.dataset.stale = "1")))
+    await page.getByTestId("tb-run").click()
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="tb-result"]:not([data-stale]),[data-testid="tb-error"]:not([data-stale])') &&
+        !document.querySelector('[data-testid="tb-run"]').disabled,
+      null,
+      { timeout: 60000 },
+    )
+  }
+  page.on("dialog", (d) => d.accept(CV))
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [S("03-双栏.pdf"), S("08-横向纵向混排.pdf")])
+  await rows.nth(1).waitFor()
+
+  // PDF 转图片：每个文件一个文件夹，文件名「第N页.png」
+  await page.getByTestId("tb-toimage").click()
+  await page.getByTestId("tb-conv-dir").click()
+  await page.getByTestId("tb-dpi").selectOption("72")
+  await run()
+  const d1 = path.join(CV, "08-横向纵向混排_图片")
+  const imgs = fs.existsSync(d1) ? fs.readdirSync(d1).sort() : []
+  check(imgs.join("|") === "第1页.png|第2页.png" && fs.existsSync(path.join(CV, "03-双栏_图片", "第1页.png")), `PDF 转图片：每个文件一个文件夹（${imgs.join("、")}）`)
+  if (imgs.length) {
+    const im = new mupdf.Image(fs.readFileSync(path.join(d1, "第1页.png")))
+    const b = new mupdf.PDFDocument(fs.readFileSync(S("08-横向纵向混排.pdf"))).loadPage(0).getBounds()
+    check(Math.abs(im.getWidth() - (b[2] - b[0])) < 1 && Math.abs(im.getHeight() - (b[3] - b[1])) < 1, `72 DPI：${im.getWidth()}×${im.getHeight()}，和页面大小一样`)
+  }
+  check((await page.getByTestId("tb-result").count()) === 2 && (await page.getByTestId("tb-result").first().innerText()).includes("（文件夹）"), "结果列出两个文件夹")
+  // 再转一次：文件夹自动编号
+  await page.getByTestId("tb-fmt-jpg").check()
+  await page.getByTestId("tb-conv-range-on").check()
+  await page.getByTestId("tb-conv-range").fill("2")
+  await rows.nth(0).getByTestId("tb-remove").click()
+  await run()
+  const d2 = path.join(CV, "08-横向纵向混排_图片 (2)")
+  check(fs.existsSync(d2) && fs.readdirSync(d2).join() === "第2页.jpg" && fs.readFileSync(path.join(d2, "第2页.jpg"))[0] === 0xff, "JPG、只转第 2 页、新文件夹自动编号「(2)」")
+  // 不建文件夹：「原文件名_第N页」放在一起
+  await page.getByTestId("tb-own-folder").uncheck()
+  await run()
+  check(fs.existsSync(path.join(CV, "08-横向纵向混排_第2页.jpg")), "不建文件夹时文件名「原文件名_第2页.jpg」")
+  await page.getByTestId("tb-conv-range").fill("5")
+  await run()
+  check((await page.getByTestId("tb-error").innerText()).includes("范围"), "页码超出：" + (await page.getByTestId("tb-error").innerText()))
+  await page.screenshot({ path: path.join(OUT, "45-PDF转图片.png") })
+
+  // PDF 转文字：一个 TXT，加页码；扫描件提示先做 OCR
+  await page.getByTestId("tb-totext").click()
+  await page.getByTestId("tb-conv-range").fill("1-2")
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [S("02-表格.pdf"), S("04-扫描件.pdf")])
+  await rows.nth(2).waitFor()
+  await page.getByTestId("tb-conv-range-on").evaluate((e) => e.closest("div").querySelector('input[value="all"]').click())
+  await run()
+  const prog = await page.getByTestId("tb-progress").innerText()
+  check(/导出 3 个文件/.test(prog) && /2 页没有文字.*OCR/.test(prog), "PDF 转文字：" + prog)
+  const t = fs.existsSync(path.join(CV, "02-表格.txt")) ? fs.readFileSync(path.join(CV, "02-表格.txt")) : Buffer.alloc(0)
+  check(t[0] === 0xef && t.toString().includes("序号\t项目名称\t数量") && t.toString().includes("\r\n"), "TXT：UTF-8 BOM、表格用 Tab、Windows 换行")
+  await page.getByTestId("tb-txt-perpage").check()
+  await run()
+  const td = path.join(CV, "08-横向纵向混排_文字")
+  check(fs.existsSync(td) && fs.readdirSync(td).sort().join() === "第1页.txt,第2页.txt", "每页一个 TXT，放进「原文件名_文字」文件夹")
+  await page.screenshot({ path: path.join(OUT, "46-PDF转文字.png") })
+
+  // 图片转 PDF：拖入的全是图片时自动切换；排序、拖动、删除
+  const ID = path.join(CV, "图片")
+  fs.mkdirSync(ID)
+  const mk = (w, h) => {
+    const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], false)
+    pix.clear(200)
+    return pix
+  }
+  fs.writeFileSync(path.join(ID, "图10.png"), mk(300, 200).asPNG())
+  fs.writeFileSync(path.join(ID, "图2.jpg"), mk(200, 300).asJPEG(80))
+  fs.writeFileSync(path.join(ID, "说明.txt"), "x")
+  const webp = await page.evaluate(() => {
+    const c = document.createElement("canvas")
+    c.width = 120
+    c.height = 80
+    c.getContext("2d").fillRect(0, 0, 60, 40)
+    return c.toDataURL("image/webp").split(",")[1]
+  })
+  fs.writeFileSync(path.join(ID, "图1.webp"), Buffer.from(webp, "base64"))
+  await page.getByTestId("tb-merge").click()
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), ["图10.png", "图2.jpg", "图1.webp"].map((n) => path.join(ID, n)))
+  const cells = page.getByTestId("tb-image")
+  await cells.nth(2).waitFor()
+  const cnames = async () => (await cells.locator(".cname").allInnerTexts()).map((t) => t.replace(/^\d+\s*/, ""))
+  check((await page.getByTestId("tb-img-name").count()) === 1 && (await cnames()).join("|") === "图10.png|图2.jpg|图1.webp", "拖入的全是图片：自动切到「图片转 PDF」")
+  check(await cells.nth(2).locator("img").evaluate((i) => i.complete && i.naturalWidth > 0), "WebP 也有缩略图")
+  await page.getByTestId("tb-img-sort").click()
+  check((await cnames()).join("|") === "图1.webp|图2.jpg|图10.png", "按文件名排序（数字按大小）")
+  const cw = (await cells.nth(2).boundingBox()).width
+  await cells.nth(0).dragTo(cells.nth(2), { targetPosition: { x: cw - 8, y: 40 } })
+  check((await cnames()).join("|") === "图2.jpg|图10.png|图1.webp", "拖动调整顺序：" + (await cnames()).join("、"))
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [path.join(ID, "说明.txt"), S("01-通知-混合字体.pdf")])
+  await page.waitForTimeout(300)
+  check((await cells.count()) === 3 && (await page.getByTestId("tb-img-name").count()) === 1, "拖入文本文件忽略；PDF 不进图片列表")
+  check((await page.getByTestId("tb-img-name").inputValue()) === "图2_等3张.pdf", "默认文件名「图2_等3张.pdf」")
+  await page.getByTestId("tb-img-size").selectOption("image")
+  await run()
+  const outPdf = path.join(ID, "图2_等3张.pdf")
+  if (fs.existsSync(outPdf)) {
+    const d = new mupdf.PDFDocument(fs.readFileSync(outPdf))
+    const sz = [0, 1, 2].map((i) => d.loadPage(i).getBounds().slice(2).map(Math.round).join("×"))
+    check(d.countPages() === 3 && sz.join(",") === "150×225,225×150,90×60", "保存在第一张图片的文件夹，页面和图片一样大：" + sz.join("、"))
+  } else check(false, "没有生成 " + outPdf + " " + (await page.getByTestId("tb-progress").innerText()))
+  await cells.nth(1).getByTestId("tb-img-remove").click()
+  await page.getByTestId("tb-img-size").selectOption("a4")
+  await page.getByTestId("tb-img-margin").selectOption("10")
+  await run()
+  {
+    const d = new mupdf.PDFDocument(fs.readFileSync(path.join(ID, "图2_等2张.pdf")))
+    check(d.countPages() === 2 && Math.round(d.loadPage(1).getBounds()[2]) === 842, "移除一张后：2 页 A4，横图用横向")
+  }
+  await page.screenshot({ path: path.join(OUT, "47-图片转PDF.png") })
+  await page.getByTestId("tb-img-clear").click()
+  check((await cells.count()) === 0, "清空图片列表")
+  page.removeAllListeners("dialog")
+}
+
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

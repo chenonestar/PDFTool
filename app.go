@@ -69,7 +69,7 @@ func (a *App) SaveAsDialog(defaultName string) (string, error) {
 	})
 }
 
-var imageFilter = []runtime.FileFilter{{DisplayName: "图片 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)", Pattern: "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff"}}
+var imageFilter = []runtime.FileFilter{{DisplayName: "图片 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp)", Pattern: "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp"}}
 
 // OpenImageDialog 选择一张图片（替换图片用），返回空字符串表示取消。
 func (a *App) OpenImageDialog() (string, error) {
@@ -98,6 +98,9 @@ func (a *App) PickFolderDialog(title string) (string, error) {
 
 // RevealInFolder 在文件管理器中显示文件。
 func (a *App) RevealInFolder(path string) error { return revealInFolder(path) }
+
+// OpenWithDefault 用系统默认的程序打开文件（导出的图片、文本等）。
+func (a *App) OpenWithDefault(path string) error { return openWithDefault(path) }
 
 // SaveImageDialog 导出图片的保存位置，返回空字符串表示取消。
 func (a *App) SaveImageDialog(defaultName string) (string, error) {

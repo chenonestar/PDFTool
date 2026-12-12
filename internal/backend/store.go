@@ -130,6 +130,33 @@ func (s *Store) WriteNew(path string, r io.Reader) (string, error) {
 	return "", fmt.Errorf("同名文件太多：%s", path)
 }
 
+// NewDir 新建一个文件夹，不和已有的重名：已存在时依次改用"名称 (2)"、"名称 (3)"……返回实际的路径。
+// 用于 PDF 转图片等一个文件生成很多个文件的场合。
+func (s *Store) NewDir(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	for n := 1; n < 1000; n++ {
+		p := path
+		if n > 1 {
+			p = fmt.Sprintf("%s (%d)", path, n)
+		}
+		err := os.Mkdir(p, 0o755)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return p, nil
+	}
+	return "", fmt.Errorf("同名文件夹太多：%s", path)
+}
+
 func (s *Store) backup(path string) (string, error) {
 	base := filepath.Base(path)
 	ext := filepath.Ext(base)

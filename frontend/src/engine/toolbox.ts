@@ -6,6 +6,7 @@ import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } f
 import type { FontResolver } from "./fonts.ts"
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, ocrPageState, ocrRecognizePage, type PageOcrLine } from "./ocrlayer.ts"
+import { pageImage, pageText, textFile } from "./convert.ts"
 import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 
 // locked：加密文件还没输入正确的密码（mupdf 的 needsPassword() 在认证后仍为 true，要自己记）
@@ -344,4 +345,26 @@ export function ocrFinish(fid: number): { bytes: Uint8Array; pages: number; char
 
 export function ocrAbort(fid: number) {
   ocrJobs.delete(fid)
+}
+
+// ---------- 格式转换 ----------
+
+/** 一页渲染成图片 */
+export function toImage(fid: number, page: number, dpi: number, format: "png" | "jpg", quality: number) {
+  return pageImage(file(fid), page, dpi, format, quality)
+}
+
+/**
+ * 导出纯文本：perPage 时每页一个 TXT，否则合成一个（marks 时每页前加「第 N 页」）。
+ * 返回各个文件的内容，以及没有文字的页数（扫描件要先识别）
+ */
+export function toText(fid: number, pages: number[], keepLines: boolean, perPage: boolean, marks: boolean) {
+  const d = file(fid)
+  const texts = pages.map((p) => pageText(d, p, keepLines))
+  const empty = texts.filter((t) => !t.trim()).length
+  const chars = texts.reduce((s, t) => s + t.replace(/\s/g, "").length, 0)
+  const parts = perPage
+    ? texts.map((t, k) => ({ label: `第${pages[k] + 1}页`, pages: 1, bytes: textFile(t + "\n") }))
+    : [{ label: "", pages: pages.length, bytes: textFile(texts.map((t, k) => (marks ? `—— 第 ${pages[k] + 1} 页 ——\n` : "") + t).join("\n\n") + "\n") }]
+  return { parts, empty, chars }
 }

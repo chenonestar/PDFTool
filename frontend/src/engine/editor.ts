@@ -26,6 +26,7 @@ import {
 import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from "./textbox.ts"
 import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
+import { DEFAULT_IMAGE_PAGE, exifOrientation, imagePage, readImage } from "./convert.ts"
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
@@ -1281,33 +1282,13 @@ export class EditorDoc {
 
   /**
    * 把图片插入为新页面：每张图一页，A4 大小（方向随图片），图片居中、按比例缩到页面内，
-   * 不会放大到超过原始尺寸（按图片自带的分辨率，没有时按 96 dpi）。
+   * 不会放大到超过原始尺寸（按图片自带的分辨率，没有时按 96 dpi）；手机照片按 EXIF 方向摆正。
    */
   insertImages(at: number, files: Uint8Array[]) {
-    const imgs = files.map((b, k) => {
-      try {
-        return new mupdf.Image(b)
-      } catch {
-        throw new Error(`第 ${k + 1} 张图片无法读取（支持 PNG、JPEG 等常见格式）`)
-      }
-    })
+    const imgs = files.map((b, k) => ({ img: readImage(b, `第 ${k + 1} 张图片`), o: exifOrientation(b) }))
     at = Math.max(0, Math.min(this.pageCount, at))
     this.pageOp("插入图片页", () => {
-      imgs.forEach((img, k) => {
-        const iw = img.getWidth()
-        const ih = img.getHeight()
-        const dpi = (v: number) => (v > 1 ? v : 96)
-        const nw = (iw * 72) / dpi(img.getXResolution())
-        const nh = (ih * 72) / dpi(img.getYResolution())
-        const [pw, ph] = nw > nh ? [842, 595] : [595, 842]
-        const s = Math.min(1, pw / nw, ph / nh)
-        const w = nw * s
-        const h = nh * s
-        const f = (v: number) => (Math.round(v * 1000) / 1000).toString()
-        const ref = this.doc.addImage(img)
-        const obj = this.doc.addPage([0, 0, pw, ph], 0, { XObject: { Im0: ref } }, `q ${f(w)} 0 0 ${f(h)} ${f((pw - w) / 2)} ${f((ph - h) / 2)} cm /Im0 Do Q`)
-        this.doc.insertPage(at + k, obj)
-      })
+      imgs.forEach(({ img, o }, k) => this.doc.insertPage(at + k, imagePage(this.doc, img, o, DEFAULT_IMAGE_PAGE)))
     })
   }
 

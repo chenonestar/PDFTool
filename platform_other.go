@@ -18,3 +18,7 @@ func fatal(title, msg string) { fmt.Fprintf(os.Stderr, "%s: %s\n", title, msg) }
 func revealInFolder(path string) error {
 	return exec.Command("xdg-open", filepath.Dir(path)).Start()
 }
+
+func openWithDefault(path string) error {
+	return exec.Command("xdg-open", path).Start()
+}

@@ -1607,7 +1607,8 @@
   let lastPathDrop = 0
   let waitPathDrop: ((got: boolean) => void) | null = null
   async function ondrop(e: DragEvent) {
-    const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.name.toLowerCase().endsWith(".pdf"))
+    // 工具箱打开时还接收图片（图片转 PDF）
+    const files = [...(e.dataTransfer?.files ?? [])].filter((f) => (toolboxOpen && toolbox ? toolbox.accepts(f.name) : f.name.toLowerCase().endsWith(".pdf")))
     if (!files.length) return
     e.preventDefault()
     if (toolboxOpen && !inWails()) {
@@ -1652,7 +1653,7 @@
       lastPathDrop = Date.now()
       waitPathDrop?.(true)
       if (toolboxOpen) toolbox?.addPaths(paths)
-      else openPaths(paths)
+      else if (paths.some((p) => /\.pdf$/i.test(p))) openPaths(paths.filter((p) => /\.pdf$/i.test(p)))
     })
     const offClose = onEvent("close-requested", () => {
       const dirty = tabs.filter((t) => t.hist.dirty)
@@ -1801,7 +1802,7 @@
       {/if}
     </div>
     <span class="grow"></span>
-    <button class:on={toolboxOpen} onclick={() => (toolboxOpen ? (toolboxOpen = false) : openToolbox())} title="工具箱：合并、拆分等批量处理" data-testid="toolbox-btn"
+    <button class:on={toolboxOpen} onclick={() => (toolboxOpen ? (toolboxOpen = false) : openToolbox())} title="工具箱：合并、拆分、格式转换等批量处理" data-testid="toolbox-btn"
       >工具箱</button
     >
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
@@ -1986,7 +1987,7 @@
         <p>打开 PDF，或者把文件拖到这个窗口里。</p>
         <div class="empty-acts">
           <button class="primary" onclick={() => openPaths()}>打开 PDF</button>
-          <button class="ghost" onclick={openToolbox} data-testid="empty-toolbox">工具箱（合并、拆分…）</button>
+          <button class="ghost" onclick={openToolbox} data-testid="empty-toolbox">工具箱（合并、拆分、格式转换…）</button>
         </div>
         {#if recent.length}
           <div class="recent">

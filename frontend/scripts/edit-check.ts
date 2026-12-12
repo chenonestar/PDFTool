@@ -226,7 +226,7 @@ console.log("== 页面操作")
   d.insertImages(2, [img.asPNG(), img.asJPEG(80, false)])
   const ib = d.pageBounds(2)
   const imgs = d.images(2)
-  check(d.pageCount === n0 + 2 && ib[2] === 842 && ib[3] === 595 && imgs.length === 1 && imgs[0].w === 1600, `插入 2 张图片页：横向 A4，图片 ${imgs[0]?.w}×${imgs[0]?.h}`)
+  check(d.pageCount === n0 + 2 && Math.round(ib[2]) === 842 && Math.round(ib[3]) === 595 && imgs.length === 1 && imgs[0].w === 1600, `插入 2 张图片页：横向 A4，图片 ${imgs[0]?.w}×${imgs[0]?.h}`)
   d.undo()
   check(d.pageCount === n0, "撤销插入图片页")
   // 提取
@@ -1161,6 +1161,140 @@ console.log("== 表单：重置、导入导出、固化")
   const sd = new EditorDoc(d.save(), fonts)
   sd.ready()
   check(sd.fields(0).length === 0 && pageText(sd, 0).includes("赵六"), "保存后：没有表单，字在页面里")
+}
+
+{
+  console.log("== 格式转换：PDF 转图片、PDF 转文字、图片转 PDF")
+  const { pageText, pageImage, imagesToPdf, imageThumb, exifOrientation, DEFAULT_IMAGE_PAGE } = await import("../src/engine/convert.ts")
+  // 文字：双栏先左后右，段内的行合成一行
+  const two = new mupdf.PDFDocument(fs.readFileSync(path.join(S, "03-双栏.pdf")))
+  const tt = pageText(two, 0, false)
+  const L = tt.split("\n")
+  check(L[0] === "双栏排版示例" && L[1].startsWith("为贯彻落实") && L[1].endsWith("按期完成。") && tt.indexOf("负责需求分析") < tt.indexOf("视为无异议"), "双栏：按阅读顺序，段内的行合成一行")
+  const kept = pageText(two, 0, true).split("\n")
+  check(kept[1] === "为贯彻落实年度工作部署，进一步提" && kept.length > L.length * 2, "保留原来的换行：" + kept[1])
+  const table = pageText(new mupdf.PDFDocument(fs.readFileSync(path.join(S, "02-表格.pdf"))), 0, false)
+  check(table.includes("序号\t项目名称\t数量\t单价\t备注\n1\t笔记本电脑\t12\t6,800\t研发部使用\n"), "表格：同一行的单元格用 Tab 隔开")
+  // 工具箱：合成一个 TXT（UTF-8 BOM、Windows 换行、页码标记），或每页一个；扫描页没有文字
+  const tfid = toolbox.openFile(new Uint8Array(fs.readFileSync(path.join(S, "08-横向纵向混排.pdf")))).fid
+  const tn = toolbox.openFile(new Uint8Array(fs.readFileSync(path.join(S, "08-横向纵向混排.pdf")))).pages
+  const one = toolbox.toText(tfid, [0, 1], false, false, true)
+  const bytes = one.parts[0].bytes
+  const str = new TextDecoder().decode(bytes.subarray(3))
+  check(bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf && str.includes("\r\n") && !/[^\r]\n/.test(str), "TXT：UTF-8 带 BOM，Windows 换行")
+  check(one.parts.length === 1 && str.startsWith("—— 第 1 页 ——\r\n") && str.includes("—— 第 2 页 ——"), `合成一个 TXT，每页前有页码（共 ${tn} 页，导出 2 页）`)
+  const per = toolbox.toText(tfid, [0, 1], false, true, true)
+  check(per.parts.length === 2 && per.parts[1].label === "第2页" && !new TextDecoder().decode(per.parts[1].bytes).includes("——"), "每页一个 TXT，不加页码标记")
+  toolbox.closeFile(tfid)
+  const sfid = toolbox.openFile(new Uint8Array(fs.readFileSync(path.join(S, "04-扫描件.pdf")))).fid
+  check(toolbox.toText(sfid, [0], false, false, false).empty === 1, "扫描件（没识别过）：报告 1 页没有文字")
+  toolbox.closeFile(sfid)
+  // 图片：A4 在 150 DPI 下 1240×1754，PNG 带分辨率；JPG 更小
+  const notice = new mupdf.PDFDocument(fs.readFileSync(path.join(S, "01-通知-混合字体.pdf")))
+  const png = pageImage(notice, 0, 150, "png")
+  const jpg = pageImage(notice, 0, 150, "jpg", 80)
+  const back = new mupdf.Image(png.bytes)
+  // 01 是 Letter 纸（612×792 磅）：150 DPI 下 1275×1650
+  check(png.width === 1275 && png.height === 1650 && Math.round(back.getXResolution()) === 150, `PDF 转 PNG：${png.width}×${png.height}，${Math.round(back.getXResolution())} DPI`)
+  check(jpg.bytes[0] === 0xff && jpg.bytes[1] === 0xd8 && jpg.bytes.length < png.bytes.length, `JPG 比 PNG 小：${Math.round(jpg.bytes.length / 1024)} KB / ${Math.round(png.bytes.length / 1024)} KB`)
+  {
+    // 有批注的页：批注也画进图片
+    const red = new mupdf.PDFDocument(fs.readFileSync(path.join(S, "10-红章.pdf")))
+    const withAnnots = pageImage(red, 0, 72, "png")
+    const pix = red.loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, false)
+    check(!Buffer.from(withAnnots.bytes).equals(Buffer.from(pix.asPNG())) || red.loadPage(0).getAnnotations().length === 0, "批注、印章也画进图片")
+  }
+  let bigErr = ""
+  try {
+    pageImage(new mupdf.PDFDocument(fs.readFileSync(path.join(S, "08-横向纵向混排.pdf"))), 0, 3000, "png")
+  } catch (e) {
+    bigErr = (e as Error).message
+  }
+  check(bigErr.includes("请降低 DPI"), "分辨率太大时提示：" + bigErr)
+
+  // 图片转 PDF：测试图片用 mupdf 生成，JPG 里插入 EXIF 方向
+  const mkImg = (w: number, h: number, fmt: "png" | "jpg", orientation = 1, dpi = 96) => {
+    const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], false)
+    pix.clear(255)
+    // 左上角一块黑（用来检查方向）
+    const px = pix.getPixels()
+    for (let y = 0; y < h / 4; y++) for (let x = 0; x < w / 3; x++) px.fill(0, (y * w + x) * 3, (y * w + x) * 3 + 3)
+    pix.setResolution(dpi, dpi)
+    let b = (fmt === "png" ? pix.asPNG() : pix.asJPEG(90)).slice()
+    if (fmt === "jpg" && orientation !== 1) {
+      // APP1：Exif\0\0 + 小端 TIFF 头 + 1 个 IFD 项（0x0112 方向）
+      const tiff = [0x49, 0x49, 0x2a, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0, 0, 0, 0, 0]
+      const seg = [0x45, 0x78, 0x69, 0x66, 0, 0, ...tiff]
+      const app1 = [0xff, 0xe1, (seg.length + 2) >> 8, (seg.length + 2) & 255, ...seg]
+      const out = new Uint8Array(b.length + app1.length)
+      out.set(b.subarray(0, 2))
+      out.set(app1, 2)
+      out.set(b.subarray(2), 2 + app1.length)
+      b = out
+    }
+    return b
+  }
+  const photo = mkImg(400, 300, "jpg", 6, 72) // 像素是横的，EXIF 说要转 90°：摆正后是竖的
+  check(exifOrientation(photo) === 6 && exifOrientation(mkImg(40, 30, "jpg")) === 1, "读出 JPG 的 EXIF 方向")
+  const th = imageThumb(photo, 100)
+  check(th.width === 300 && th.height === 400, `缩略图按方向摆正：${th.width}×${th.height}`)
+  const small = mkImg(120, 90, "png") // 96 DPI：90×67.5 磅
+  const big = mkImg(3000, 2000, "png", 1, 96)
+  const files = [
+    { bytes: photo, name: "照片.jpg" },
+    { bytes: small, name: "小图.png" },
+    { bytes: big, name: "大图.png" },
+  ]
+  const pdfA4 = new mupdf.PDFDocument(imagesToPdf(files, DEFAULT_IMAGE_PAGE))
+  const sizes = [0, 1, 2].map((i) => pdfA4.loadPage(i).getBounds().map((v) => Math.round(v)))
+  check(pdfA4.countPages() === 3 && sizes[0][3] === 842 && sizes[1][2] === 842 && sizes[2][2] === 842, "A4、方向跟着图片：竖、横、横 " + JSON.stringify(sizes))
+  // 照片：摆正后竖着，左上角的黑块转到右上角
+  {
+    const pix = pdfA4.loadPage(0).toPixmap(mupdf.Matrix.scale(0.5, 0.5), mupdf.ColorSpace.DeviceGray, false)
+    const w = pix.getWidth()
+    const h = pix.getHeight()
+    const g = pix.getPixels()
+    // 图片按比例缩到 A4 内居中；找黑块的中心
+    let sx = 0
+    let sy = 0
+    let n = 0
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (g[y * w + x] < 60) (sx += x, sy += y, n++)
+    check(n > 0 && sx / n > w / 2 && sy / n < h / 2, `手机照片按 EXIF 方向摆正（黑块在右上：${Math.round(sx / n)}, ${Math.round(sy / n)} / ${w}×${h}）`)
+  }
+  // 小图不放大：页面中间 90×67.5 磅
+  const smallImg = (() => {
+    let r: number[] = []
+    new mupdf.PDFDocument(imagesToPdf([files[1]], DEFAULT_IMAGE_PAGE)).loadPage(0).run(
+      new mupdf.Device({ fillImage: (_i, ctm) => (r = ctm) }),
+      mupdf.Matrix.identity,
+    )
+    return r
+  })()
+  check(Math.abs(smallImg[0] - 90) < 0.5 && Math.abs(smallImg[4] - (841.89 - 90) / 2) < 0.5, `小图片不放大，居中（宽 ${smallImg[0]?.toFixed(1)} 磅）`)
+  const enlarged = new mupdf.PDFDocument(imagesToPdf([files[1]], { ...DEFAULT_IMAGE_PAGE, margin: 10, enlarge: true }))
+  let ew = 0
+  enlarged.loadPage(0).run(new mupdf.Device({ fillImage: (_i, ctm) => (ew = ctm[0]) }), mupdf.Matrix.identity)
+  // 横向 A4 去掉 10 毫米边距后高 538.6 磅，4:3 的图宽 718.1 磅
+  check(Math.abs(ew - ((595.28 - 2 * 28.35) * 4) / 3) < 1, `放大到铺满（10 毫米边距）：宽 ${ew.toFixed(1)} 磅`)
+  const asImage = new mupdf.PDFDocument(imagesToPdf([files[0], files[2]], { ...DEFAULT_IMAGE_PAGE, size: "image" }))
+  const b0 = asImage.loadPage(0).getBounds()
+  const b1 = asImage.loadPage(1).getBounds()
+  check(Math.round(b0[2]) === 300 && Math.round(b0[3]) === 400 && Math.round(b1[2]) === 2250 && Math.round(b1[3]) === 1500, `和图片一样大（按图片的 DPI）：${Math.round(b0[2])}×${Math.round(b0[3])}、${Math.round(b1[2])}×${Math.round(b1[3])}`)
+  const land = new mupdf.PDFDocument(imagesToPdf([files[0]], { ...DEFAULT_IMAGE_PAGE, size: "letter", orient: "landscape" }))
+  check(Math.round(land.loadPage(0).getBounds()[2]) === 792, "指定横向 Letter")
+  {
+    // JPG 原样放进去，不重新压缩
+    const one = Buffer.from(imagesToPdf([files[0]], DEFAULT_IMAGE_PAGE))
+    const tail = Buffer.from(photo.subarray(photo.length - 600))
+    check(one.includes(tail) && one.includes("/DCTDecode"), `JPG 原样放进 PDF，不重新压缩（${photo.length} → PDF ${one.length} 字节）`)
+  }
+  let bad = ""
+  try {
+    imagesToPdf([{ bytes: new Uint8Array([1, 2, 3, 4]), name: "坏.png" }], DEFAULT_IMAGE_PAGE)
+  } catch (e) {
+    bad = (e as Error).message
+  }
+  check(bad.includes("坏.png") && bad.includes("无法读取"), "读不了的图片：" + bad)
 }
 
 {

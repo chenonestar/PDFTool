@@ -33,6 +33,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.save(w, r)
 	case "/api/write":
 		s.writeNew(w, r)
+	case "/api/newdir":
+		s.newDir(w, r)
 	case "/api/fonts":
 		writeJSON(w, s.Fonts.Faces())
 	case "/api/font":
@@ -158,6 +160,24 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 // writeNew 写入新文件（不覆盖，同名时自动编号），返回实际路径。
+func (s *Server) newDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	p := r.URL.Query().Get("path")
+	if p == "" {
+		http.Error(w, "缺少 path", http.StatusBadRequest)
+		return
+	}
+	out, err := s.Store.NewDir(p)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]string{"path": out})
+}
+
 func (s *Server) writeNew(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method", http.StatusMethodNotAllowed)

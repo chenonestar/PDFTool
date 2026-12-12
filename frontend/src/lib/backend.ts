@@ -14,6 +14,7 @@ interface WailsApp {
   SavePDFDialog(title: string, name: string): Promise<string>
   PickFolderDialog(title: string): Promise<string>
   RevealInFolder(path: string): Promise<void>
+  OpenWithDefault(path: string): Promise<void>
   OpenJSONDialog(title: string): Promise<string>
   SaveJSONDialog(title: string, name: string): Promise<string>
 }
@@ -121,9 +122,9 @@ export function onEvent(name: string, cb: (...data: unknown[]) => void): () => v
 export function onFileDrop(cb: (paths: string[]) => void): () => void {
   const rt = runtime()
   if (!rt?.OnFileDrop) return () => {}
+  // 交给回调的是全部路径：打开文档时只要 PDF，工具箱还接收图片，由回调自己挑
   rt.OnFileDrop((_x, _y, paths) => {
-    const pdfs = (paths ?? []).filter((p) => /\.pdf$/i.test(p))
-    if (pdfs.length) cb(pdfs)
+    if (paths?.length) cb(paths)
   }, false)
   return () => rt.OnFileDropOff()
 }
@@ -182,6 +183,18 @@ export async function writeNewFile(path: string, bytes: Uint8Array): Promise<str
   const r = await fetch("/api/write?path=" + encodeURIComponent(path), { method: "POST", body: bytes as BodyInit })
   if (!r.ok) throw new Error(`写入失败：${await r.text()}`)
   return (await r.json()).path
+}
+
+/** 新建一个文件夹（不和已有的重名，同名时自动加编号），返回实际的路径 */
+export async function newFolder(path: string): Promise<string> {
+  const r = await fetch("/api/newdir?path=" + encodeURIComponent(path), { method: "POST" })
+  if (!r.ok) throw new Error(`无法新建文件夹：${await r.text()}`)
+  return (await r.json()).path
+}
+
+/** 用系统默认的程序打开文件或文件夹 */
+export async function openWithDefault(path: string) {
+  await wails()?.OpenWithDefault(path)
 }
 
 /** 选择一个 JSON 文件（导入表单数据） */

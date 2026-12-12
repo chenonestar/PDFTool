@@ -128,9 +128,9 @@
 <header>
   <h1><span>PDFTool</span> 需求文档</h1>
   <div class="meta">
-    <div>版本：<b>v1.1</b></div>
-    <div>日期：<b>2026-12-11</b></div>
-    <div>状态：<b>阶段 6（OCR）开发中</b></div>
+    <div>版本：<b>v1.2</b></div>
+    <div>日期：<b>2026-12-12</b></div>
+    <div>状态：<b>阶段 7（格式转换）开发中</b></div>
     <div>使用范围：<b>个人自用</b></div>
   </div>
 </header>
@@ -470,6 +470,7 @@
   <div class="body">
     <h4>格式转换</h4>
     <p>4.7 节全部功能。</p>
+    <p>进度：分 3 步：① PDF 转图片（PNG / JPG，72–600 DPI，全部或指定页码，包括批注和表单内容；每个文件的图片放进「原文件名_图片」文件夹）、PDF 转文字（按阅读顺序，多栏先左后右，段内合成一行或保留换行，表格同一行的单元格用 Tab 隔开；合成一个 TXT 或每页一个；UTF-8 带 BOM，Windows 换行；扫描件提示先做 OCR）、图片转 PDF（JPG、PNG、BMP、GIF、TIFF、WebP，可拖动排序、按文件名排序；A4 等纸张或和图片一样大，方向跟图片、页边距、小图片是否放大；按照片的 EXIF 方向摆正；JPG 原样放入不重新压缩）——已完成；② Office 转 PDF（调用本机 Office 或 WPS）；③ PDF 转 Word。</p>
   </div>
 </div>
 
@@ -576,10 +577,16 @@
       <li>阶段 6 第 3 步：识别后编辑（7 节）</li>
     </ul>
   </td></tr>
+  <tr><td class="nowrap">v1.2</td><td class="nowrap">2026-12-12</td><td>
+    <ul>
+      <li>阶段 6 实测通过</li>
+      <li>阶段 7 第 1 步：PDF 转图片、PDF 转文字、图片转 PDF（7 节）</li>
+    </ul>
+  </td></tr>
 </table>
 
 <footer>
-  PDFTool 需求文档 v1.1 · 2026-12-11
+  PDFTool 需求文档 v1.2 · 2026-12-12
 </footer>
 
 </div>

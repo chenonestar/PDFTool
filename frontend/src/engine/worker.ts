@@ -2,6 +2,7 @@
 import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
 import * as toolbox from "./toolbox.ts"
+import { imageThumb, imagesToPdf, type ImagePageOptions } from "./convert.ts"
 import type { HeaderFooterSpec, WatermarkSpec } from "./stamp.ts"
 import type { AnnotStyle, MarkupKind, Point, ShapeGeom, ShapeKind } from "./annots.ts"
 import type { TextBoxSpec } from "./textbox.ts"
@@ -420,6 +421,23 @@ const methods = {
   },
   tbOcrAbort(fid: number) {
     toolbox.ocrAbort(fid)
+  },
+  tbImage(fid: number, page: number, dpi: number, format: "png" | "jpg", quality: number) {
+    return toolbox.toImage(fid, page, dpi, format, quality)
+  },
+  tbText(fid: number, pages: number[], keepLines: boolean, perPage: boolean, marks: boolean) {
+    return toolbox.toText(fid, pages, keepLines, perPage, marks)
+  },
+  imageThumb(bytes: ArrayBuffer) {
+    const t = imageThumb(new Uint8Array(bytes))
+    return { bytes: t.png, width: t.width, height: t.height }
+  },
+  imagesToPdf(files: ArrayBuffer[], names: string[], opts: ImagePageOptions) {
+    const bytes = imagesToPdf(
+      files.map((b, k) => ({ bytes: new Uint8Array(b), name: names[k] })),
+      opts,
+    )
+    return { bytes, pages: files.length }
   },
   close(id: number) {
     docs.get(id)?.doc.destroy()
