@@ -39,6 +39,7 @@
   import { annotForm, ensureAnnotFont, rememberAnnot, rgbOf, styleOf, type AnnotEdit, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
   import SignPad from "./lib/SignPad.svelte"
   import About from "./lib/About.svelte"
+  import EditMenu from "./lib/EditMenu.svelte"
   import { addToLibrary, cleanImage, decodeImageFile, hasAlpha, today } from "./lib/library.svelte"
   import type { AnnotEntry, AnnotStyle, AnnotView } from "./engine/annots.ts"
   import type { AnnotListOps } from "./lib/AnnotList.svelte"
@@ -2021,6 +2022,8 @@
 {#if aboutOpen}
   <About onclose={() => (aboutOpen = false)} />
 {/if}
+
+<EditMenu pageText={selection?.text ?? ""} oncopypage={copySelection} />
 
 {#if fitAsk}
   <div class="modal-bg">

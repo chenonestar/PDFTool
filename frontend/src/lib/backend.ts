@@ -22,6 +22,7 @@ interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
   OnFileDrop(cb: (x: number, y: number, paths: string[]) => void, useDropTarget: boolean): void
   OnFileDropOff(): void
+  ClipboardGetText?(): Promise<string>
 }
 const wails = (): WailsApp | undefined => (window as unknown as { go?: { main?: { App?: WailsApp } } }).go?.main?.App
 const runtime = (): WailsRuntime | undefined => (window as unknown as { runtime?: WailsRuntime }).runtime
@@ -140,6 +141,13 @@ export async function copyText(text: string) {
     document.execCommand("copy")
     ta.remove()
   }
+}
+
+/** 读剪贴板文字：Windows 版走 Wails 运行时（不用浏览器的剪贴板权限），浏览器里用 navigator.clipboard */
+export async function readClipboard(): Promise<string> {
+  const rt = runtime()
+  if (rt?.ClipboardGetText) return (await rt.ClipboardGetText()) ?? ""
+  return navigator.clipboard.readText()
 }
 
 /** 选择一张图片文件（替换图片用） */
