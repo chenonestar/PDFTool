@@ -1646,6 +1646,18 @@ console.log("== 文字识别（OCR）")
     check(!(await page.title()).startsWith("●"), "框选识别不改文档")
     await page.keyboard.press("Escape")
     check((await page.getByTestId("ocr-text").count()) === 0 && (await page.getByTestId("ocr-bar").count()) === 1, "Esc 先关结果")
+    // 框一段：行尾句号不丢，段内不断行
+    {
+      const c = await page.locator('[data-page="0"] canvas').boundingBox()
+      await page.mouse.move(c.x + c.width * 0.084, c.y + c.height * 0.2256)
+      await page.mouse.down()
+      await page.mouse.move(c.x + c.width * 0.94, c.y + c.height * 0.356, { steps: 5 })
+      await page.mouse.up()
+    }
+    await page.getByTestId("ocr-text").waitFor({ timeout: 60000 })
+    const paraText = await page.getByTestId("ocr-text").inputValue()
+    check(paraText.split("\n").length === 2 && /环境）。$/m.test(paraText) && paraText.endsWith("仍有提升空间。") && paraText.includes("OCR"), "框选两段：" + JSON.stringify(paraText))
+    await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
     check((await page.getByTestId("ocr-bar").count()) === 0, "再按 Esc 退出框选识别")
 

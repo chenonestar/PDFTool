@@ -1430,9 +1430,9 @@
       const st = await ocrStatus(true)
       if (!st.available || st.error) throw new Error(st.error || "无法使用文字识别")
       // 区域一般不大，用 300 DPI 识别小字更准
-      const lines = await engine.ocrPage(t.docId, page, 300, rect)
+      const text = await engine.ocrArea(t.docId, page, 300, rect)
       if (ocrArea?.seq !== seq) return // 已经退出了
-      ocrArea.text = lines.map((l) => l.text).join("\n")
+      ocrArea.text = text
       ocrArea.running = false
       const n = [...ocrArea.text.replace(/\s/g, "")].length
       say(n ? `识别出 ${n} 个字，可以修改后复制` : "", n ? "" : "框里没有识别出文字")

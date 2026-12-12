@@ -58,6 +58,7 @@ export interface OcrOptions {
   recHeight?: number
   recBatch?: number
   minScore?: number // 识别置信度低于它的行丢掉
+  extend?: number // 识别前文字框沿阅读方向两端各延长 行高×它（检测常把行首行尾的标点漏在框外）
 }
 
 const DEFAULTS: Required<OcrOptions> = {
@@ -68,6 +69,7 @@ const DEFAULTS: Required<OcrOptions> = {
   recHeight: 48,
   recBatch: 8,
   minScore: 0.5,
+  extend: 0.3,
 }
 
 export interface OcrTiming {
@@ -97,6 +99,7 @@ export async function recognize(img: OcrImage, backend: OcrBackend, dict: string
   }))
   if (timing) timing.post += performance.now() - t
   t = performance.now()
+  extendBoxes(boxes, img.width, img.height, o.extend)
   // 3. 识别：按宽高比排序后分批
   const crops = boxes.map((b) => crop(img, b.quad, o.recHeight))
   const order = crops.map((_, i) => i).sort((a, b) => crops[a].width / crops[a].height - crops[b].width / crops[b].height)
@@ -117,7 +120,7 @@ export async function recognize(img: OcrImage, backend: OcrBackend, dict: string
     ids.forEach((id, j) => {
       // 有效宽度对应的时间步（补白部分不算）
       const used = Math.min(T, Math.ceil((crops[id].width / w) * T))
-      results[id] = ctcDecode(out.idx, out.prob, j * T, used, dict)
+      results[id] = fixZeroO(ctcDecode(out.idx, out.prob, j * T, used, dict))
     })
   }
   if (timing) {
@@ -133,6 +136,60 @@ export async function recognize(img: OcrImage, backend: OcrBackend, dict: string
     lines.push({ text: r.text, score: r.score, quad: v ? [q[1], q[2], q[3], q[0]] : q, angle: b.angle, vertical: v, chars: r.chars })
   })
   return sortLines(lines)
+}
+
+/**
+ * 文字框沿长边方向两端各延长 行高×k：检测模型给小的标点（。，、）））概率低，行首行尾的标点常落在框外。
+ * 不越过同一行上相邻的框（避免重复识别），也不超出图片。CTC 解码对多出来的空白不敏感。
+ */
+function extendBoxes(boxes: { quad: [Pt, Pt, Pt, Pt] }[], W: number, H: number, k: number) {
+  if (k <= 0) return
+  const geo = boxes.map(({ quad: q }) => {
+    const c: Pt = [(q[0][0] + q[2][0]) / 2, (q[0][1] + q[2][1]) / 2]
+    const e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]]
+    const e3 = [q[3][0] - q[0][0], q[3][1] - q[0][1]]
+    const l1 = Math.hypot(e1[0], e1[1])
+    const l3 = Math.hypot(e3[0], e3[1])
+    // a：长边方向（阅读方向，竖排时是竖的）；s：短边方向
+    const [ea, la, es, ls] = l1 >= l3 ? [e1, l1, e3, l3] : [e3, l3, e1, l1]
+    return { c, a: [ea[0] / la, ea[1] / la] as Pt, s: [es[0] / ls, es[1] / ls] as Pt, half: la / 2, thick: ls }
+  })
+  const dot = (p: Pt, u: Pt) => p[0] * u[0] + p[1] * u[1]
+  boxes.forEach((b, i) => {
+    const g = geo[i]
+    let ahead = g.thick * k
+    let behind = g.thick * k
+    // 同一行上的相邻框：中心在短边方向上离得近
+    boxes.forEach((o, j) => {
+      if (j === i) return
+      if (Math.abs(dot([geo[j].c[0] - g.c[0], geo[j].c[1] - g.c[1]], g.s)) > g.thick * 0.6) return
+      const ps = o.quad.map((p) => dot([p[0] - g.c[0], p[1] - g.c[1]], g.a))
+      const lo = Math.min(...ps)
+      const hi = Math.max(...ps)
+      if (lo >= g.half) ahead = Math.min(ahead, lo - g.half)
+      else if (hi <= -g.half) behind = Math.min(behind, -g.half - hi)
+    })
+    // 不超出图片：沿 a 方向移动时四个角都要留在图里
+    const room = (dir: number) => {
+      let t = Infinity
+      for (const p of b.quad)
+        for (const [v, max, d] of [
+          [p[0], W, g.a[0] * dir],
+          [p[1], H, g.a[1] * dir],
+        ]) {
+          if (d > 1e-6) t = Math.min(t, (max - v) / d)
+          else if (d < -1e-6) t = Math.min(t, -v / d)
+        }
+      return Math.max(0, t)
+    }
+    ahead = Math.min(ahead, room(1))
+    behind = Math.min(behind, room(-1))
+    // 长边上的两个端点：投影为 +half 的一端向前，-half 的一端向后
+    b.quad = b.quad.map((p) => {
+      const t = dot([p[0] - g.c[0], p[1] - g.c[1]], g.a) > 0 ? ahead : -behind
+      return [p[0] + g.a[0] * t, p[1] + g.a[1] * t] as Pt
+    }) as [Pt, Pt, Pt, Pt]
+  })
 }
 
 /** 检测模型的输入：缩放到 dw×dh 的 RGB */
@@ -374,6 +431,71 @@ function ctcDecode(idx: Int32Array, prob: Float32Array, base: number, used: numb
     prev = best
   }
   return { text, score: n ? sum / n : 0, chars }
+}
+
+/**
+ * 识别出的行拼成一段可以复制的文字：同一段里的行直接接上（西文之间补空格），段与段之间换行。
+ * 分段依据：上一行明显没写满、下一行缩进、或者行距明显变大。竖排的行每行一段。
+ */
+export function joinOcrText(lines: { text: string; quad: [Pt, Pt, Pt, Pt] }[]): string {
+  if (!lines.length) return ""
+  const bb = (q: [Pt, Pt, Pt, Pt]) => {
+    const xs = q.map((p) => p[0])
+    const ys = q.map((p) => p[1])
+    return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }
+  }
+  const boxes = lines.map((l) => bb(l.quad))
+  const horiz = boxes.map((b) => b.x1 - b.x0 > b.y1 - b.y0)
+  const left = Math.min(...boxes.map((b) => b.x0))
+  const right = Math.max(...boxes.map((b) => b.x1))
+  // 正常行距：相邻两行中心距离的中位数
+  const pitches = boxes.slice(1).map((b, k) => (b.y0 + b.y1) / 2 - (boxes[k].y0 + boxes[k].y1) / 2).filter((d) => d > 0)
+  pitches.sort((a, b) => a - b)
+  const pitch = pitches.length ? pitches[pitches.length >> 1] : 0
+  let out = ""
+  lines.forEach((l, k) => {
+    out += l.text
+    if (k === lines.length - 1) return
+    const a = boxes[k]
+    const b = boxes[k + 1]
+    const h = a.y1 - a.y0
+    const gap = (b.y0 + b.y1) / 2 - (a.y0 + a.y1) / 2
+    const newPara =
+      !horiz[k] ||
+      !horiz[k + 1] ||
+      gap < h * 0.5 || // 同一行上的另一块（比如表格的下一格）
+      a.x1 < right - h * 1.5 ||
+      b.x0 > left + h * 0.8 ||
+      (pitches.length > 1 && gap > pitch * 1.25)
+    if (newPara) out += "\n"
+    else {
+      // 西文单词之间补空格；数字被折行拆开的（010-123456 / 78）直接接上
+      const end = l.text.slice(-1)
+      const start = lines[k + 1].text.charAt(0)
+      if (/[A-Za-z0-9,.;:!?)%]/.test(end) && /[A-Za-z0-9(]/.test(start) && !(/[0-9]/.test(end) && /[0-9]/.test(start))) out += " "
+    }
+  })
+  return out
+}
+
+/**
+ * 模型常把大写字母间的 O 认成 0（OCR → 0CR）。只改紧挨着两个以上大写字母、另一侧不是字母数字的 0，
+ * 普通数字（2026、A01、10-0）不动。
+ */
+export function fixZeroO<T extends { text: string; chars: OcrLine["chars"] }>(r: T): T {
+  const cs = r.chars
+  const up = (k: number) => k >= 0 && k < cs.length && /^[A-Z]$/.test(cs[k].ch)
+  const alnum = (k: number) => k >= 0 && k < cs.length && /^[0-9A-Za-z]$/.test(cs[k].ch)
+  let changed = false
+  cs.forEach((c, k) => {
+    if (c.ch !== "0") return
+    if ((up(k + 1) && up(k + 2) && !alnum(k - 1)) || (up(k - 1) && up(k - 2) && !alnum(k + 1))) {
+      c.ch = "O"
+      changed = true
+    }
+  })
+  if (changed) r.text = cs.map((c) => c.ch).join("")
+  return r
 }
 
 /** 阅读顺序：从上到下，同一行（中线接近）从左到右 */

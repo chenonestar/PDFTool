@@ -218,7 +218,12 @@ export async function ocrRecognizePage(
   rect?: [number, number, number, number],
 ): Promise<PageOcrLine[]> {
   const page = doc.loadPage(i)
-  const b = rect ?? page.getBounds()
+  const pb = page.getBounds()
+  // 区域识别：框的边常常切过字，多识别一圈，再只留中心在框里的字
+  const M = 24
+  const b: [number, number, number, number] = rect
+    ? [Math.max(pb[0], rect[0] - M), Math.max(pb[1], rect[1] - M), Math.min(pb[2], rect[2] + M), Math.min(pb[3], rect[3] + M)]
+    : pb
   const w = b[2] - b[0]
   const h = b[3] - b[1]
   if (w <= 1 || h <= 1) return []
@@ -245,10 +250,43 @@ export async function ocrRecognizePage(
       data[di + 3] = 255
     }
   pix.destroy()
-  const detMaxSide = Math.min(2560, Math.max(1600, Math.round(Math.max(W, H) * 0.68)))
+  // 检测按约 150 DPI 做：分辨率太高时模型反而容易漏掉行尾的标点（框选一小块时尤其明显）
+  const detMaxSide = Math.round(Math.max(W, H) * Math.min(1, DET_DPI / (scale * 72)))
   const lines = await recognize({ data, width: W, height: H }, backend, dict, { detMaxSide })
   const toPage = ([x, y]: [number, number]): [number, number] => [b[0] + x / scale, b[1] + y / scale]
-  return lines.map((l) => ({ text: l.text, quad: l.quad.map(toPage) as PageOcrLine["quad"], chars: l.chars }))
+  const out = lines.map((l) => ({ text: l.text, quad: l.quad.map(toPage) as PageOcrLine["quad"], chars: l.chars }))
+  return rect ? out.flatMap((l) => clipLine(l, rect)) : out
+}
+
+const DET_DPI = 150
+
+/** 行里沿阅读方向 t（0 到 1）处、行高中间的点 */
+function linePoint(q: PageOcrLine["quad"], t: number): Pt {
+  return [(q[0][0] + (q[1][0] - q[0][0]) * t + q[3][0] + (q[2][0] - q[3][0]) * t) / 2, (q[0][1] + (q[1][1] - q[0][1]) * t + q[3][1] + (q[2][1] - q[3][1]) * t) / 2]
+}
+
+/** 只留中心在框里的字；行缩到留下的字的范围 */
+function clipLine(l: PageOcrLine, r: [number, number, number, number]): PageOcrLine[] {
+  const inside = l.chars.map((c) => {
+    const [x, y] = linePoint(l.quad, (c.x0 + c.x1) / 2)
+    return x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+  })
+  const first = inside.indexOf(true)
+  if (first < 0) return []
+  const last = inside.lastIndexOf(true)
+  const kept = l.chars.slice(first, last + 1).filter((_, k) => inside[first + k])
+  const t0 = kept[0].x0
+  const t1 = kept[kept.length - 1].x1
+  const q = l.quad
+  const at = (a: Pt, b: Pt, t: number): Pt => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+  const quad: PageOcrLine["quad"] = [at(q[0], q[1], t0), at(q[0], q[1], t1), at(q[3], q[2], t1), at(q[3], q[2], t0)]
+  return [
+    {
+      text: kept.map((c) => c.ch).join("").trim(),
+      quad,
+      chars: kept.map((c) => ({ ch: c.ch, x0: (c.x0 - t0) / (t1 - t0), x1: (c.x1 - t0) / (t1 - t0) })),
+    },
+  ].filter((x) => x.text)
 }
 
 /** 把识别结果写成文字层（lines 为空的页只删掉旧的文字层），返回写入的字数 */

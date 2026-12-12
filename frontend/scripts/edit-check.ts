@@ -1243,6 +1243,11 @@ console.log("== 表单：重置、导入导出、固化")
     // 区域识别：只框标题
     const region = await d.ocrPage(0, be, dict, 200, [tb[0] - 4, tb[1] - 4, tb[2] + 4, tb[3] + 4])
     check(region.length === 1 && region[0].text.includes("扫描件测试第1页"), "区域识别：" + region.map((l) => l.text).join(" / "))
+    // 框选一段（300 DPI）：行尾的句号不丢；框边切过的字按整字识别；OCR 不认成 0CR
+    const para = (await d.ocrPage(0, be, dict, 300, [50, 190, 560, 300])).map((l) => l.text)
+    check(para.length === 4 && para[1] === "1环境）。" && para[3].endsWith("仍有提升空间。") && para[3].includes("OCR"), "框选段落：" + para.join(" / "))
+    const half = (await d.ocrPage(0, be, dict, 300, [300, 190, 560, 300])).map((l) => l.text)
+    check(half[1]?.startsWith("档的平均打开时间"), "框边切过的字：" + half.join(" / "))
     // 旋转过的页面：文字层仍对得上
     d.rotatePages([1], 90)
     const rl = await d.ocrPage(1, be, dict)

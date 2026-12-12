@@ -8,7 +8,7 @@ import type { TextBoxSpec } from "./textbox.ts"
 import type { PlaceKind, Placement, StampSpec } from "./placed.ts"
 import type { FieldProps, FormData, NewFieldKind } from "./forms.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
-import { httpOcrBackend } from "./ocr.ts"
+import { httpOcrBackend, joinOcrText } from "./ocr.ts"
 import type { PageOcrLine } from "./ocrlayer.ts"
 
 const docs = new Map<number, EditorDoc>()
@@ -345,6 +345,10 @@ const methods = {
   },
   async ocrPage(id: number, page: number, dpi = 200, rect?: Rect4) {
     return get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect)
+  },
+  /** 区域识别：返回拼好段落的文字 */
+  async ocrArea(id: number, page: number, dpi: number, rect: Rect4) {
+    return joinOcrText(await get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect))
   },
   ocrApply(id: number, results: { page: number; lines: PageOcrLine[] }[]) {
     const d = get(id)
