@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"pdftool/internal/backend"
 	"pdftool/internal/ocr"
+	"pdftool/internal/office"
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
@@ -79,6 +81,7 @@ func main() {
 		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 1},
 		OnStartup:        app.startup,
 		OnBeforeClose:    app.beforeClose,
+		OnShutdown:       func(context.Context) { office.Shutdown() },
 		DragAndDrop:      &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: true},
 		Bind:             []interface{}{app},
 		Windows: &windows.Options{

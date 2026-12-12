@@ -7,6 +7,12 @@
     joinPath,
     newFolder,
     ocrStatus,
+    officeConvert,
+    officeEngines,
+    pickOffice,
+    OFFICE_EXT,
+    type OfficeEngine,
+    type OfficeKind,
     openWithDefault,
     pickFolder,
     pickImages,
@@ -36,7 +42,7 @@
   }
   let { engine, askPassword, onopen, onclose, openFiles, fonts }: Props = $props()
 
-  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt" | "ocr" | "toimage" | "totext" | "img2pdf"
+  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt" | "ocr" | "toimage" | "totext" | "img2pdf" | "office"
   interface Row {
     key: number
     path: string // 拖入但拿不到路径时为空
@@ -62,11 +68,14 @@
     { id: "toimage", name: "PDF 转图片", hint: "每页存成 PNG 或 JPG", ready: true, group: "格式转换" },
     { id: "totext", name: "PDF 转文字", hint: "按阅读顺序导出 TXT", ready: true },
     { id: "img2pdf", name: "图片转 PDF", hint: "多张图片合成一个 PDF", ready: true },
+    { id: "office", name: "Office 转 PDF", hint: "Word、Excel、PPT 转成 PDF", ready: true },
   ]
 
   let tool = $state<ToolId>("merge")
   /** 图片转 PDF 的输入是图片，其他功能的输入是 PDF */
   const imageTool = $derived(tool === "img2pdf")
+  /** Office 转 PDF 的输入是 Office 文件（只要路径，由 Office / WPS 打开） */
+  const officeTool = $derived(tool === "office")
   let rows: Row[] = $state([])
   let nextKey = 1
   let selKey = $state(-1)
@@ -103,9 +112,9 @@
   // ---------- 文件列表 ----------
 
   const IMAGE_EXT = /\.(png|jpe?g|bmp|gif|tiff?|webp)$/i
-  /** 拖进来的文件里，工具箱能接收的：PDF 和图片 */
+  /** 拖进来的文件里，工具箱能接收的：PDF、图片和 Office 文件 */
   export function accepts(name: string) {
-    return /\.pdf$/i.test(name) || IMAGE_EXT.test(name)
+    return /\.pdf$/i.test(name) || IMAGE_EXT.test(name) || OFFICE_EXT.test(name)
   }
 
   /** 加入文件（按路径）。PDF 加到 PDF 列表，图片加到「图片转 PDF」的列表，其他的忽略。 */
@@ -115,6 +124,12 @@
     if (imgs.length && (imageTool || imgs.length === paths.length)) {
       if (!imageTool) selectTool("img2pdf")
       for (const p of imgs) await addImage(p, fileName(p))
+    }
+    // Office 文件：同样，在「Office 转 PDF」里或者拖入的全是 Office 文件时才加入
+    const offs = paths.filter((x) => OFFICE_EXT.test(x))
+    if (offs.length && (officeTool || offs.length === paths.length)) {
+      if (!officeTool) selectTool("office")
+      for (const p of offs) addOffice(p)
     }
     for (const p of paths.filter((x) => /\.pdf$/i.test(x))) {
       try {
@@ -131,6 +146,12 @@
     if (IMAGE_EXT.test(name)) {
       if (!imageTool) selectTool("img2pdf")
       return addImage(path, name, bytes)
+    }
+    if (OFFICE_EXT.test(name)) {
+      if (!officeTool) selectTool("office")
+      if (path) return addOffice(path)
+      error = `「${name}」：不知道文件在哪里，请用「添加文件…」选择`
+      return
     }
     let info = await engine.tbOpen(bytes)
     if (info.needsPassword) {
@@ -158,6 +179,7 @@
 
   async function addDialog() {
     if (imageTool) await addPaths(await pickImages("选择图片（可以多选）"))
+    else if (officeTool) await addPaths(await pickOffice("选择 Word、Excel、PowerPoint 文件（可以多选）"))
     else await addPaths(await pickPDFs())
   }
 
@@ -757,6 +779,103 @@
     }
   }
 
+  // ---------- Office 转 PDF ----------
+  interface OffRow {
+    key: number
+    path: string
+    name: string
+    kind: OfficeKind
+    status: "" | "busy" | "ok" | "err"
+    msg: string
+  }
+  const KIND_NAME: Record<OfficeKind, string> = { word: "Word", excel: "Excel", ppt: "PowerPoint" }
+  function officeKind(name: string): OfficeKind {
+    const e = name.toLowerCase().replace(/^.*\./, "")
+    if (/^(xlsx?|xlsm|xlsb|csv|ods|et|ett)$/.test(e)) return "excel"
+    if (/^(pptx?|pptm|ppsx?|odp|dps|dpt)$/.test(e)) return "ppt"
+    return "word"
+  }
+  let offices: OffRow[] = $state([])
+  let offInfo = $state<{ engines: OfficeEngine[]; exts: string[] } | null>(null)
+  let offLoading = $state(false)
+  let offEngine = $state("") // 空 = 自动
+  let offDir = $state("") // 空 = 和原文件同一个文件夹
+  function addOffice(path: string) {
+    if (offices.some((r) => r.path.toLowerCase() === path.toLowerCase())) return
+    offices.push({ key: nextKey++, path, name: fileName(path), kind: officeKind(path), status: "", msg: "" })
+  }
+  function removeOffice(key: number) {
+    const i = offices.findIndex((r) => r.key === key)
+    if (i >= 0) offices.splice(i, 1)
+  }
+  async function detectOffice() {
+    offLoading = true
+    try {
+      offInfo = await officeEngines()
+      if (offEngine && !offInfo.engines.some((e) => e.id === offEngine)) offEngine = ""
+    } catch (e) {
+      error = "检测 Office 失败：" + (e as Error).message
+    } finally {
+      offLoading = false
+    }
+  }
+  $effect(() => {
+    if (tool === "office" && !offInfo && !offLoading) detectOffice()
+  })
+  /** 这类文件会用哪个程序转换（null = 没有能转的） */
+  function engineFor(kind: OfficeKind): OfficeEngine | null {
+    const es = offInfo?.engines ?? []
+    return es.find((e) => (!offEngine || e.id === offEngine) && e.kinds.includes(kind)) ?? null
+  }
+  const kindsText = (e: OfficeEngine) => e.kinds.map((k) => KIND_NAME[k]).join("、")
+  async function chooseOffDir() {
+    const d = await pickFolder("选择保存位置")
+    if (d) offDir = d
+  }
+
+  async function runOffice() {
+    error = ""
+    // 已经转换成功的不再转（之前的结果保留）；全都成功过时重新全部转换
+    let todo = offices.filter((r) => r.status !== "ok")
+    if (!todo.length || todo.length === offices.length) {
+      todo = offices
+      results = []
+    }
+    busy = true
+    const t0 = performance.now()
+    let ok = 0
+    let bad = 0
+    try {
+      for (const [k, r] of todo.entries()) {
+        r.status = "busy"
+        r.msg = ""
+        progress = `正在转换第 ${k + 1} / ${todo.length} 个「${r.name}」…` + (k === 0 ? "（要先启动 Office，稍等）" : "")
+        try {
+          const out = await officeConvert(r.path, offDir, offEngine)
+          let pages = 0
+          try {
+            const info = await engine.tbOpen(await readFile(out.path))
+            pages = info.pages
+            await engine.tbClose(info.fid)
+          } catch {
+            // 数不出页数也不影响
+          }
+          r.status = "ok"
+          r.msg = `已转换（${out.engine}）`
+          results.push({ path: out.path, pages, note: `用 ${out.engine} 转换`, kind: "pdf" })
+          ok++
+        } catch (e) {
+          r.status = "err"
+          r.msg = (e as Error).message
+          bad++
+        }
+      }
+      progress = `完成：生成 ${ok} 个 PDF` + (bad ? `，${bad} 个失败（原因见列表）` : "") + `，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+    } finally {
+      busy = false
+    }
+  }
+
   // ---------- PDF 转图片、PDF 转文字 ----------
   let convScope: "all" | "range" = $state("all")
   let convRange = $state("")
@@ -880,6 +999,7 @@
     toimage: ["PDF 转图片", "把列表里每个文件的页面存成图片，包括批注和表单的内容。"],
     totext: ["PDF 转文字", "按阅读顺序（多栏先左后右）导出文字，存成 TXT。扫描件要先做文字识别。"],
     img2pdf: ["图片转 PDF", "把多张图片按顺序合成一个 PDF，每张图片一页。拖动缩略图调整顺序。"],
+    office: ["Office 转 PDF", "调用电脑上装的 Microsoft Office、WPS 或 LibreOffice，把 Word、Excel、PowerPoint 文件转成 PDF，每个文件生成一个。原文件不会改动。"],
   }
   const RUN: Record<ToolId, string> = {
     merge: "合并",
@@ -892,6 +1012,7 @@
     toimage: "转成图片",
     totext: "导出文字",
     img2pdf: "生成 PDF",
+    office: "开始转换",
   }
   const RUNNERS: Record<ToolId, () => Promise<unknown>> = {
     merge: () => runMerge(),
@@ -904,11 +1025,14 @@
     toimage: () => runToImage(),
     totext: () => runToText(),
     img2pdf: () => runImagesPdf(),
+    office: () => runOffice(),
   }
 
   const totalPages = $derived(rows.reduce((s, r) => s + r.pages, 0))
   const canRun = $derived(
-    !busy && (imageTool ? images.length >= 1 : tool === "merge" ? rows.length >= 2 : rows.length >= 1) && (tool !== "ocr" || !!ocrSt?.available),
+    !busy &&
+      (imageTool ? images.length >= 1 : officeTool ? offices.length >= 1 && !!offInfo?.engines.length : tool === "merge" ? rows.length >= 2 : rows.length >= 1) &&
+      (tool !== "ocr" || !!ocrSt?.available),
   )
   const addable = $derived(openFiles.filter((p) => !rows.some((r) => r.path.toLowerCase() === p.toLowerCase())))
 </script>
@@ -978,6 +1102,42 @@
             <div class="drop-hint">
               <p>把图片拖到这里，或点「添加图片…」</p>
               <p class="muted">支持 JPG、PNG、BMP、GIF、TIFF、WebP，可以一次加入多张；手机照片会自动转正</p>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {:else if officeTool}
+      <div class="files">
+        <div class="fbar">
+          <button class="ghost" onclick={addDialog} disabled={busy} data-testid="tb-add-office">添加文件…</button>
+          <span class="grow"></span>
+          {#if offices.length}
+            <span class="muted">{offices.length} 个文件</span>
+            <button onclick={() => (offices = [])} disabled={busy} data-testid="tb-office-clear">清空</button>
+          {/if}
+        </div>
+        <div class="list" data-testid="tb-offices">
+          {#each offices as r, i (r.key)}
+            {@const eng = engineFor(r.kind)}
+            <div class="row" style="cursor:default" data-testid="tb-office-row">
+              <span class="num">{i + 1}</span>
+              <span class="fname" title={r.path}><b>{r.name}</b><small>{dirName(r.path)}</small></span>
+              <span class="meta">
+                <span class="badge kind-{r.kind}">{KIND_NAME[r.kind]}</span>
+                {#if r.status === "busy"}<em>转换中…</em>
+                {:else if r.status === "ok"}<em class="good">✓ {r.msg}</em>
+                {:else if r.status === "err"}<em class="bad" title={r.msg} data-testid="tb-office-err">⚠ {r.msg}</em>
+                {:else if offInfo && !eng}<em class="bad">没有能转换 {KIND_NAME[r.kind]} 文件的程序</em>
+                {:else if eng}<span class="muted">用 {eng.name}</span>{/if}
+              </span>
+              <span class="acts">
+                <button onclick={() => removeOffice(r.key)} disabled={busy} title="从列表中移除（不删除文件）" aria-label="移除" data-testid="tb-office-remove">×</button>
+              </span>
+            </div>
+          {:else}
+            <div class="drop-hint">
+              <p>把 Word、Excel、PowerPoint 文件拖到这里，或点「添加文件…」</p>
+              <p class="muted">支持 doc、docx、rtf、wps、xls、xlsx、csv、et、ppt、pptx、dps 等，可以一次加入多个</p>
             </div>
           {/each}
         </div>
@@ -1227,6 +1387,37 @@
           <button class="ghost" onclick={chooseSplitDir} disabled={busy} data-testid="tb-conv-dir">更改…</button>
           {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
         </div>
+      {:else if tool === "office"}
+        {#if !offInfo}
+          <p class="muted">正在检测电脑上的 Office…</p>
+        {:else if !offInfo.engines.length}
+          <div class="warn" data-testid="tb-office-none">
+            <b>没有找到 Microsoft Office、WPS 或 LibreOffice，不能转换。</b>
+            <p>请先安装其中一个（WPS Office、LibreOffice 都可以免费使用），装好后点「重新检测」。</p>
+            <button onclick={detectOffice} disabled={offLoading}>重新检测</button>
+          </div>
+        {:else}
+          <div class="line">
+            <span class="lab">转换程序</span>
+            <select bind:value={offEngine} disabled={busy} data-testid="tb-office-engine">
+              <option value="">自动（{offInfo.engines.map((e) => e.name).join(" → ")}）</option>
+              {#each offInfo.engines as e (e.id)}
+                <option value={e.id}>{e.name}（{kindsText(e)}）</option>
+              {/each}
+            </select>
+            <button class="ghost" onclick={detectOffice} disabled={busy || offLoading} title="装了新的 Office 后重新检测">重新检测</button>
+          </div>
+          <p class="muted small">
+            自动时优先用 Microsoft Office，没有再用 WPS、LibreOffice；一个程序转换失败时会换下一个。转换时会在后台启动程序，不会打开窗口（PowerPoint 可能会闪一下）。宏不会运行；有打开密码的文件请先去掉密码。
+          </p>
+        {/if}
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={offDir}>{offDir || "和原文件同一个文件夹"}</span>
+          <button class="ghost" onclick={chooseOffDir} disabled={busy} data-testid="tb-office-dir">更改…</button>
+          {#if offDir}<button onclick={() => (offDir = "")} disabled={busy}>恢复默认</button>{/if}
+        </div>
+        <p class="muted small">文件名为「原文件名.pdf」；已有同名文件时自动加编号，不会覆盖。转换成功的文件再点「开始转换」时跳过，只转换剩下的。</p>
       {:else if tool === "img2pdf"}
         <div class="line">
           <span class="lab">页面大小</span>
@@ -1439,12 +1630,17 @@
     flex-direction: column;
     align-items: flex-start;
     text-align: left;
-    padding: 7px 10px;
+    padding: 5px 10px;
     white-space: normal;
   }
   .tool span {
     font-size: 12px;
     color: var(--muted);
+    /* 一行，放不下的省略（鼠标停留时显示完整说明），工具多了左栏也不用滚动 */
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .tool:disabled span {
     color: #a3a8b0;
@@ -1570,6 +1766,32 @@
     font-style: normal;
     color: var(--accent);
     margin-left: 6px;
+  }
+  .meta em.good {
+    color: #2e7d32;
+    font-style: normal;
+  }
+  .badge.kind-word {
+    background: #e3ecfa;
+    color: #1f4e9c;
+  }
+  .badge.kind-excel {
+    background: #e2f3e6;
+    color: #1d6b34;
+  }
+  .badge.kind-ppt {
+    background: #fbe9e1;
+    color: #a3401c;
+  }
+  .warn {
+    padding: 10px 12px;
+    border: 1px solid #f0c36d;
+    background: #fff8e6;
+    border-radius: 6px;
+    margin-bottom: 8px;
+  }
+  .warn p {
+    margin: 4px 0 8px;
   }
   .meta em.bad {
     color: var(--warn);

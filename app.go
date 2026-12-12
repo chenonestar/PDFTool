@@ -81,6 +81,18 @@ func (a *App) OpenImagesDialog(title string) ([]string, error) {
 	return runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: imageFilter})
 }
 
+var officeFilter = []runtime.FileFilter{
+	{DisplayName: "Office 文件 (Word、Excel、PowerPoint、WPS)", Pattern: "*.doc;*.docx;*.docm;*.dot;*.dotx;*.rtf;*.odt;*.wps;*.wpt;*.xls;*.xlsx;*.xlsm;*.xlsb;*.csv;*.ods;*.et;*.ett;*.ppt;*.pptx;*.pptm;*.pps;*.ppsx;*.odp;*.dps;*.dpt"},
+	{DisplayName: "Word 文档", Pattern: "*.doc;*.docx;*.docm;*.dot;*.dotx;*.rtf;*.odt;*.wps;*.wpt"},
+	{DisplayName: "Excel 表格", Pattern: "*.xls;*.xlsx;*.xlsm;*.xlsb;*.csv;*.ods;*.et;*.ett"},
+	{DisplayName: "PowerPoint 演示文稿", Pattern: "*.ppt;*.pptx;*.pptm;*.pps;*.ppsx;*.odp;*.dps;*.dpt"},
+}
+
+// OpenOfficeDialog 选择多个 Office 文件（Office 转 PDF 用）。
+func (a *App) OpenOfficeDialog(title string) ([]string, error) {
+	return runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: officeFilter})
+}
+
 // PickPDFDialog 选择一个 PDF（插入其他 PDF 的页面用），返回空字符串表示取消。
 func (a *App) PickPDFDialog(title string) (string, error) {
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: title, Filters: pdfFilter})

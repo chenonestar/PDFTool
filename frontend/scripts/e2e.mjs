@@ -1949,6 +1949,65 @@ console.log("== 格式转换：PDF 转图片、PDF 转文字、图片转 PDF")
   page.removeAllListeners("dialog")
 }
 
+console.log("== Office 转 PDF")
+{
+  const OF = path.join(OUT, "office")
+  fs.rmSync(OF, { recursive: true, force: true })
+  fs.mkdirSync(OF, { recursive: true })
+  const SRC = path.join(ROOT, "testdata/manual/07-Office")
+  for (const n of ["通知.docx", "采购清单.xlsx", "工作汇报.pptx"]) fs.copyFileSync(path.join(SRC, n), path.join(OF, n))
+  fs.writeFileSync(path.join(OF, "坏.xlsx"), "PK\x03\x04garbage")
+  const mupdf = await import("mupdf")
+  const engines = (await (await fetch(`${BASE}/api/office`)).json()).engines
+  await page.goto(BASE)
+  // 工具箱没开时拖入的全是 Office 文件：自动打开「Office 转 PDF」
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), ["通知.docx", "采购清单.xlsx", "工作汇报.pptx", "坏.xlsx"].map((n) => path.join(OF, n)))
+  const rows = page.getByTestId("tb-office-row")
+  await rows.nth(3).waitFor()
+  check((await page.getByTestId("toolbox").isVisible()) && (await page.locator("h2").first().innerText()) === "Office 转 PDF", "拖入 Office 文件：自动打开工具箱的「Office 转 PDF」")
+  const kinds = await rows.locator(".badge").allInnerTexts()
+  check(kinds.join("|") === "Word|Excel|PowerPoint|Excel", "按扩展名识别 Word、Excel、PowerPoint：" + kinds.join("、"))
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [path.join(OF, "通知.docx")])
+  await page.waitForTimeout(200)
+  check((await rows.count()) === 4, "同一个文件不重复加入：" + (await rows.locator("b").allInnerTexts()).join("、"))
+  if (!engines.length) {
+    await page.getByTestId("tb-office-none").waitFor()
+    check(await page.getByTestId("tb-run").isDisabled(), "没装 Office / WPS / LibreOffice：提示安装，不能转换（本机没有 LibreOffice，跳过转换测试）")
+  } else {
+    const opts = await page.getByTestId("tb-office-engine").locator("option").allInnerTexts()
+    check(opts[0].startsWith("自动") && opts.some((o) => o.startsWith("LibreOffice")), "检测到转换程序：" + opts.join("、"))
+    page.on("dialog", (d) => d.accept(path.join(OF, "out")))
+    fs.mkdirSync(path.join(OF, "out"))
+    await page.getByTestId("tb-office-dir").click()
+    page.removeAllListeners("dialog")
+    await page.getByTestId("tb-run").click()
+    await page.waitForFunction(() => /完成/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? ""), null, { timeout: 180000 })
+    const prog = await page.getByTestId("tb-progress").innerText()
+    check(/生成 3 个 PDF，1 个失败/.test(prog), "转换：" + prog)
+    const err = await page.getByTestId("tb-office-err").innerText()
+    check(err.includes("文件打不开"), "坏文件显示原因：" + err)
+    const pages = (n) => new mupdf.PDFDocument(fs.readFileSync(path.join(OF, "out", n))).countPages()
+    const got = ["通知.pdf", "采购清单.pdf", "工作汇报.pdf"].map((n) => (fs.existsSync(path.join(OF, "out", n)) ? pages(n) : 0))
+    check(got[0] === 2 && got[1] === 2 && got[2] === 3, `Word 2 页、Excel 2 个工作表 2 页、PPT 3 页：${got.join("、")}`)
+    check(!fs.existsSync(path.join(OF, "out", "坏.pdf")), "失败的文件不留下空的 PDF")
+    {
+      const doc = new mupdf.PDFDocument(fs.readFileSync(path.join(OF, "out", "通知.pdf")))
+      const t = doc.loadPage(0).toStructuredText("").asText().replace(/\s+/g, "")
+      check(t.includes("关于开展文档处理效率提升工作的通知") && t.includes("笔记本电脑"), "转换后的文字可以搜索（中文不缺字）")
+    }
+    const res = await page.getByTestId("tb-result").locator("b").allInnerTexts()
+    check(res.join("|") === "通知.pdf|采购清单.pdf|工作汇报.pdf" && (await page.getByTestId("tb-result").first().innerText()).includes("2 页"), "结果列出生成的 PDF 和页数")
+    // 再点一次：只转换失败的那个
+    await page.getByTestId("tb-run").click()
+    await page.waitForFunction(() => /完成/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? "") && !document.querySelector('[data-testid="tb-run"]').disabled, null, { timeout: 60000 })
+    check(/生成 0 个 PDF，1 个失败/.test(await page.getByTestId("tb-progress").innerText()) && !fs.existsSync(path.join(OF, "out", "通知 (2).pdf")) && (await page.getByTestId("tb-result").count()) === 3, "再点「开始转换」只转换失败的文件，之前的结果还在")
+    await page.screenshot({ path: path.join(OUT, "48-Office转PDF.png") })
+    await page.getByTestId("tb-result").first().getByTestId("tb-open").click()
+    await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+    check((await page.getByTestId("tab").count()) >= 1, "打开转换结果")
+  }
+}
+
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

@@ -4,6 +4,7 @@
     addRecent,
     confirmQuit,
     copyText,
+    OFFICE_EXT,
     getSettings,
     inWails,
     ocrStatus,
@@ -1655,6 +1656,11 @@
       waitPathDrop?.(true)
       if (toolboxOpen) toolbox?.addPaths(paths)
       else if (paths.some((p) => /\.pdf$/i.test(p))) openPaths(paths.filter((p) => /\.pdf$/i.test(p)))
+      else if (paths.every((p) => OFFICE_EXT.test(p))) {
+        // 拖入的全是 Office 文件：打开工具箱的「Office 转 PDF」
+        openToolbox()
+        tick().then(() => toolbox?.addPaths(paths))
+      }
     })
     const offClose = onEvent("close-requested", () => {
       const dirty = tabs.filter((t) => t.hist.dirty)

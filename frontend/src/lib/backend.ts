@@ -10,6 +10,7 @@ interface WailsApp {
   OpenImageDialog(): Promise<string>
   SaveImageDialog(name: string): Promise<string>
   OpenImagesDialog(title: string): Promise<string[] | null>
+  OpenOfficeDialog(title: string): Promise<string[] | null>
   PickPDFDialog(title: string): Promise<string>
   SavePDFDialog(title: string, name: string): Promise<string>
   PickFolderDialog(title: string): Promise<string>
@@ -198,6 +199,38 @@ export async function newFolder(path: string): Promise<string> {
   const r = await fetch("/api/newdir?path=" + encodeURIComponent(path), { method: "POST" })
   if (!r.ok) throw new Error(`无法新建文件夹：${await r.text()}`)
   return (await r.json()).path
+}
+
+/** 选择多个 Office 文件（Office 转 PDF） */
+export async function pickOffice(title = "选择 Office 文件"): Promise<string[]> {
+  const w = wails()
+  if (w) return (await w.OpenOfficeDialog(title)) ?? []
+  const p = prompt(`${title}：输入完整路径，多个用 | 分隔（开发模式）`)
+  return p ? p.split("|").map((x) => x.trim()).filter(Boolean) : []
+}
+
+/** Office 转 PDF 能接收的文件 */
+export const OFFICE_EXT = /\.(docx?|docm|dotx?|rtf|odt|wps|wpt|xlsx?|xlsm|xlsb|csv|ods|et|ett|pptx?|pptm|ppsx?|odp|dps|dpt)$/i
+
+export type OfficeKind = "word" | "excel" | "ppt"
+export interface OfficeEngine {
+  id: string
+  name: string
+  kinds: OfficeKind[]
+  paths: Partial<Record<OfficeKind, string>>
+}
+/** 电脑上可以用来转换 Office 文件的程序（Microsoft Office、WPS、LibreOffice），以及支持的扩展名 */
+export async function officeEngines(): Promise<{ engines: OfficeEngine[]; exts: string[] }> {
+  const r = await fetch("/api/office")
+  if (!r.ok) throw new Error(await r.text())
+  return r.json()
+}
+/** 把一个 Office 文件转成 PDF，保存到 dir（为空时和原文件放在一起），返回生成的文件和实际用的程序 */
+export async function officeConvert(src: string, dir: string, engine: string): Promise<{ path: string; engine: string }> {
+  const q = new URLSearchParams({ src, dir, engine })
+  const r = await fetch("/api/office/convert?" + q, { method: "POST" })
+  if (!r.ok) throw new Error((await r.text()).trim())
+  return r.json()
 }
 
 /** 用系统默认的程序打开文件或文件夹 */
