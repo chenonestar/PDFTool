@@ -521,3 +521,92 @@ export function sampleColors(page: mupdf.PDFPage, rect: Rect): { bg: [number, nu
   // 字色太浅（框里几乎没有字）时用黑色
   return { bg, fg: fg.every((v) => v < 0.5) ? fg : [0, 0, 0] }
 }
+
+/**
+ * 页面上找一条没有字的横带（纸张底纹），用来盖住要替换的字：比纯色更像原来的纸（有噪点、纹理、明暗）。
+ * 横带横跨 x0–x1（页面坐标），在够高的空白（页边、段落间）里取离 near（页面 y）最近的一条；找不到返回 null。
+ * 返回 JPEG 和它在页面上的大小（磅）。
+ */
+export function backgroundBand(page: mupdf.PDFPage, x0: number, x1: number, near?: number, dpi = 200): { jpeg: Uint8Array; w: number; h: number } | null {
+  const b = page.getBounds()
+  x0 = Math.max(b[0], x0)
+  x1 = Math.min(b[2], x1)
+  if (x1 - x0 < 10) return null
+  const k = dpi / 72
+  const W = Math.round((x1 - x0) * k)
+  const H = Math.round((b[3] - b[1]) * k)
+  if (W * H > 30e6) return null
+  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], false)
+  pix.clear(255)
+  const dev = new mupdf.DrawDevice(mupdf.Matrix.identity, pix)
+  page.runPageContents(dev, mupdf.Matrix.concat(mupdf.Matrix.translate(-x0, -b[1]), mupdf.Matrix.scale(k, k)))
+  dev.close()
+  dev.destroy()
+  try {
+    const px = pix.getPixels()
+    const st = pix.getStride()
+    const lum = (i: number) => 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]
+    // 每行“像字的”暗像素比例（零星的噪点不算）
+    const blank: boolean[] = []
+    let white = 0
+    for (let y = 0; y < H; y++) {
+      let dark = 0
+      let pure = 0
+      for (let x = 0; x < W; x++) {
+        const v = lum(y * st + x * 3)
+        if (v < 110) dark++
+        if (v > 254) pure++
+      }
+      blank.push(dark < W * 0.002)
+      if (pure > W * 0.98) white++
+    }
+    // 整页几乎是纯白的（不是扫描件）：用纯色就行
+    if (white > H * 0.9) return null
+    // 连续的空白行段。扫描件上下明暗常不一样：够高的里面选离要盖的地方最近的，都不够高就用最高的
+    const runs: number[][] = []
+    for (let y = 0; y < H; ) {
+      if (!blank[y]) {
+        y++
+        continue
+      }
+      let e = y
+      while (e < H && blank[e]) e++
+      runs.push([y, e])
+      y = e
+    }
+    if (!runs.length) return null
+    const tallest = Math.max(...runs.map((r) => r[1] - r[0]))
+    const enough = Math.min(tallest, Math.round(0.3 * dpi))
+    const ny = near === undefined ? H / 2 : (near - b[1]) * k
+    const dist = (r: number[]) => (ny < r[0] ? r[0] - ny : ny > r[1] ? ny - r[1] : 0)
+    const best = runs.filter((r) => r[1] - r[0] >= enough).sort((a, c) => dist(a) - dist(c))[0]
+    const r0 = best[0] + 2
+    const r1 = Math.min(best[1] - 2, r0 + Math.round(1.5 * dpi)) // 最多 1.5 英寸高
+    if (r1 - r0 < 8) return null
+    // 横带里全是纯白（页边在扫描图片外面）也不要
+    let pureBand = 0
+    for (let y = r0; y < r1; y++) for (let x = 0; x < W; x += 7) if (lum(y * st + x * 3) > 254) pureBand++
+    if (pureBand > ((r1 - r0) * W) / 7 * 0.9) return null
+    // 灰度纸张存成灰度 JPEG，小一些
+    let chroma = 0
+    for (let y = r0; y < r1; y += 3) for (let x = 0; x < W; x += 5) {
+      const i = y * st + x * 3
+      chroma = Math.max(chroma, Math.abs(px[i] - px[i + 1]), Math.abs(px[i + 1] - px[i + 2]))
+    }
+    const gray = chroma < 12
+    const band = new mupdf.Pixmap(gray ? mupdf.ColorSpace.DeviceGray : mupdf.ColorSpace.DeviceRGB, [0, 0, W, r1 - r0], false)
+    const bp = band.getPixels()
+    const bs = band.getStride()
+    for (let y = r0; y < r1; y++)
+      for (let x = 0; x < W; x++) {
+        const i = y * st + x * 3
+        if (gray) bp[(y - r0) * bs + x] = Math.round(lum(i))
+        else bp.set(px.subarray(i, i + 3), (y - r0) * bs + x * 3)
+      }
+    const jpeg = band.asJPEG(85).slice()
+    band.destroy()
+    return { jpeg, w: W / k, h: (r1 - r0) / k }
+  } finally {
+    pix.destroy()
+  }
+}

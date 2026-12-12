@@ -1303,6 +1303,24 @@ console.log("== 表单：重置、导入导出、固化")
     const count = (w: string) => flat().split(w).length - 1
     check((cv as any).paragraphs(0).paragraphs.length === 0, "OCR 文字层不当作可编辑的段落")
     const rect: [number, number, number, number] = [50, 190, 560, 300]
+    // 两段之间空白处的纸张底纹（均值、起伏）：转换后应当和原来差不多，不是一块平平的纯色
+    const paper = () => {
+      const k = 150 / 72
+      const pix = cv.doc.loadPage(0).toPixmap(mupdf.Matrix.scale(k, k), mupdf.ColorSpace.DeviceGray, false)
+      const px = pix.getPixels()
+      const st = pix.getStride()
+      let s = 0
+      let s2 = 0
+      let n = 0
+      for (let y = Math.round(241 * k); y < 251 * k; y++)
+        for (let x = Math.round(60 * k); x < 540 * k; x++) {
+          s += px[y * st + x]
+          s2 += px[y * st + x] ** 2
+          n++
+        }
+      return [s / n, Math.sqrt(s2 / n - (s / n) ** 2)]
+    }
+    const paper0 = paper()
     const al = await cv.ocrPage(0, be, dict, 300, rect)
     const j0 = cv.doc.getJournal().position
     const edited = ["组由张三、李四等8人组成，负责需求分析、系统设计与上线运维（含Windows10/11环境）。", "根据第三方测试报告，系统在100页以内文档的平均打开时间为0.8秒，PDF渲染准确率达到99.5%。对于扫描件，文字识别率约为96%，仍有提升空间。"]
@@ -1321,6 +1339,8 @@ console.log("== 表单：重置、导入导出、固化")
       let dark = 0
       for (let y = 240; y < 252; y++) for (let x = 60; x < 540; x++) if (px[y * st + x] < 120) dark++
       check(dark < 5, `两段之间的空白处没有残留（暗点 ${dark}）`)
+      const p1 = paper()
+      check(Math.abs(p1[0] - paper0[0]) < 2 && p1[1] > paper0[1] * 0.7 && p1[1] < paper0[1] * 1.4, `盖住的地方有纸张底纹：亮度 ${p1[0].toFixed(1)}（原 ${paper0[0].toFixed(1)}），起伏 ${p1[1].toFixed(2)}（原 ${paper0[1].toFixed(2)}）`)
     }
     const ep = await cv.editParagraph(0, cps[1].id, "根据测试报告，扫描件文字识别率约为96%。")
     check(ep.applied && flat().includes("根据测试报告，扫描件文字识别率约为96%。"), "转成的文字可以用「编辑文字」修改")

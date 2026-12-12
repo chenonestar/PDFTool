@@ -27,7 +27,7 @@ import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from 
 import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import type { OcrBackend } from "./ocr.ts"
-import { applyOcr, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
+import { applyOcr, backgroundBand, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
@@ -53,7 +53,7 @@ import {
   type FormData,
   type NewFieldKind,
 } from "./forms.ts"
-import { makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
+import { addResource, makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
@@ -1781,15 +1781,40 @@ export class EditorDoc {
       const annot = page.createAnnotation("Redact")
       annot.setRect(rect as unknown as mupdf.Rect)
       keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE), [rect])
-      // 2. 底色盖住图上的字（不改图片本身：改像素要重新编码整张图，文件会大好几倍）
+      // 2. 盖住图上的字（不改图片本身：改像素要重新编码整张图，文件会大好几倍）。
+      //    用页面上一条空白横带（纸张底纹）平铺，比纯色更像原来的纸；每一排随机错开，避免噪点排成竖线
       const pg = this.doc.loadPage(i)
       const inv = mupdf.Matrix.invert(pg.getTransform())
       const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
-      const res = covers.map((r) => {
+      const cx0 = Math.min(...covers.map((r) => r[0]))
+      const cx1 = Math.max(...covers.map((r) => r[2]))
+      const bandX0 = cx0 - (cx1 - cx0) * 0.5
+      const band = backgroundBand(pg, bandX0, cx1 + (cx1 - cx0) * 0.5, (rect[1] + rect[3]) / 2)
+      const out: string[] = [`q ${bg.map(f).join(" ")} rg`]
+      let name = ""
+      if (band) name = addResource(this.doc, pg.getObject(), "XObject", "PTBG", this.doc.addImage(new mupdf.Image(band.jpeg)))
+      for (const r of covers) {
         const [x0, y0, x1, y1] = transformRect(r, inv)
-        return `${f(x0)} ${f(y0)} ${f(x1 - x0)} ${f(y1 - y0)} re`
-      })
-      appendContent(this.doc, pg.getObject(), `q ${bg.map(f).join(" ")} rg\n${res.join("\n")}\nf Q\n`)
+        const clip = `${f(x0)} ${f(y0)} ${f(x1 - x0)} ${f(y1 - y0)} re`
+        if (!band) {
+          out.push(`${clip} f`)
+          continue
+        }
+        out.push(`q ${clip} W n ${clip} f`)
+        for (let y = r[1]; y < r[3]; y += band.h * 0.999) {
+          // 每一排随机左右错开：横带比要盖的地方宽就整条放下（没有接缝），否则横向平铺
+          const xs: number[] = []
+          if (band.w >= r[2] - r[0]) xs.push(r[2] - band.w + Math.random() * (band.w - (r[2] - r[0])))
+          else for (let x = r[0] - Math.random() * band.w; x < r[2]; x += band.w * 0.999) xs.push(x)
+          for (const x of xs) {
+            const m = mupdf.Matrix.concat(mupdf.Matrix.concat([1, 0, 0, -1, 0, 1], [band.w, 0, 0, band.h, x, y]), inv)
+            out.push(`q ${m.map(f).join(" ")} cm /${name} Do Q`)
+          }
+        }
+        out.push("Q")
+      }
+      out.push("Q\n")
+      appendContent(this.doc, pg.getObject(), out.join("\n"))
       this.paraCache.delete(i)
       this.imageCache.delete(i)
       this.dropText(i)
