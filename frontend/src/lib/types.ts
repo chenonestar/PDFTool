@@ -34,7 +34,7 @@ export interface FontChoice {
   cjk: boolean
 }
 
-export type Tool = "select" | "edit" | "add" | "image" | "redact" | "crop" | "annot" | "form"
+export type Tool = "select" | "edit" | "add" | "image" | "redact" | "crop" | "annot" | "form" | "ocr"
 
 export interface ImageView {
   id: number
@@ -113,6 +113,8 @@ export interface PageOps {
   extract(pages: number[]): Promise<number[] | null>
   /** 用编辑后的书签列表重写书签目录；成功返回 true */
   setOutline(items: OutlineEntry[], label: string): Promise<boolean>
+  /** 打开文字识别（OCR）对话框，范围预设为这些页 */
+  ocr(pages: number[]): void
 }
 
 /** 填写表单的操作（由 App 实现，经 Viewer、Page 传给表单层） */

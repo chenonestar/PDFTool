@@ -119,7 +119,7 @@
       anchor = i
       onjump(i)
     }
-    menu = { x: Math.min(e.clientX, window.innerWidth - 200), y: Math.max(4, Math.min(e.clientY, window.innerHeight - 330)) }
+    menu = { x: Math.min(e.clientX, window.innerWidth - 200), y: Math.max(4, Math.min(e.clientY, window.innerHeight - 360)) }
   }
 
   // 拖动缩略图调整顺序：拖到某页上半部分插到它前面，下半部分插到它后面
@@ -420,6 +420,7 @@
     <button onclick={doImages}>在后面插入图片…</button>
     <hr />
     <button onclick={doExtract}>提取为新文件…</button>
+    <button onclick={() => ((menu = null), pageOps.ocr(targets))} data-testid="pg-ocr">文字识别（OCR）…</button>
     <button onclick={() => ((menu = null), selectAll())}>全选 (Ctrl+A)</button>
     <hr />
     <button class="danger" onclick={doRemove} disabled={targets.length >= tab.bounds.length} data-testid="pg-menu-delete">删除 (Delete)</button>

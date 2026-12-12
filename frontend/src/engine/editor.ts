@@ -26,8 +26,10 @@ import {
 import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from "./textbox.ts"
 import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
+import type { OcrBackend } from "./ocr.ts"
+import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
-import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
+import { extractLines, groupParagraphs, LIGHT_STROKE, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
   addField,
   deleteField,
@@ -51,7 +53,7 @@ import {
   type FormData,
   type NewFieldKind,
 } from "./forms.ts"
-import { makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
+import { addResource, makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
@@ -67,6 +69,7 @@ interface RunStyle {
   baseSize: number // 缩小（单元格放不下、压缩以适应）之前的字号
   color: [number, number, number]
   synthBold: boolean
+  stroke: number // 轻微加粗的描边线宽 / 字号（伪粗体时不用）
 }
 
 /** 新旧文本做前后缀比对，把原样式映射到新文本上：没改动的字保留原样式，新插入的字沿用前一个字的样式 */
@@ -108,7 +111,7 @@ export function looksDifferent(a: mupdf.Pixmap, b: mupdf.Pixmap): boolean {
 export class EditorDoc {
   doc: mupdf.PDFDocument
   private password = ""
-  private paraCache = new Map<number, PageParagraphs>()
+  private paraCache = new Map<number, { edit?: PageParagraphs; all?: PageParagraphs }>()
   private fontRefs = new Map<string, mupdf.PDFObject>()
   private savedPosition = 0
 
@@ -179,13 +182,16 @@ export class EditorDoc {
     return out
   }
 
-  paragraphs(i: number): PageParagraphs {
-    let p = this.paraCache.get(i)
+  /** 可编辑的段落（不含 OCR 的不可见文字层） */
+  paragraphs(i: number, withOcr = false): PageParagraphs {
+    let c = this.paraCache.get(i)
+    if (!c) this.paraCache.set(i, (c = {}))
+    const key = withOcr ? "all" : "edit"
+    let p = c[key]
     if (!p) {
       const page = this.doc.loadPage(i)
       const b = page.getBounds()
-      p = groupParagraphs(extractLines(page), [b[0], b[1], b[2], b[3]])
-      this.paraCache.set(i, p)
+      p = c[key] = groupParagraphs(extractLines(page, !withOcr), [b[0], b[1], b[2], b[3]])
     }
     return p
   }
@@ -252,8 +258,8 @@ export class EditorDoc {
       align: "left",
       left: box.x,
       right: box.x + box.w,
-      firstIndent: 0,
-      pitch: size * 1.5,
+      firstIndent: box.indent ?? 0,
+      pitch: box.pitch ?? size * 1.5,
       size,
       cell: false,
       autospace: 0,
@@ -277,7 +283,7 @@ export class EditorDoc {
       const ch = chars[i]
       const base = rich[i].s !== undefined && rich[i].s! >= 0 ? styles[rich[i].s!] : defaultStyle
       const ov = rich[i].ov ?? {}
-      const st: CharStyle = { ...base, size: ov.size ?? base.size, color: ov.color ?? base.color, bold: ov.bold ?? base.bold }
+      const st: CharStyle = { ...base, size: ov.size ?? base.size, color: ov.color ?? base.color, bold: ov.bold ?? base.bold, stroke: ov.stroke ?? base.stroke }
       const rkey = `${ov.face ?? ""}|${st.font}|${st.bold}|${st.size}|${st.color.join(",")}`
       let entry = resolved.get(rkey)
       if (!entry) {
@@ -306,11 +312,12 @@ export class EditorDoc {
           continue
         }
       }
-      const key = `${face.id}|${st.size}|${st.color.join(",")}|${synthBold}`
+      const stroke = synthBold || st.bold ? 0 : (st.stroke ?? 0)
+      const key = `${face.id}|${st.size}|${st.color.join(",")}|${synthBold}|${stroke}`
       let ri = runIndex.get(key)
       if (ri === undefined) {
         ri = runStyles.length
-        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold })
+        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold, stroke })
         runIndex.set(key, ri)
       }
       layoutChars.push({ ch, style: ri })
@@ -489,7 +496,8 @@ export class EditorDoc {
           res.put(k, d)
         } else res.put(k, v)
       })
-    const tmpRef = this.doc.addPage(mediabox, 0, res, readContents(pageObj))
+    // 不带 OCR 文字层（它不跟着移动；文字层按原位置保留）
+    const tmpRef = this.doc.addPage(mediabox, 0, res, readContents(pageObj, true))
     this.doc.insertPage(-1, tmpRef)
     const ti = this.doc.countPages() - 1
     try {
@@ -564,7 +572,7 @@ export class EditorDoc {
     const all = extra ? [Math.min(para.bbox[0], extra[0]), Math.min(para.bbox[1], extra[1]), Math.max(para.bbox[2], extra[2]), Math.max(para.bbox[3], extra[3])] : para.bbox
     annot.setRect(all as unknown as mupdf.Rect)
     annot.setQuadPoints(quads as unknown as mupdf.Quad[])
-    annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+    keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE))
   }
 
   private fontRef(rs: RunStyle): mupdf.PDFObject {
@@ -611,8 +619,8 @@ export class EditorDoc {
     const gsUsed = new Set<string>()
     gsDict.forEach((_v, k) => gsUsed.add(String(k)))
     const gsNames = new Map<string, string>()
-    const boldGs = (size: number) => {
-      const lw = (size * 0.03).toFixed(3)
+    const boldGs = (lwPt: number) => {
+      const lw = lwPt.toFixed(3)
       let n = gsNames.get(lw)
       if (!n) {
         let i = 1
@@ -653,16 +661,18 @@ export class EditorDoc {
         const hex = gids.map((g) => g.toString(16).padStart(4, "0")).join("")
         noteGlyphs(this.doc, this.fontRef(rs), gids.map((g, j) => [g, line.chars[k + j].ch] as [number, string]))
         const [r, g, b] = rs.color
-        if (rs.synthBold) out.push(`q /${boldGs(rs.size)} gs ${f(r)} ${f(g)} ${f(b)} RG`)
+        // 伪粗体：描边线宽为字号的 3%；轻微加粗：按样式里的比例
+        const lw = rs.synthBold ? rs.size * 0.03 : rs.stroke * rs.size
+        if (lw > 0) out.push(`q /${boldGs(lw)} gs ${f(r)} ${f(g)} ${f(b)} RG`)
         out.push("BT")
         out.push(`/${nameFor(rs)} ${f(rs.size)} Tf`)
         out.push(`${f(r)} ${f(g)} ${f(b)} rg`)
-        out.push(rs.synthBold ? "2 Tr" : "0 Tr")
+        out.push(lw > 0 ? "2 Tr" : "0 Tr")
         out.push(`${f(spacing)} Tc`)
         out.push(`${m.map(f).join(" ")} Tm`)
         out.push(`<${hex}> Tj`)
         out.push("ET")
-        if (rs.synthBold) out.push("Q")
+        if (lw > 0) out.push("Q")
         k = e
       }
     })
@@ -1013,7 +1023,7 @@ export class EditorDoc {
     const r: Rect4 = [bbox[0] + ix, bbox[1] + iy, bbox[2] - ix, bbox[3] - iy]
     const annot = page.createAnnotation("Redact")
     annot.setRect(r as unknown as mupdf.Rect)
-    annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE)
+    keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE))
   }
 
   /**
@@ -1127,7 +1137,13 @@ export class EditorDoc {
           n++
         }
         // 线条只删完全落在框里的（碰到就删会把整条表格线甚至整个表格框删掉），其余部分被黑框盖住
-        page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+        // OCR 文字层单独处理：框里的字删掉，其余保留（并保持可删除、可重新识别）
+        keepOcrLayer(
+          this.doc,
+          page,
+          () => page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE),
+          a.rects,
+        )
         this.paraCache.delete(a.page)
         this.imageCache.delete(a.page)
         this.dropText(a.page)
@@ -1429,7 +1445,7 @@ export class EditorDoc {
    * 这样改过的段落（新文字写在内容流末尾）复制时也在正确的位置。
    */
   select(i: number, a: [number, number], b: [number, number]): { rects: Rect4[]; text: string } {
-    const order = readingOrder(this.paragraphs(i).paragraphs)
+    const order = readingOrder(this.paragraphs(i, true).paragraphs)
     // 按阅读顺序展开成字，记下所在的行
     const chars: { c: string; bbox: Rect4; line: number; para: number }[] = []
     let lineNo = 0
@@ -1720,6 +1736,151 @@ export class EditorDoc {
     this.annotOp(i, "删除批注", (p) => deleteAnnots(p, ids))
   }
 
+  // ---- OCR ----
+
+  /** 页面上的文字情况：ocr = 已有 OCR 文字层；text = 有正文；none = 没有文字（扫描件） */
+  ocrPageState(i: number) {
+    return ocrPageState(this.doc, i)
+  }
+
+  /** 识别一页（不改文档）；rect：只识别页面上的这块区域（区域识别） */
+  ocrPage(i: number, backend: OcrBackend, dict: string[], dpi = 200, rect?: Rect4): Promise<PageOcrLine[]> {
+    return ocrRecognizePage(this.doc, i, backend, dict, dpi, rect)
+  }
+
+  /** 把识别结果写成不可见的文字层（一步撤销）；lines 为空的页只删掉旧的文字层 */
+  ocrApply(results: { page: number; lines: PageOcrLine[] }[]) {
+    if (!results.length) throw new Error("没有识别结果")
+    this.pageList(results.map((r) => r.page))
+    return this.pageOp("OCR 文字识别", () => {
+      return applyOcr(this.doc, results)
+    })
+  }
+
+  /**
+   * 识别后编辑：把框里识别出的文字转成真实文字。
+   * 删掉框里原有的文字（含 OCR 文字层），用纸张底色盖住图上的字，再按段放上文字（字号、行距、缩进按扫描件估计）。
+   * texts：用户改过的文字（按段一行）。整个过程是一步操作，可撤销。
+   */
+  async ocrConvert(i: number, rect: Rect4, lines: PageOcrLine[], texts?: string[]): Promise<{ paras: number; chars: number }> {
+    const blocks = ocrBlocks(lines, texts)
+    if (!blocks.length) throw new Error("框里没有识别出文字")
+    const page = this.doc.loadPage(i)
+    const { bg, fg } = sampleColors(page, rect)
+    // 要盖住的范围：每行文字的框（稍微放大），不超出用户框的范围
+    const covers: Rect4[] = []
+    for (const l of lines) {
+      if (!l.chars.some((c) => c.ch.trim())) continue
+      const xs = l.quad.map((p) => p[0])
+      const ys = l.quad.map((p) => p[1])
+      const h = Math.max(...ys) - Math.min(...ys)
+      // 行首行尾多盖一点：识别给出的字的位置偏窄
+      const r: Rect4 = [Math.max(rect[0], Math.min(...xs) - h * 0.6), Math.max(rect[1], Math.min(...ys) - h * 0.1), Math.min(rect[2], Math.max(...xs) + h * 0.6), Math.min(rect[3], Math.max(...ys) + h * 0.1)]
+      if (r[2] > r[0] && r[3] > r[1]) covers.push(r)
+    }
+    // 原来的字有多少“墨”：转成的文字要差不多（扫描件的字常常比电脑字体粗）
+    const inkBefore = inkStats(page, covers, bg, fg).mass
+    let chars = 0
+    this.doc.beginOperation("转成可编辑文字")
+    try {
+      // 1. 框里原有的文字（包括 OCR 文字层里的）删掉，避免搜索时重复
+      const annot = page.createAnnotation("Redact")
+      annot.setRect(rect as unknown as mupdf.Rect)
+      keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE), [rect])
+      // 2. 盖住图上的字（不改图片本身：改像素要重新编码整张图，文件会大好几倍）。
+      //    用页面上一条空白横带（纸张底纹）平铺，比纯色更像原来的纸；每一排随机错开，避免噪点排成竖线
+      const pg = this.doc.loadPage(i)
+      const inv = mupdf.Matrix.invert(pg.getTransform())
+      const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
+      const cx0 = Math.min(...covers.map((r) => r[0]))
+      const cx1 = Math.max(...covers.map((r) => r[2]))
+      const bandX0 = cx0 - (cx1 - cx0) * 0.5
+      const band = backgroundBand(pg, bandX0, cx1 + (cx1 - cx0) * 0.5, (rect[1] + rect[3]) / 2)
+      const out: string[] = [`q ${bg.map(f).join(" ")} rg`]
+      let name = ""
+      if (band) name = addResource(this.doc, pg.getObject(), "XObject", "PTBG", this.doc.addImage(new mupdf.Image(band.jpeg)))
+      for (const r of covers) {
+        const [x0, y0, x1, y1] = transformRect(r, inv)
+        const clip = `${f(x0)} ${f(y0)} ${f(x1 - x0)} ${f(y1 - y0)} re`
+        if (!band) {
+          out.push(`${clip} f`)
+          continue
+        }
+        out.push(`q ${clip} W n ${clip} f`)
+        for (let y = r[1]; y < r[3]; y += band.h * 0.999) {
+          // 每一排随机左右错开：横带比要盖的地方宽就整条放下（没有接缝），否则横向平铺
+          const xs: number[] = []
+          if (band.w >= r[2] - r[0]) xs.push(r[2] - band.w + Math.random() * (band.w - (r[2] - r[0])))
+          else for (let x = r[0] - Math.random() * band.w; x < r[2]; x += band.w * 0.999) xs.push(x)
+          for (const x of xs) {
+            const m = mupdf.Matrix.concat(mupdf.Matrix.concat([1, 0, 0, -1, 0, 1], [band.w, 0, 0, band.h, x, y]), inv)
+            out.push(`q ${m.map(f).join(" ")} cm /${name} Do Q`)
+          }
+        }
+        out.push("Q")
+      }
+      out.push("Q\n")
+      appendContent(this.doc, pg.getObject(), out.join("\n"))
+      this.paraCache.delete(i)
+      this.imageCache.delete(i)
+      this.dropText(i)
+      // 3. 按段放上文字
+      const covered = pg.getObject().get("Contents")
+      const place = async (stroke: number) => {
+        chars = 0
+        for (const b of blocks) {
+          const rich: RichChar[] = [...b.text].map((c) => ({ c, ov: { size: Math.round(b.size * 10) / 10, color: fg, ...(stroke ? { stroke } : {}) } }))
+          await this.addTextBlock(i, { x: b.x, y: b.y, w: b.w, pitch: b.pitch, indent: b.indent }, rich)
+          chars += rich.filter((r) => r.c.trim()).length
+        }
+      }
+      await place(0)
+      // 4. 比原来的字细、淡：描一点边加粗，重新放。墨量 ∝ 笔画粗细，描边线宽 w 大约让笔画粗 w：
+      //    先按笔画粗细估一个线宽，放上去再量一次，按两次的墨量线性插值修正
+      const ink0 = inkStats(this.doc.loadPage(i), covers, bg, fg)
+      const size = blocks.map((b) => b.size).sort((a, b) => a - b)[blocks.length >> 1]
+      const cap = LIGHT_STROKE - 0.001
+      const round = (v: number) => Math.round(Math.min(cap, v) * 1000) / 1000
+      const replace = async (stroke: number) => {
+        pg.getObject().put("Contents", covered)
+        this.paraCache.delete(i)
+        this.dropText(i)
+        await place(stroke)
+      }
+      if (inkBefore > ink0.mass * 1.05) {
+        const s1 = round((ink0.thick * (inkBefore / ink0.mass - 1)) / size)
+        if (s1 >= 0.002) {
+          await replace(s1)
+          const m1 = inkStats(this.doc.loadPage(i), covers, bg, fg).mass
+          if (m1 > ink0.mass * 1.01 && s1 < cap) {
+            const s2 = round((s1 * (inkBefore - ink0.mass)) / (m1 - ink0.mass))
+            if (Math.abs(s2 - s1) >= 0.001) await replace(s2)
+          }
+        }
+      }
+      this.doc.endOperation()
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.paraCache.delete(i)
+      this.imageCache.delete(i)
+      this.dropText(i)
+    }
+    return { paras: blocks.length, chars }
+  }
+
+  /** 删除这些页上的 OCR 文字层，返回删了几页 */
+  ocrRemove(pages: number[]) {
+    const list = this.pageList(pages)
+    return this.pageOp("删除 OCR 文字层", () => {
+      let n = 0
+      for (const i of list) if (removeOcrLayer(this.doc, this.doc.loadPage(i).getObject())) n++
+      if (!n) throw new Error("这些页上没有 OCR 文字层")
+      return n
+    })
+  }
+
   get dirty() {
     return this.doc.getJournal().position !== this.savedPosition
   }
@@ -1972,11 +2133,14 @@ function ownResources(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject): mupdf.P
   return res
 }
 
-function readContents(pageObj: mupdf.PDFObject): string {
+function readContents(pageObj: mupdf.PDFObject, skipOcr = false): string {
   const c = pageObj.get("Contents")
   const parts: string[] = []
-  if (c.isArray()) c.forEach((v) => parts.push(v.readStream().asString()))
-  else if (!c.isNull()) parts.push(c.readStream().asString())
+  const add = (v: mupdf.PDFObject) => {
+    if (!(skipOcr && isOcrStream(v))) parts.push(v.readStream().asString())
+  }
+  if (c.isArray()) c.forEach(add)
+  else if (!c.isNull()) add(c)
   return parts.join("\n")
 }
 

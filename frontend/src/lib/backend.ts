@@ -266,3 +266,17 @@ export async function aboutInfo(): Promise<AboutInfo | null> {
   const r = await fetch("/api/about")
   return r.ok ? r.json() : null
 }
+
+export interface OcrStatus {
+  available: boolean // ocr 文件夹里文件齐全
+  loaded: boolean
+  version?: string
+  error?: string
+}
+
+/** OCR 能不能用；load 为 true 时顺便加载运行库和模型（第一次要零点几秒） */
+export async function ocrStatus(load = false): Promise<OcrStatus> {
+  const r = await fetch("/api/ocr/status" + (load ? "?load=1" : ""))
+  if (!r.ok) return { available: false, loaded: false, error: "这个版本不支持文字识别" }
+  return r.json()
+}

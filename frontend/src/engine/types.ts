@@ -24,6 +24,8 @@ export interface CharStyle {
   bold: boolean
   italic: boolean
   serif: boolean
+  /** 轻微加粗：文字描边线宽 / 字号（比伪粗体细，转成可编辑文字时用来贴近扫描件的笔画粗细） */
+  stroke?: number
 }
 
 export interface PChar {
@@ -94,6 +96,7 @@ export interface StyleSpec {
   size?: number
   color?: RGB
   bold?: boolean
+  stroke?: number
 }
 
 /** 带样式的字符：s 是页面样式表里的原样式序号（新加的字没有），ov 是覆盖 */
@@ -108,4 +111,6 @@ export interface NewBlock {
   x: number
   y: number
   w: number
+  pitch?: number // 行距（基线间距），默认字号的 1.5 倍
+  indent?: number // 首行缩进
 }

@@ -21,6 +21,11 @@
     { name: "Wails", ver: info?.wails ?? "", license: "MIT", by: "Lea Anthony 等", note: "Windows 窗口与 WebView2 桥接" },
     { name: "Svelte", ver: __DEPS__.svelte, license: "MIT", by: "Svelte 贡献者", note: "界面框架" },
     { name: "Go", ver: info?.go.replace(/^go/, "") ?? "", license: "BSD-3-Clause", by: "The Go Authors", note: "后端运行时" },
+    { name: "ONNX Runtime", ver: "1.23.2", license: "MIT", by: "Microsoft", note: "文字识别（OCR）模型推理，ocr/onnxruntime.dll" },
+    { name: "PaddleOCR PP-OCRv4 模型", ver: "", license: "Apache-2.0", by: "PaddlePaddle；RapidOCR 转为 ONNX", note: "文字检测与识别，ocr/det.onnx、rec.onnx、keys.txt" },
+    { name: "purego", ver: "0.9.0", license: "Apache-2.0", by: "Ebitengine", note: "不用 cgo 调用 ONNX Runtime" },
+    { name: "GlyphLessFont（Tesseract）", ver: "", license: "Apache-2.0", by: "Tesseract OCR", note: "可搜索 PDF 的隐形文字层字体" },
+    { name: "Visual C++ 运行库", ver: "", license: "Microsoft 可再分发", by: "Microsoft", note: "ONNX Runtime 依赖，ocr/ 下的 msvcp140*.dll、vcruntime140*.dll" },
   ])
 
   function keydown(e: KeyboardEvent) {

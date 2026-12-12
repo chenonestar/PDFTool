@@ -1,7 +1,7 @@
 <script lang="ts">
   // 工具箱：对磁盘上的 PDF 文件做批量处理（合并、拆分…），结果写成新文件，不改原文件。
   // 文件列表在各个功能之间共用；组件关闭后保持挂载，列表和选项都还在。
-  import { dirName, fileName, joinPath, pickFolder, pickPDFs, readFile, revealInFolder, writeNewFile, inWails } from "./backend"
+  import { dirName, fileName, joinPath, ocrStatus, pickFolder, pickPDFs, readFile, revealInFolder, writeNewFile, inWails, type OcrStatus } from "./backend"
   import type { Engine } from "./engine"
   import { parseRange } from "./print"
   import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./stamp.svelte"
@@ -21,7 +21,7 @@
   }
   let { engine, askPassword, onopen, onclose, openFiles, fonts }: Props = $props()
 
-  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt"
+  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt" | "ocr"
   interface Row {
     key: number
     path: string // 拖入但拿不到路径时为空
@@ -43,6 +43,7 @@
     { id: "hf", name: "页码 / 页眉页脚", hint: "页码格式、位置、起始页码，页眉页脚文字", ready: true },
     { id: "compress", name: "压缩", hint: "图片降低分辨率、清理冗余、字体子集化", ready: true },
     { id: "encrypt", name: "加密 / 解密", hint: "设置打开密码、权限密码，或移除密码", ready: true },
+    { id: "ocr", name: "文字识别（OCR）", hint: "扫描件生成可以搜索、复制的 PDF", ready: true },
   ]
 
   let tool = $state<ToolId>("merge")
@@ -490,6 +491,72 @@
     }
   }
 
+  // ---------- 文字识别（OCR） ----------
+  let ocrDpi = $state(200)
+  let ocrSkip = $state(true)
+  let ocrStop = $state(false)
+  let ocrSt = $state<OcrStatus | null>(null)
+  $effect(() => {
+    if (tool === "ocr" && !ocrSt)
+      ocrStatus()
+        .then((st) => (ocrSt = st))
+        .catch((e) => (ocrSt = { available: false, loaded: false, error: (e as Error).message }))
+  })
+
+  async function runOcr() {
+    error = ""
+    results = []
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    busy = true
+    ocrStop = false
+    const t0 = performance.now()
+    let skipped = 0
+    let pages = 0
+    let stopped = false
+    try {
+      progress = "正在加载文字识别模型…"
+      const st = await ocrStatus(true)
+      if (st.error) throw new Error(st.error)
+      for (const [k, r] of rows.entries()) {
+        if (ocrStop) break
+        const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
+        progress = head + "检查页面…"
+        const states = await engine.tbOcrStates(r.fid)
+        const todo = states.flatMap((s, i) => (!ocrSkip || s === "none" ? [i] : []))
+        if (!todo.length) {
+          skipped++
+          continue
+        }
+        for (const [j, p] of todo.entries()) {
+          if (ocrStop) break
+          progress = head + `正在识别第 ${j + 1} / ${todo.length} 页…`
+          await engine.tbOcrPage(r.fid, p, ocrDpi)
+        }
+        if (ocrStop) {
+          // 停在文件中间：这个文件不生成
+          await engine.tbOcrAbort(r.fid)
+          stopped = true
+          break
+        }
+        progress = head + "正在写入…"
+        const out = await engine.tbOcrFinish(r.fid)
+        const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_OCR.pdf`), out.bytes)
+        pages += out.pages
+        results.push({ path, pages: r.pages, note: `识别了 ${out.pages} 页，${out.chars} 个字` })
+      }
+      const t = ((performance.now() - t0) / 1000).toFixed(1)
+      const extra = [skipped ? `${skipped} 个文件已经有文字，没有生成` : "", stopped || ocrStop ? "已停止，正在识别的文件没有生成" : ""].filter(Boolean).join("；")
+      progress = (results.length ? `完成：生成 ${results.length} 个文件，识别 ${pages} 页，用时 ${t} 秒` : "没有生成文件") + (extra ? `（${extra}）` : "")
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+      ocrStop = false
+    }
+  }
+
   const HEAD: Record<ToolId, [string, string]> = {
     merge: ["合并 PDF", "按列表顺序把文件合成一个新文件。拖动或用 ↑↓ 调整顺序。"],
     split: ["拆分 PDF", "列表里的每个文件都按下面的方式拆分，每份生成一个新文件。原文件不会改动。"],
@@ -497,11 +564,12 @@
     hf: ["页码 / 页眉页脚", "给列表里的每个文件加页码和页眉页脚，生成新文件。原文件不会改动。"],
     compress: ["压缩 PDF", "降低图片分辨率、去掉冗余数据、只保留用到的字形，生成更小的新文件。原文件不会改动。"],
     encrypt: ["加密 / 解密", "给文件设置打开密码、权限限制，或者移除它们，生成新文件。原文件不会改动。"],
+    ocr: ["文字识别（OCR）", "识别扫描件里的文字，给每个文件生成一个可以搜索、复制的新文件，页面看起来不变。原文件不会改动。"],
   }
-  const RUN: Record<ToolId, string> = { merge: "合并", split: "拆分", watermark: "加水印", hf: "加页码 / 页眉页脚", compress: "压缩", encrypt: "加密" }
+  const RUN: Record<ToolId, string> = { merge: "合并", split: "拆分", watermark: "加水印", hf: "加页码 / 页眉页脚", compress: "压缩", encrypt: "加密", ocr: "开始识别" }
 
   const totalPages = $derived(rows.reduce((s, r) => s + r.pages, 0))
-  const canRun = $derived(!busy && (tool === "merge" ? rows.length >= 2 : rows.length >= 1))
+  const canRun = $derived(!busy && (tool === "merge" ? rows.length >= 2 : rows.length >= 1) && (tool !== "ocr" || !!ocrSt?.available))
   const addable = $derived(openFiles.filter((p) => !rows.some((r) => r.path.toLowerCase() === p.toLowerCase())))
 </script>
 
@@ -659,6 +727,24 @@
           {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
         </div>
         <p class="muted small">文件名为「原文件名_压缩.pdf」；已有同名文件时自动加编号，不会覆盖。</p>
+      {:else if tool === "ocr"}
+        <div class="line">
+          <span class="lab">精度</span>
+          <select bind:value={ocrDpi} disabled={busy} data-testid="tb-ocr-dpi">
+            <option value={200}>标准（200 DPI）</option>
+            <option value={300}>高（300 DPI，小字更准，较慢）</option>
+          </select>
+        </div>
+        <label class="ck"><input type="checkbox" bind:checked={ocrSkip} disabled={busy} data-testid="tb-ocr-skip" /> 跳过已有文字的页（本来就有文字的页、已经识别过的页）；全部页都有文字的文件不生成</label>
+        <p class="muted small">识别简体中文、英文和数字，每页几秒钟。原文件有密码的，生成的文件保留原来的密码。</p>
+        {#if ocrSt && !ocrSt.available}<p class="err" data-testid="tb-ocr-missing">⚠ 无法使用文字识别：{ocrSt.error}。请使用完整的发布包（程序目录里要有 ocr 文件夹）。</p>{/if}
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={splitDir}>{splitDir || "和原文件同一个文件夹"}</span>
+          <button class="ghost" onclick={chooseSplitDir} disabled={busy} data-testid="tb-ocr-dir">更改…</button>
+          {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
+        </div>
+        <p class="muted small">文件名为「原文件名_OCR.pdf」；已有同名文件时自动加编号，不会覆盖。</p>
       {:else if tool === "encrypt"}
         <div class="line">
           <span class="lab">操作</span>
@@ -735,9 +821,10 @@
         <p class="muted small">文件名为「原文件名_第1-3页.pdf」这样的格式；已有同名文件时自动加编号，不会覆盖。</p>
       {/if}
       <div class="run">
-        <button class="primary" onclick={tool === "merge" ? runMerge : tool === "split" ? runSplit : tool === "compress" ? runCompress : tool === "encrypt" ? runEncrypt : runStamp} disabled={!canRun} data-testid="tb-run">
+        <button class="primary" onclick={tool === "merge" ? runMerge : tool === "split" ? runSplit : tool === "compress" ? runCompress : tool === "encrypt" ? runEncrypt : tool === "ocr" ? runOcr : runStamp} disabled={!canRun} data-testid="tb-run">
           {tool === "encrypt" && encMode === "unprotect" ? "移除密码" : RUN[tool]}
         </button>
+        {#if tool === "ocr" && busy}<button onclick={() => (ocrStop = true)} disabled={ocrStop} data-testid="tb-ocr-stop">{ocrStop ? "正在停止…" : "停止"}</button>{/if}
         {#if tool === "merge" && rows.length === 1}<span class="muted">再加一个文件才能合并</span>{/if}
         {#if progress}<span class="progress" data-testid="tb-progress">{progress}</span>{/if}
         {#if error}<span class="err" data-testid="tb-error">⚠ {error}</span>{/if}

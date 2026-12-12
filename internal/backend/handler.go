@@ -5,6 +5,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"pdftool/internal/ocr"
 )
 
 // Server 把后端能力以 /api/ 下的 HTTP 接口暴露给前端。
@@ -13,11 +16,16 @@ type Server struct {
 	Store        *Store
 	Fonts        *FontIndex
 	StartupFiles []string
-	Version      string // 程序版本（“关于”里显示）
+	Version      string      // 程序版本（“关于”里显示）
+	OCR          *ocr.Engine // 可为 nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if strings.HasPrefix(r.URL.Path, "/api/ocr/") {
+		s.serveOCR(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/api/file":
 		s.getFile(w, r)

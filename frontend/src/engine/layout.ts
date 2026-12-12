@@ -123,6 +123,11 @@ export function layoutParagraph(chars: LayoutChar[], measure: Measure, width: nu
       if (NO_LINE_START.has(first) && u.chars.length === 1) {
         cur.push(u)
         curW += u.width
+        // 连着的几个（如「）。」「。”」）一起悬挂，不让后一个落到下一行行首
+        while (i + 1 < units.length && units[i + 1].chars.length === 1 && !units[i + 1].space && NO_LINE_START.has(units[i + 1].chars[0].ch)) {
+          cur.push(units[++i])
+          curW += units[i].width
+        }
         emit(false)
         continue
       }

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"pdftool/internal/backend"
+	"pdftool/internal/ocr"
 )
 
 func main() {
@@ -16,6 +17,7 @@ func main() {
 	dist := flag.String("dist", "frontend/dist", "前端构建目录")
 	data := flag.String("data", "build/devdata", "数据目录")
 	fonts := flag.String("fonts", "", "字体目录，逗号分隔；默认用系统字体目录")
+	ocrDir := flag.String("ocr", "build/ocr", "OCR 运行库与模型目录（scripts/fetch-ocr.sh build/ocr linux）")
 	flag.Parse()
 
 	store, err := backend.NewStore(*data)
@@ -26,7 +28,7 @@ func main() {
 	if *fonts != "" {
 		dirs = strings.Split(*fonts, ",")
 	}
-	api := &backend.Server{Store: store, Fonts: &backend.FontIndex{Dirs: dirs}, StartupFiles: flag.Args(), Version: "dev"}
+	api := &backend.Server{Store: store, Fonts: &backend.FontIndex{Dirs: dirs}, StartupFiles: flag.Args(), Version: "dev", OCR: &ocr.Engine{Dir: *ocrDir}}
 	files := http.FileServer(http.Dir(*dist))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {

@@ -29,13 +29,15 @@
     onmark: (page: number, r: Rect4 | null, remove?: number) => void
     crop?: Rect4 | null // 裁剪工具：本页上拖出的保留区域
     oncrop?: (page: number, r: Rect4) => void
+    ocrRect?: Rect4 | null // 区域识别：本页上最近框选的区域
+    onocr?: (page: number, r: Rect4) => void
     root?: HTMLElement | null // 懒加载用的滚动容器
     annotOps: AnnotOps
     annotSub: AnnotSub
     formOps?: FormOps | null // 有表单的文件才有
     formEditOps?: FormEditOps | null
   }
-  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, root = null, annotOps, annotSub, formOps = null, formEditOps = null }: Props = $props()
+  let { engine, docId, index, bounds, zoom, rotate, version, tool, editing, hits, activeHit, selection, onpick, onselect, onadd, imageOps, marks, onmark, crop = null, oncrop, ocrRect = null, onocr, root = null, annotOps, annotSub, formOps = null, formEditOps = null }: Props = $props()
 
   let el: HTMLDivElement
   let inner: HTMLDivElement
@@ -59,6 +61,7 @@
   const canAdd = $derived(tool === "add" && rotate === 0)
   const canRedact = $derived(tool === "redact" && rotate === 0)
   const canCrop = $derived(tool === "crop" && rotate === 0)
+  const canOcr = $derived(tool === "ocr" && rotate === 0)
 
   onMount(() => {
     const io = new IntersectionObserver((es) => (visible = es[0].isIntersecting), { root, rootMargin: "600px 0px" })
@@ -113,12 +116,13 @@
   let pending = false
   let last: [number, number] | null = null
   function down(e: MouseEvent) {
-    if (canEdit || tool === "image" || tool === "annot" || tool === "form" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact) || (tool === "crop" && !canCrop)) return
+    if (canEdit || tool === "image" || tool === "annot" || tool === "form" || e.button !== 0 || (tool === "add" && !canAdd) || (tool === "redact" && !canRedact) || (tool === "crop" && !canCrop) || (tool === "ocr" && !canOcr)) return
     if ((e.target as HTMLElement).closest(".editor,.mark")) return
     e.preventDefault()
     if (canAdd) return startBox(e, "add")
     if (canRedact) return startBox(e, "redact")
     if (canCrop) return startBox(e, "crop")
+    if (canOcr) return startBox(e, "ocr")
     dragFrom = toPage(e)
     onselect(null)
     window.addEventListener("mousemove", move)
@@ -127,13 +131,13 @@
 
   // ---- 添加文字：点一下（宽度到右边距）或拖出一个框 ----
   let draft: Rect4 | null = $state(null)
-  function startBox(e: MouseEvent, kind: "add" | "redact" | "crop") {
+  function startBox(e: MouseEvent, kind: "add" | "redact" | "crop" | "ocr") {
     const a = toPage(e)
     draft = [a[0], a[1], a[0], a[1]]
     const mv = (ev: MouseEvent) => {
       const b = toPage(ev)
       // 裁剪框限制在页面内
-      if (kind === "crop") b.splice(0, 2, Math.min(Math.max(b[0], bounds[0]), bounds[2]), Math.min(Math.max(b[1], bounds[1]), bounds[3]))
+      if (kind === "crop" || kind === "ocr") b.splice(0, 2, Math.min(Math.max(b[0], bounds[0]), bounds[2]), Math.min(Math.max(b[1], bounds[1]), bounds[3]))
       draft = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]
     }
     window.addEventListener("mousemove", mv)
@@ -149,6 +153,10 @@
         }
         if (kind === "crop") {
           if (d[2] - d[0] > 10 && d[3] - d[1] > 10) oncrop?.(index, d)
+          return
+        }
+        if (kind === "ocr") {
+          if (d[2] - d[0] > 6 && d[3] - d[1] > 6) onocr?.(index, d)
           return
         }
         const right = bounds[2] - 54 // 默认到右边距（约 1.9 厘米）
@@ -183,7 +191,7 @@
 
 <div class="page" bind:this={el} style="width:{outerW}px;height:{outerH}px" data-page={index}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="inner" bind:this={inner} style={innerStyle} class:selectable={tool === "select"} class:adding={canAdd} class:redacting={canRedact || canCrop} onmousedown={down}>
+  <div class="inner" bind:this={inner} style={innerStyle} class:selectable={tool === "select"} class:adding={canAdd} class:redacting={canRedact || canCrop || canOcr} onmousedown={down}>
     <canvas bind:this={canvas} style="width:{w}px;height:{h}px"></canvas>
     {#each hits as hit, hi (hi)}
       {#each hit as r, ri (ri)}
@@ -204,7 +212,10 @@
       <div class="cropbox" style={box(crop)} data-testid="crop-box"></div>
     {/if}
     {#if draft}
-      <div class="draft" class:red={tool === "redact"} class:crop={tool === "crop"} style={box(draft)}></div>
+      <div class="draft" class:red={tool === "redact"} class:crop={tool === "crop" || tool === "ocr"} style={box(draft)}></div>
+    {/if}
+    {#if ocrRect && !draft && tool === "ocr"}
+      <div class="cropbox" style={box(ocrRect)} data-testid="ocr-box"></div>
     {/if}
     {#each marks as m, mi (mi)}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->

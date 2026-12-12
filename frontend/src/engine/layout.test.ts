@@ -70,3 +70,10 @@ test("空段落得到一个空行", () => {
   assert.equal(lines.length, 1)
   assert.equal(lines[0].chars.length, 0)
 })
+
+test("连着的行首禁则标点一起悬挂", () => {
+  const lines = layoutParagraph(chars("一二三四）。五"), measure, 40)
+  assert.deepEqual(lines.map(text), ["一二三四）。", "五"])
+  const l2 = layoutParagraph(chars("一二三四。”五"), measure, 40)
+  assert.deepEqual(l2.map(text), ["一二三四。”", "五"])
+})

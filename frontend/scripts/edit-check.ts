@@ -5,6 +5,7 @@ import * as mupdf from "mupdf"
 import { EditorDoc, flatOutline } from "../src/engine/editor.ts"
 import * as toolbox from "../src/engine/toolbox.ts"
 import { FontResolver, httpFontProvider } from "../src/engine/fonts.ts"
+import { httpOcrBackend } from "../src/engine/ocr.ts"
 
 const S = "../testdata/samples/"
 const OUT = "../testdata/out/"
@@ -1160,6 +1161,233 @@ console.log("== 表单：重置、导入导出、固化")
   const sd = new EditorDoc(d.save(), fonts)
   sd.ready()
   check(sd.fields(0).length === 0 && pageText(sd, 0).includes("赵六"), "保存后：没有表单，字在页面里")
+}
+
+{
+  console.log("== OCR：可搜索 PDF、区域识别")
+  const API = process.env.API ?? "http://127.0.0.1:34115"
+  const st = await (await fetch(API + "/api/ocr/status?load=1")).json()
+  if (!st.available) {
+    console.log("  - 跳过：没有 OCR 文件（scripts/fetch-ocr.sh build/ocr linux）", st.error)
+  } else {
+    const be = httpOcrBackend(API)
+    const dict = (await (await fetch(API + "/api/ocr/keys")).text()).split(/\r?\n/)
+    const d = new EditorDoc(fs.readFileSync(path.join(S, "04-扫描件.pdf")), fonts)
+    d.ready()
+    check(d.ocrPageState(0) === "none", "扫描页没有文字")
+    const PARAS = [
+      "为贯彻落实年度工作部署，进一步提升文档处理效率，现将有关事项通知如下。各部门应结合实际情况，认真组织实施，确保各项任务按期完成。",
+      "本项目于2026年3月启动，计划投入资金约120万元，覆盖华东、华南两个区域。项目组由张三、李四等8人组成，负责需求分析、系统设计与上线运维（含Windows10/11环境）。",
+      "根据第三方测试报告，系统在100页以内文档的平均打开时间为0.8秒，PDF渲染准确率达到99.5%。对于扫描件，OCR识别率约为96%，仍有提升空间。",
+      "请各单位于11月30日前将书面材料报送至办公室，联系人：王五，电话：010-12345678。逾期未报送的，视为无异议。",
+    ]
+    const want = ("扫描件测试第1页" + PARAS.join("") + PARAS.join("")).replace(/\s+/g, "")
+    const dist = (a: string[], b: string[]) => {
+      let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+      for (let i = 1; i <= a.length; i++) {
+        const cur = [i]
+        for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+        prev = cur
+      }
+      return prev[b.length]
+    }
+    const acc = (got: string) => 1 - dist([...got], [...want]) / want.length
+    let t = performance.now()
+    const lines = await d.ocrPage(0, be, dict)
+    const ms = performance.now() - t
+    const got = lines.map((l) => l.text).join("").replace(/\s+/g, "")
+    check(acc(got) > 0.98, `识别 ${lines.length} 行，字准确率 ${(acc(got) * 100).toFixed(2)}%（${ms.toFixed(0)} ms）`)
+    const title = lines[0]
+    check(title.text.includes("扫描件测试第1页"), "第一行是标题：" + title.text)
+    const pix = (doc: mupdf.PDFDocument) => doc.loadPage(0).toPixmap(mupdf.Matrix.scale(1, 1), mupdf.ColorSpace.DeviceRGB, false, true).getPixels().slice()
+    const before = pix(d.doc)
+    const chars = d.ocrApply([{ page: 0, lines }])
+    const after = pix(d.doc)
+    let diff = 0
+    for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) diff++
+    check(diff === 0, `加文字层后看起来完全不变（${diff} 个像素不同），写入 ${chars} 个字`)
+    check(d.ocrPageState(0) === "ocr" && pageText(d, 0).includes("为贯彻落实年度工作部署"), "页面上有了文字，状态为已 OCR")
+    // 搜索命中位置和图上的字对得上
+    const bboxOf = (q: [number, number][]) => [Math.min(...q.map((p) => p[0])), Math.min(...q.map((p) => p[1])), Math.max(...q.map((p) => p[0])), Math.max(...q.map((p) => p[1]))]
+    const tb = bboxOf(title.quad)
+    const hit = d.search(0, "扫描件测试")[0]
+    const inside = !!hit && hit.every((r) => r[0] >= tb[0] - 2 && r[2] <= tb[2] + 2 && r[1] >= tb[1] - 2 && r[3] <= tb[3] + 2)
+    check(inside, `搜索「扫描件测试」命中在标题行的位置 ${JSON.stringify(hit?.map((r) => r.map(Math.round)))} ⊂ ${JSON.stringify(tb.map(Math.round))}`)
+    const sel = d.select(0, [tb[0] + 1, (tb[1] + tb[3]) / 2], [tb[2] - 1, (tb[1] + tb[3]) / 2])
+    check(sel.text.replace(/\s+/g, "").includes("扫描件测试第1页"), "拖选标题行复制得到：" + sel.text)
+    // 撤销 / 重做
+    d.undo()
+    check(d.ocrPageState(0) === "none", "撤销后文字层没了")
+    d.redo()
+    check(d.ocrPageState(0) === "ocr", "重做后又有了")
+    // 保存（会做字体子集化）后重新打开
+    const saved = d.save()
+    const sd = new EditorDoc(saved, fonts)
+    sd.ready()
+    check(acc(pageText(sd, 0)) > 0.98 && sd.search(0, "王五").length === 2, "保存后重新打开：文字还在，能搜到「王五」2 处")
+    const other = new mupdf.PDFDocument(saved)
+    const font = other.loadPage(0).getObject().get("Resources").get("Font")
+    let fname = ""
+    font.forEach((v) => (fname = v.get("BaseFont").asName()))
+    check(fname.endsWith("PDFToolGlyphLess"), "文字层字体：" + fname)
+    // 重新识别：替换旧的文字层，不重复
+    d.ocrApply([{ page: 0, lines }])
+    check((pageText(d, 0).match(/为贯彻落实/g) ?? []).length === 2, "重新识别后文字不重复")
+    const marks = (() => {
+      let n = 0
+      d.doc.loadPage(0).getObject().get("Contents").forEach((v) => (n += v.get("PDFToolOCR").asBoolean() ? 1 : 0))
+      return n
+    })()
+    check(marks === 1, "页面上只有一个文字层")
+    check(d.ocrRemove([0]) === 1 && d.ocrPageState(0) === "none", "删除文字层")
+    // 区域识别：只框标题
+    const region = await d.ocrPage(0, be, dict, 200, [tb[0] - 4, tb[1] - 4, tb[2] + 4, tb[3] + 4])
+    check(region.length === 1 && region[0].text.includes("扫描件测试第1页"), "区域识别：" + region.map((l) => l.text).join(" / "))
+    // 框选一段（300 DPI）：行尾的句号不丢；框边切过的字按整字识别；OCR 不认成 0CR
+    const para = (await d.ocrPage(0, be, dict, 300, [50, 190, 560, 300])).map((l) => l.text)
+    check(para.length === 4 && para[1] === "1环境）。" && para[3].endsWith("仍有提升空间。") && para[3].includes("OCR"), "框选段落：" + para.join(" / "))
+    const half = (await d.ocrPage(0, be, dict, 300, [300, 190, 560, 300])).map((l) => l.text)
+    check(half[1]?.startsWith("档的平均打开时间"), "框边切过的字：" + half.join(" / "))
+    // 「）。」在行尾：句号离右括号远，框的位置不同时容易漏（之前约 1/4 的框会漏）
+    let periods = 0
+    const frames = [[40, 158, 400, 245], [40, 172, 545, 245], [52, 158, 545, 245], [40, 165, 400, 245], [52, 172, 570, 245], [58, 165, 545, 250]]
+    for (const fr of frames) {
+      const ls = await d.ocrPage(0, be, dict, 300, fr as [number, number, number, number])
+      if (ls.find((l) => l.text.includes("环境"))?.text.endsWith("环境）。")) periods++
+    }
+    check(periods === frames.length, `「环境）。」的句号：${periods}/${frames.length} 个框识别出来`)
+    {
+      // 随机框每一段（框的位置差一点，小标点「、」「。」就可能漏）：段尾句号都要有，整段完全正确的占绝大多数
+      const Y = [[118, 163], [173, 240], [250, 295], [305, 349], [360, 404], [415, 482], [492, 536], [546, 590]]
+      let seed = 3
+      const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+      const U = (a: number, b: number) => a + rnd() * (b - a)
+      let exact = 0
+      let ends = 0
+      const bad: string[] = []
+      for (let k = 0; k < 16; k++) {
+        const i = k % 8
+        const fr: [number, number, number, number] = [U(30, 53), Y[i][0] - U(1, 14), U(543, 580), Y[i][1] + U(1, 14)]
+        const got = (await d.ocrPage(0, be, dict, 300, fr)).map((l) => l.text).join("")
+        const want = PARAS[i % 4]
+        if (got === want) exact++
+        else bad.push(got)
+        if (got.endsWith(want.slice(-3))) ends++
+      }
+      check(ends === 16 && exact >= 14, `随机框 16 次：段尾标点 ${ends}/16，整段完全正确 ${exact}/16` + (bad.length ? "（" + bad.join(" | ") + "）" : ""))
+    }
+    // 旋转过的页面：文字层仍对得上
+    d.rotatePages([1], 90)
+    const rl = await d.ocrPage(1, be, dict)
+    const rgot = rl.map((l) => l.text).join("").replace(/\s+/g, "")
+    check(rgot.includes("为贯彻落实年度工作部署"), `旋转 90° 的页识别 ${rl.length} 行`)
+    d.ocrApply([{ page: 1, lines: rl }])
+    const rt = rl.find((l) => l.text.includes("扫描件测试"))!
+    const rb = bboxOf(rt.quad)
+    const rh = d.search(1, "扫描件测试")[0]
+    check(!!rh && rh.every((r) => r[0] >= rb[0] - 2 && r[2] <= rb[2] + 2 && r[1] >= rb[1] - 2 && r[3] <= rb[3] + 2), "旋转页上搜索命中位置对得上")
+    check(new EditorDoc(fs.readFileSync(path.join(S, "01-通知-混合字体.pdf")), fonts).ocrPageState(0) === "text", "有正文的页判断为已有文字")
+
+    // 工具箱批量识别：加了打开密码的扫描件，生成的文件保留密码；原文件不变
+    const plain = toolbox.openFile(fs.readFileSync(path.join(S, "04-扫描件.pdf")))
+    const encBytes = toolbox.protect(plain.fid, { method: "aes-256", userPassword: "abc", ownerPassword: "", print: true, copy: true, edit: true, annotate: true }).bytes
+    toolbox.closeFile(plain.fid)
+    const ef = toolbox.openFile(encBytes)
+    toolbox.authFile(ef.fid, "abc")
+    check(toolbox.ocrStates(ef.fid).join() === "none,none", "工具箱：两页都需要识别")
+    const n1 = await toolbox.ocrPage(ef.fid, 1, be, dict, 200)
+    toolbox.ocrAbort(ef.fid)
+    let threw = false
+    try {
+      toolbox.ocrFinish(ef.fid)
+    } catch {
+      threw = true
+    }
+    check(n1 > 400 && threw, "停止后结果作废")
+    toolbox.ocrStates(ef.fid)
+    let tbChars = 0
+    for (const p of [0, 1]) tbChars += await toolbox.ocrPage(ef.fid, p, be, dict, 200)
+    const out = toolbox.ocrFinish(ef.fid)
+    check(out.pages === 2 && out.chars === tbChars && tbChars > 1000, `工具箱：识别 ${out.pages} 页 ${out.chars} 个字`)
+    check(toolbox.ocrStates(ef.fid).join() === "none,none", "原文件没有被改")
+    toolbox.closeFile(ef.fid)
+    const od = new mupdf.PDFDocument(out.bytes)
+    check(od.needsPassword() && od.authenticatePassword("abc") > 0, "生成的文件仍要打开密码")
+    check([0, 1].every((i) => od.loadPage(i).toStructuredText("").asText().replace(/\s+/g, "").includes("王五")), "生成的文件两页都有文字")
+
+    console.log("== OCR：识别后编辑（转成真实文字）、文字层不被涂黑破坏")
+    const cv = new EditorDoc(fs.readFileSync(path.join(S, "04-扫描件.pdf")), fonts)
+    cv.ready()
+    cv.ocrApply([{ page: 0, lines: await cv.ocrPage(0, be, dict) }])
+    const flat = () => pageText(cv, 0).replace(/\s+/g, "")
+    const count = (w: string) => flat().split(w).length - 1
+    check((cv as any).paragraphs(0).paragraphs.length === 0, "OCR 文字层不当作可编辑的段落")
+    const rect: [number, number, number, number] = [50, 190, 560, 300]
+    // 两段之间空白处的纸张底纹（均值、起伏）：转换后应当和原来差不多，不是一块平平的纯色
+    const paper = () => {
+      const k = 150 / 72
+      const pix = cv.doc.loadPage(0).toPixmap(mupdf.Matrix.scale(k, k), mupdf.ColorSpace.DeviceGray, false)
+      const px = pix.getPixels()
+      const st = pix.getStride()
+      let s = 0
+      let s2 = 0
+      let n = 0
+      for (let y = Math.round(241 * k); y < 251 * k; y++)
+        for (let x = Math.round(60 * k); x < 540 * k; x++) {
+          s += px[y * st + x]
+          s2 += px[y * st + x] ** 2
+          n++
+        }
+      return [s / n, Math.sqrt(s2 / n - (s / n) ** 2)]
+    }
+    const paper0 = paper()
+    const al = await cv.ocrPage(0, be, dict, 300, rect)
+    const j0 = cv.doc.getJournal().position
+    const edited = ["组由张三、李四等8人组成，负责需求分析、系统设计与上线运维（含Windows10/11环境）。", "根据第三方测试报告，系统在100页以内文档的平均打开时间为0.8秒，PDF渲染准确率达到99.5%。对于扫描件，文字识别率约为96%，仍有提升空间。"]
+    const cr = await cv.ocrConvert(0, rect, al, edited)
+    const cps = (cv as any).paragraphs(0).paragraphs
+    check(cr.paras === 2 && cv.doc.getJournal().position === j0 + 1, `转成 ${cr.paras} 段 ${cr.chars} 个字，一步操作`)
+    check(cps.length === 2 && cps[1].text.replace(/\s+/g, "").includes("文字识别率约为96%"), "页面上有了可编辑的段落，用的是改过的文字")
+    check(cps.every((p: any) => Math.abs(p.size - 12.96) < 0.6), "字号接近扫描件（12.96 磅）：" + cps.map((p: any) => p.size).join("、"))
+    check(count("仍有提升空间") === 2 && count("1环境") === 2 && count("王五") === 2 && count("贯彻落实") === 2, "框里的 OCR 文字删掉了，换成真实文字（样本每段出现两次，数目不变、不重复）")
+    check(cv.ocrPageState(0) === "ocr", "文字层还在（可以删除、重新识别）")
+    {
+      // 原来的字被盖住：框里文字以外的地方是纸色，没有残留的黑点
+      const pix = cv.doc.loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceGray, false)
+      const px = pix.getPixels()
+      const st = pix.getStride()
+      let dark = 0
+      for (let y = 240; y < 252; y++) for (let x = 60; x < 540; x++) if (px[y * st + x] < 120) dark++
+      check(dark < 5, `两段之间的空白处没有残留（暗点 ${dark}）`)
+      const p1 = paper()
+      check(Math.abs(p1[0] - paper0[0]) < 2 && p1[1] > paper0[1] * 0.7 && p1[1] < paper0[1] * 1.4, `盖住的地方有纸张底纹：亮度 ${p1[0].toFixed(1)}（原 ${paper0[0].toFixed(1)}），起伏 ${p1[1].toFixed(2)}（原 ${paper0[1].toFixed(2)}）`)
+    }
+    {
+      // 笔画粗细：扫描件的字比电脑字体粗，转成的文字描一点边，墨量和原来差不多；不当作粗体
+      const sts = (cv as any).paragraphs(0).styles.filter((s: any) => s.stroke)
+      check(sts.length > 0 && sts.every((s: any) => s.stroke >= 0.002 && s.stroke < 0.016 && !s.bold), "转成的文字轻微加粗（描边 / 字号）：" + sts.map((s: any) => s.stroke).join("、"))
+    }
+    const ep = await cv.editParagraph(0, cps[1].id, "根据测试报告，扫描件文字识别率约为96%。")
+    check(ep.applied && flat().includes("根据测试报告，扫描件文字识别率约为96%。"), "转成的文字可以用「编辑文字」修改")
+    {
+      const p1 = (cv as any).paragraphs(0).paragraphs.find((p: any) => p.text.includes("根据测试报告"))
+      const st1 = (cv as any).paragraphs(0).styles[p1.textStyles[0]]
+      check(st1.stroke > 0 && !st1.bold, `编辑后仍是同样的粗细（描边 ${st1.stroke}）`)
+    }
+    cv.undo()
+    cv.undo()
+    check((cv as any).paragraphs(0).paragraphs.length === 0 && count("仍有提升空间") === 2, "撤销两步：回到转换前")
+    cv.redo()
+    check((cv as any).paragraphs(0).paragraphs.length === 2, "重做：转换回来")
+    const cvSaved = new EditorDoc(cv.save(), fonts)
+    cvSaved.ready()
+    check((cvSaved as any).paragraphs(0).paragraphs.length === 2 && cvSaved.ocrPageState(0) === "ocr", "保存后：段落和文字层都在")
+    // 涂黑一处「王五」：文字层保留（标记不丢），只删掉框里的字
+    const cvHit = cv.search(0, "王五")[0]
+    cv.redact([{ page: 0, rects: [cvHit[0] as [number, number, number, number]] }])
+    check(cv.ocrPageState(0) === "ocr" && count("王五") === 1, "涂黑后文字层还在，只删了框里的字")
+    check(cv.ocrRemove([0]) === 1 && count("王五") === 0 && (cv as any).paragraphs(0).paragraphs.length === 2, "涂黑后仍能删除文字层；转成的文字不受影响")
+  }
 }
 
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")

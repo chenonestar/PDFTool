@@ -24,12 +24,14 @@
     onmark: (page: number, r: Rect4 | null, remove?: number) => void
     crop?: { page: number; rect: Rect4 } | null
     oncrop?: (page: number, r: Rect4) => void
+    ocrRect?: { page: number; rect: Rect4 } | null
+    onocr?: (page: number, r: Rect4) => void
     annotOps: AnnotOps
     annotSub: AnnotSub
     formOps?: FormOps | null
     formEditOps?: FormEditOps | null
   }
-  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop, annotOps, annotSub, formOps = null, formEditOps = null }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop, ocrRect = null, onocr, annotOps, annotSub, formOps = null, formEditOps = null }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -163,6 +165,8 @@
           {onmark}
           crop={crop && crop.page === i ? crop.rect : null}
           {oncrop}
+          ocrRect={ocrRect && ocrRect.page === i ? ocrRect.rect : null}
+          {onocr}
           root={scroller}
           {annotOps}
           {annotSub}

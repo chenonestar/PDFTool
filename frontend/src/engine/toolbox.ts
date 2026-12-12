@@ -4,6 +4,8 @@ import * as mupdf from "mupdf"
 import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
 import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } from "./compress.ts"
 import type { FontResolver } from "./fonts.ts"
+import type { OcrBackend } from "./ocr.ts"
+import { applyOcr, ocrPageState, ocrRecognizePage, type PageOcrLine } from "./ocrlayer.ts"
 import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 
 // locked：加密文件还没输入正确的密码（mupdf 的 needsPassword() 在认证后仍为 true，要自己记）
@@ -95,6 +97,7 @@ export function authOwner(fid: number, password: string): ToolFileInfo | null {
 }
 
 export function closeFile(fid: number) {
+  ocrJobs.delete(fid)
   files.get(fid)?.doc.destroy()
   files.delete(fid)
   sizes.delete(fid)
@@ -300,4 +303,45 @@ export function unprotect(fid: number): { bytes: Uint8Array } {
   if (f.locked) throw new Error("需要密码")
   if (!info(fid).owner) throw new Error("需要权限密码")
   return { bytes: f.doc.saveToBuffer(`${SAVE},encrypt=none`).asUint8Array().slice() }
+}
+
+// ---- 批量 OCR：界面逐页调用（显示进度、可停止），全部识别完再一次写成新文件 ----
+
+const ocrJobs = new Map<number, { page: number; lines: PageOcrLine[] }[]>()
+
+/** 各页的文字情况（none = 需要识别） */
+export function ocrStates(fid: number): ("ocr" | "text" | "none")[] {
+  const f = entry(fid)
+  if (f.locked) throw new Error("需要密码")
+  ocrJobs.set(fid, [])
+  return Array.from({ length: f.doc.countPages() }, (_, i) => ocrPageState(f.doc, i))
+}
+
+/** 识别一页，结果先记下；返回这页的字数 */
+export async function ocrPage(fid: number, page: number, backend: OcrBackend, dict: string[], dpi: number): Promise<number> {
+  const f = entry(fid)
+  const lines = await ocrRecognizePage(f.doc, page, backend, dict, dpi)
+  const job = ocrJobs.get(fid) ?? []
+  job.push({ page, lines })
+  ocrJobs.set(fid, job)
+  return lines.reduce((n, l) => n + l.chars.length, 0)
+}
+
+/** 把记下的结果写成文字层，生成新文件（原文件有密码的保留原来的密码） */
+export function ocrFinish(fid: number): { bytes: Uint8Array; pages: number; chars: number } {
+  const f = entry(fid)
+  const job = ocrJobs.get(fid) ?? []
+  ocrJobs.delete(fid)
+  if (!job.length) throw new Error("没有识别结果")
+  const copy = workingCopy(f)
+  try {
+    const chars = applyOcr(copy, job)
+    return { bytes: copy.saveToBuffer(SAVE).asUint8Array().slice(), pages: job.length, chars }
+  } finally {
+    copy.destroy()
+  }
+}
+
+export function ocrAbort(fid: number) {
+  ocrJobs.delete(fid)
 }

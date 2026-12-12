@@ -1537,6 +1537,8 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
   // 删除复选框
   await boxes("复选1").click()
   await act(() => page.keyboard.press("Delete"), /已删除表单域/)
+  // 状态栏先更新，表单域的框随后才刷新
+  await page.waitForFunction(() => document.querySelectorAll('[data-page="0"] [data-testid="form-box"]').length === 4, null, { timeout: 3000 }).catch(() => {})
   check((await boxes().count()) === 4 && (await boxes("复选1").count()) === 0, "Delete 删除复选框")
   await act(() => page.keyboard.press("Control+z"), /撤销/)
   await page.waitForFunction(() => document.querySelectorAll('[data-page="0"] [data-testid="form-box"]').length === 5)
@@ -1603,6 +1605,179 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
   {
     const doc = new mupdf.PDFDocument(fs.readFileSync(src))
     check(doc.loadPage(0).getWidgets().length === 0 && doc.loadPage(0).toStructuredText("").asText().includes("王五"), "保存后：没有表单，填的字在页面里")
+  }
+}
+console.log("== 文字识别（OCR）")
+{
+  const mupdf = await import("mupdf")
+  const src = path.join(OUT, `扫描件-${Date.now()}.pdf`)
+  fs.copyFileSync(path.join(ROOT, "testdata/samples/04-扫描件.pdf"), src)
+  await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  const st = await (await fetch(BASE + "/api/ocr/status")).json()
+  if (!st.available) {
+    console.log("  - 跳过：没有 OCR 文件（scripts/fetch-ocr.sh build/ocr linux）")
+  } else {
+    // 识别前搜不到
+    await page.keyboard.press("Control+f")
+    await page.getByTestId("search-input").fill("王五")
+    await page.getByTestId("search-input").press("Enter")
+    await page.waitForFunction(() => /没有找到/.test(document.querySelector('[data-testid="search-info"]')?.innerText ?? ""))
+    check(true, "识别前搜不到「王五」：" + (await page.getByTestId("search-info").innerText()))
+    await page.keyboard.press("Escape")
+
+    // 框选识别：标题那一行
+    await page.getByTestId("ocr-btn").click()
+    await page.getByTestId("ocr-area").click()
+    await page.getByTestId("ocr-bar").waitFor()
+    {
+      const c = await page.locator('[data-page="0"] canvas').boundingBox()
+      await page.mouse.move(c.x + c.width * 0.2, c.y + c.height * 0.06)
+      await page.mouse.down()
+      await page.mouse.move(c.x + c.width * 0.8, c.y + c.height * 0.115, { steps: 5 })
+      await page.mouse.up()
+    }
+    await page.getByTestId("ocr-text").waitFor({ timeout: 60000 })
+    const areaText = await page.getByTestId("ocr-text").inputValue()
+    check(areaText.replace(/\s/g, "") === "扫描件测试第1页", "框选标题识别：" + JSON.stringify(areaText))
+    check((await page.getByTestId("ocr-box").count()) === 1, "页面上显示识别框")
+    await page.screenshot({ path: path.join(OUT, "43-框选识别.png") })
+    await page.getByTestId("ocr-text").fill("扫描件测试 第一页")
+    await act(() => page.getByTestId("ocr-copy").click(), /已复制 8 个字/)
+    check((await page.evaluate(() => navigator.clipboard.readText())) === "扫描件测试 第一页", "复制的是改过的文字")
+    check(!(await page.title()).startsWith("●"), "框选识别不改文档")
+    await page.keyboard.press("Escape")
+    check((await page.getByTestId("ocr-text").count()) === 0 && (await page.getByTestId("ocr-bar").count()) === 1, "Esc 先关结果")
+    // 框一段：行尾句号不丢，段内不断行
+    {
+      const c = await page.locator('[data-page="0"] canvas').boundingBox()
+      await page.mouse.move(c.x + c.width * 0.084, c.y + c.height * 0.2256)
+      await page.mouse.down()
+      await page.mouse.move(c.x + c.width * 0.94, c.y + c.height * 0.356, { steps: 5 })
+      await page.mouse.up()
+    }
+    await page.getByTestId("ocr-text").waitFor({ timeout: 60000 })
+    const paraText = await page.getByTestId("ocr-text").inputValue()
+    check(paraText.split("\n").length === 2 && /环境）。$/m.test(paraText) && paraText.endsWith("仍有提升空间。") && paraText.includes("OCR"), "框选两段：" + JSON.stringify(paraText))
+    // 识别后编辑：改几个字后转成真实文字，再用「编辑文字」修改
+    await page.getByTestId("ocr-text").fill(paraText.replace("OCR识别率", "文字识别率"))
+    await act(() => page.getByTestId("ocr-convert").click(), /已转成可编辑文字：2 段/)
+    check((await page.getByTestId("ocr-text").count()) === 0 && (await page.title()).startsWith("●"), "转换后结果框关闭，文档变为未保存：" + (await status()))
+    await page.waitForSelector('[data-page="0"] canvas[data-rendered$="|1"]')
+    await page.screenshot({ path: path.join(OUT, "45-转成可编辑文字.png") })
+    await page.getByTestId("tool-edit").click()
+    await page.locator('[data-page="0"] .para[aria-label*="根据第三方测试报告"]').click()
+    await ta.waitFor()
+    check((await ta.innerText()).includes("对于扫描件，文字识别率约为96%"), "转成的文字可以用「编辑文字」点开修改")
+    await ta.fill((await ta.innerText()).replace("仍有提升空间", "还能提高"))
+    await act(() => page.getByTestId("para-apply").click(), /已修改/)
+    await act(() => page.keyboard.press("Control+z"), /撤销/)
+    await act(() => page.keyboard.press("Control+z"), /撤销/)
+    check(!(await page.title()).startsWith("●"), "撤销两步回到原样")
+    await page.getByTestId("tool-select").click()
+    await act(() => page.getByTestId("tool-edit").click(), /这一页没有可以编辑的文字/)
+    check(true, "扫描页上用「编辑文字」：提示先转成文字")
+    await page.getByTestId("ocr-btn").click()
+    await page.getByTestId("ocr-area").click()
+    await page.keyboard.press("Escape")
+    check((await page.getByTestId("ocr-bar").count()) === 0, "再按 Esc 退出框选识别")
+
+    await page.getByTestId("ocr-btn").click()
+    await page.getByTestId("ocr-pages").click()
+    await page.getByTestId("ocr-dialog").waitFor()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="ocr-go"]')?.disabled)
+    check(await page.getByTestId("ocr-all").isChecked(), "默认识别全部页")
+    check(await page.getByTestId("ocr-skip").isChecked(), "默认跳过已有文字的页")
+    await page.screenshot({ path: path.join(OUT, "40-OCR对话框.png") })
+    const s0 = await seq()
+    await page.getByTestId("ocr-go").click()
+    await page.getByTestId("ocr-progress").waitFor()
+    await page.screenshot({ path: path.join(OUT, "41-OCR进度.png") })
+    await page.waitForFunction(
+      (s0) => Number(document.querySelector('[data-testid="status"]').dataset.seq) > s0 && /已识别第 1-2 页/.test(document.querySelector('[data-testid="status"]').innerText),
+      s0,
+      { timeout: 60000 },
+    )
+    check(true, await status())
+    check((await page.getByTestId("ocr-progress").count()) === 0, "进度框关闭")
+    check((await page.title()).startsWith("●"), "文档变为未保存")
+    await page.keyboard.press("Control+f")
+    await page.getByTestId("search-input").fill("王五")
+    await page.getByTestId("search-input").press("Enter")
+    await page.waitForFunction(() => /\d+ \/ 4$/.test(document.querySelector('[data-testid="search-info"]')?.innerText ?? ""))
+    check(true, "识别后搜到「王五」：" + (await page.getByTestId("search-info").innerText()))
+    await page.screenshot({ path: path.join(OUT, "42-OCR后搜索.png") })
+    await page.keyboard.press("Escape")
+
+    // 再点识别：都已识别过，提示
+    await page.getByTestId("ocr-btn").click()
+    await page.getByTestId("ocr-pages").click()
+    await page.getByTestId("ocr-dialog").waitFor()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="ocr-go"]')?.disabled)
+    await page.getByTestId("ocr-go").click()
+    await page.getByTestId("ocr-err").waitFor()
+    check((await page.getByTestId("ocr-err").innerText()).includes("已经有文字"), "全都识别过时提示：" + (await page.getByTestId("ocr-err").innerText()))
+    // 删除当前页的文字层
+    await page.getByTestId("ocr-current").check()
+    await act(() => page.getByTestId("ocr-remove").click(), /已删除 1 页的 OCR 文字层/)
+    check(true, await status())
+    await act(() => page.keyboard.press("Control+z"), /撤销/)
+    // 缩略图选两页 → 识别按钮带入“选中的页”
+    await page.getByTestId("side-thumbs").click().catch(() => {})
+    const thumbs = page.locator("[data-thumb]")
+    if ((await thumbs.count()) >= 2) {
+      await thumbs.nth(0).click()
+      await thumbs.nth(1).click({ modifiers: ["Shift"] })
+      await thumbs.nth(1).click({ button: "right" })
+      await page.getByTestId("pg-ocr").click()
+      await page.getByTestId("ocr-dialog").waitFor()
+      check(await page.getByTestId("ocr-picked").isChecked(), "缩略图多选后右键「文字识别」：范围是选中的 2 页")
+      await page.getByTestId("ocr-skip").uncheck()
+      const s1 = await seq()
+      await page.getByTestId("ocr-go").click()
+      await page.getByTestId("ocr-progress").waitFor()
+      await page.getByTestId("ocr-cancel").click()
+      await page.waitForFunction((s1) => Number(document.querySelector('[data-testid="status"]').dataset.seq) > s1 && /已取消/.test(document.querySelector('[data-testid="status"]').innerText), s1, {
+        timeout: 60000,
+      })
+      check(/已取消，已识别第 1 页/.test(await status()), "中途停止：已识别的页保留：" + (await status()))
+    } else check(false, "缩略图没找到")
+    await act(() => page.keyboard.press("Control+s"), /已保存/)
+    {
+      const doc = new mupdf.PDFDocument(fs.readFileSync(src))
+      const txt = [0, 1].map((i) => doc.loadPage(i).toStructuredText("").asText().replace(/\s+/g, ""))
+      check(txt.every((x) => x.includes("为贯彻落实年度工作部署")) && txt.every((x) => (x.match(/王五/g) ?? []).length === 2), "保存后：两页都有文字层，文字不重复")
+    }
+
+    // 工具箱批量识别：扫描件生成 _OCR.pdf，本来有文字的文件跳过
+    const S = (n) => path.join(ROOT, "testdata/samples", n)
+    const TB = path.join(OUT, "toolbox-ocr")
+    fs.rmSync(TB, { recursive: true, force: true })
+    fs.mkdirSync(TB, { recursive: true })
+    await page.goto(BASE)
+    await page.getByTestId("empty-toolbox").click()
+    await page.getByTestId("toolbox").waitFor()
+    const rows = page.getByTestId("tb-row")
+    await page.evaluate((p) => window.__fileDrop(10, 10, p), [S("04-扫描件.pdf"), S("01-通知-混合字体.pdf")])
+    await rows.nth(1).waitFor()
+    await page.getByTestId("tb-ocr").click()
+    await page.waitForFunction(() => !document.querySelector('[data-testid="tb-run"]')?.disabled)
+    check((await page.getByTestId("tb-ocr-skip").isChecked()) && (await page.getByTestId("tb-ocr-missing").count()) === 0, "工具箱 OCR：默认跳过已有文字的页")
+    page.on("dialog", (d) => d.accept(TB))
+    await page.getByTestId("tb-ocr-dir").click()
+    page.removeAllListeners("dialog")
+    await page.getByTestId("tb-run").click()
+    await page.waitForFunction(() => /完成|没有生成/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? ""), null, { timeout: 90000 })
+    const prog = await page.getByTestId("tb-progress").innerText()
+    check(/生成 1 个文件，识别 2 页/.test(prog) && /1 个文件已经有文字/.test(prog), "工具箱 OCR：" + prog)
+    await page.screenshot({ path: path.join(OUT, "44-工具箱OCR.png") })
+    const out = path.join(TB, "04-扫描件_OCR.pdf")
+    check(fs.existsSync(out) && !fs.existsSync(path.join(TB, "01-通知-混合字体_OCR.pdf")), "只生成扫描件的 _OCR.pdf")
+    if (fs.existsSync(out)) {
+      const doc = new mupdf.PDFDocument(fs.readFileSync(out))
+      const txt = [0, 1].map((i) => doc.loadPage(i).toStructuredText("").asText().replace(/\s+/g, ""))
+      check(doc.countPages() === 2 && txt.every((x) => x.includes("为贯彻落实年度工作部署")), "生成的文件两页都能搜到文字")
+    }
   }
 }
 await browser.close()

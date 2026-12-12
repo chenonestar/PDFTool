@@ -8,6 +8,8 @@ import type { TextBoxSpec } from "./textbox.ts"
 import type { PlaceKind, Placement, StampSpec } from "./placed.ts"
 import type { FieldProps, FormData, NewFieldKind } from "./forms.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
+import { httpOcrBackend, joinOcrText } from "./ocr.ts"
+import type { PageOcrLine } from "./ocrlayer.ts"
 
 const docs = new Map<number, EditorDoc>()
 let nextId = 1
@@ -18,6 +20,21 @@ const fonts = () => {
     fontsReady = r.init().then(() => r)
   }
   return fontsReady
+}
+
+// OCR：推理走 Go 后端；字典只读一次
+let lastArea: { id: number; page: number; rect: string; lines: PageOcrLine[] } | null = null
+const ocrBackend = httpOcrBackend("")
+let ocrDict: Promise<string[]> | null = null
+const dict = () => {
+  if (!ocrDict) {
+    ocrDict = fetch("/api/ocr/keys").then(async (r) => {
+      if (!r.ok) throw new Error("读取 OCR 字典失败")
+      return (await r.text()).split(/\r?\n/)
+    })
+    ocrDict.catch(() => (ocrDict = null))
+  }
+  return ocrDict
 }
 
 const state = (d: EditorDoc) => ({ canUndo: d.canUndo(), canRedo: d.canRedo(), dirty: d.dirty })
@@ -322,6 +339,39 @@ const methods = {
   select(id: number, page: number, a: [number, number], b: [number, number]) {
     return get(id).select(page, a, b)
   },
+  // ---- OCR ----
+  ocrStates(id: number, pages: number[]) {
+    const d = get(id)
+    return pages.map((p) => d.ocrPageState(p))
+  },
+  async ocrPage(id: number, page: number, dpi = 200, rect?: Rect4) {
+    return get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect)
+  },
+  /** 区域识别：返回拼好段落的文字（结果留着，「转成可编辑文字」时用） */
+  async ocrArea(id: number, page: number, dpi: number, rect: Rect4) {
+    const lines = await get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect)
+    lastArea = { id, page, rect: rect.join(), lines }
+    return joinOcrText(lines)
+  },
+  /** 把框选识别的结果转成真实文字；text 是用户改过的文字（每段一行） */
+  async ocrConvert(id: number, page: number, rect: Rect4, text: string) {
+    const d = get(id)
+    const a = lastArea
+    const lines = a && a.id === id && a.page === page && a.rect === rect.join() ? a.lines : await d.ocrPage(page, ocrBackend, await dict(), 300, rect)
+    const r = await d.ocrConvert(page, rect, lines, text.split(/\r?\n/))
+    lastArea = null
+    return { ...r, ...state(d) }
+  },
+  ocrApply(id: number, results: { page: number; lines: PageOcrLine[] }[]) {
+    const d = get(id)
+    const chars = d.ocrApply(results)
+    return { chars, ...state(d) }
+  },
+  ocrRemove(id: number, pages: number[]) {
+    const d = get(id)
+    const n = d.ocrRemove(pages)
+    return { n, ...state(d) }
+  },
   // ---- 工具箱 ----
   tbOpen(bytes: ArrayBuffer) {
     return toolbox.openFile(new Uint8Array(bytes))
@@ -358,6 +408,18 @@ const methods = {
   },
   async tbStamp(fid: number, pages: number[], kind: "watermark" | "hf", spec: WatermarkSpec | HeaderFooterSpec, image?: ArrayBuffer) {
     return toolbox.stamp(fid, pages, kind, spec, await fonts(), image ? new Uint8Array(image) : undefined)
+  },
+  tbOcrStates(fid: number) {
+    return toolbox.ocrStates(fid)
+  },
+  async tbOcrPage(fid: number, page: number, dpi: number) {
+    return toolbox.ocrPage(fid, page, ocrBackend, await dict(), dpi)
+  },
+  tbOcrFinish(fid: number) {
+    return toolbox.ocrFinish(fid)
+  },
+  tbOcrAbort(fid: number) {
+    toolbox.ocrAbort(fid)
   },
   close(id: number) {
     docs.get(id)?.doc.destroy()
