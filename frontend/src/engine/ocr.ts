@@ -101,7 +101,94 @@ export async function recognize(img: OcrImage, backend: OcrBackend, dict: string
   t = performance.now()
   extendBoxes(boxes, img.width, img.height, o.extend)
   // 3. 识别：按宽高比排序后分批
-  const crops = boxes.map((b) => crop(img, b.quad, o.recHeight))
+  const results = await recBoxes(img, boxes.map((b) => b.quad), backend, dict, o)
+  // 行尾是右括号、右引号的：标点只占字格左半边，后面的句号离得远，常常还在框外。
+  // 把行尾再延长一些重新识别，只多出行尾标点时采用。没识别出字的框（噪点、单独检测到的标点）不挡着
+  const valid = boxes.map((_, i) => !!results[i].text.trim() && results[i].score >= o.minScore)
+  const again = boxes.flatMap((b, i) => (valid[i] && CLOSERS.has(results[i].text.slice(-1)) ? [i] : []))
+  const room = again.map((i) => roomAhead(boxes, i, valid, img.width, img.height))
+  if (again.some((_, k) => room[k] > 1)) {
+    const quads = again.map((i, k) => extendEnd(boxes[i].quad, room[k]))
+    const more = await recBoxes(img, quads, backend, dict, o)
+    again.forEach((i, k) => {
+      const r = more[k]
+      const old = results[i].text
+      if (r.text.length > old.length && r.text.startsWith(old) && [...r.text.slice(old.length)].every((c) => TRAIL.has(c))) {
+        results[i] = r
+        boxes[i].quad = quads[k]
+      }
+    })
+  }
+  if (timing) {
+    timing.rec += performance.now() - t
+    timing.lines += boxes.length
+  }
+  const lines: OcrLine[] = []
+  boxes.forEach((b, i) => {
+    const r = results[i]
+    if (!r.text.trim() || r.score < o.minScore) return
+    const q = b.quad
+    const v = isVertical(q)
+    lines.push({ text: r.text, score: r.score, quad: v ? [q[1], q[2], q[3], q[0]] : q, angle: b.angle, vertical: v, chars: r.chars })
+  })
+  return sortLines(lines)
+}
+
+const CLOSERS = new Set([..."）)”’」』》〉】〕]"])
+const TRAIL = new Set([..."。，、；：！？.,;:!?"])
+
+/** 框 i 的行尾方向还能延长多少：不碰到同一行上其他有效的框，不出图片 */
+function roomAhead(boxes: { quad: [Pt, Pt, Pt, Pt] }[], i: number, valid: boolean[], W: number, H: number): number {
+  const g = boxGeo(boxes[i].quad)
+  const dot = (p: Pt, u: Pt) => p[0] * u[0] + p[1] * u[1]
+  let ahead = Infinity
+  boxes.forEach((o, j) => {
+    if (j === i || !valid[j]) return
+    const c = boxGeo(o.quad).c
+    if (Math.abs(dot([c[0] - g.c[0], c[1] - g.c[1]], g.s)) > g.thick * 0.6) return
+    const ps = o.quad.map((p) => dot([p[0] - g.c[0], p[1] - g.c[1]], g.a))
+    const lo = Math.min(...ps)
+    if (lo >= g.half - 1) ahead = Math.min(ahead, lo - g.half)
+  })
+  for (const p of boxes[i].quad)
+    for (const [v, max, d] of [
+      [p[0], W, g.a[0]],
+      [p[1], H, g.a[1]],
+    ]) {
+      if (d > 1e-6) ahead = Math.min(ahead, (max - v) / d)
+      else if (d < -1e-6) ahead = Math.min(ahead, -v / d)
+    }
+  return Math.max(0, ahead - g.thick * 0.1)
+}
+
+/** 框的中心、长边方向 a、短边方向 s、半长、厚度 */
+function boxGeo(q: [Pt, Pt, Pt, Pt]) {
+  const c: Pt = [(q[0][0] + q[2][0]) / 2, (q[0][1] + q[2][1]) / 2]
+  const e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]]
+  const e3 = [q[3][0] - q[0][0], q[3][1] - q[0][1]]
+  const l1 = Math.hypot(e1[0], e1[1])
+  const l3 = Math.hypot(e3[0], e3[1])
+  const [ea, la, es, ls] = l1 >= l3 ? [e1, l1, e3, l3] : [e3, l3, e1, l1]
+  return { c, a: [ea[0] / la, ea[1] / la] as Pt, s: [es[0] / ls, es[1] / ls] as Pt, half: la / 2, thick: ls }
+}
+
+/** 文字框按长边方向的行尾再延长 d（像素，最多 1.5 倍行高） */
+function extendEnd(q: [Pt, Pt, Pt, Pt], d: number): [Pt, Pt, Pt, Pt] {
+  const e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]]
+  const e3 = [q[3][0] - q[0][0], q[3][1] - q[0][1]]
+  const l1 = Math.hypot(e1[0], e1[1])
+  const l3 = Math.hypot(e3[0], e3[1])
+  // 横排：q0→q1 是阅读方向，行尾是 q1、q2；竖排：q0→q3，行尾是 q3、q2
+  const horiz = l1 >= l3
+  const [ux, uy] = horiz ? [e1[0] / l1, e1[1] / l1] : [e3[0] / l3, e3[1] / l3]
+  const t = Math.min(d, (horiz ? l3 : l1) * 1.5)
+  const mv = (p: Pt): Pt => [p[0] + ux * t, p[1] + uy * t]
+  return horiz ? [q[0], mv(q[1]), mv(q[2]), q[3]] : [q[0], q[1], mv(q[2]), mv(q[3])]
+}
+
+/** 裁剪出每个框、分批识别 */
+async function recBoxes(img: OcrImage, quads: [Pt, Pt, Pt, Pt][], backend: OcrBackend, dict: string[], o: Required<OcrOptions>) {
+  const crops = quads.map((q) => crop(img, q, o.recHeight))
   const order = crops.map((_, i) => i).sort((a, b) => crops[a].width / crops[a].height - crops[b].width / crops[b].height)
   const results: { text: string; score: number; chars: OcrLine["chars"] }[] = new Array(crops.length)
   for (let k = 0; k < order.length; k += o.recBatch) {
@@ -123,19 +210,7 @@ export async function recognize(img: OcrImage, backend: OcrBackend, dict: string
       results[id] = fixZeroO(ctcDecode(out.idx, out.prob, j * T, used, dict))
     })
   }
-  if (timing) {
-    timing.rec += performance.now() - t
-    timing.lines += boxes.length
-  }
-  const lines: OcrLine[] = []
-  boxes.forEach((b, i) => {
-    const r = results[i]
-    if (!r.text.trim() || r.score < o.minScore) return
-    const q = b.quad
-    const v = isVertical(q)
-    lines.push({ text: r.text, score: r.score, quad: v ? [q[1], q[2], q[3], q[0]] : q, angle: b.angle, vertical: v, chars: r.chars })
-  })
-  return sortLines(lines)
+  return results
 }
 
 /**
@@ -157,7 +232,7 @@ function extendBoxes(boxes: { quad: [Pt, Pt, Pt, Pt] }[], W: number, H: number, 
   const dot = (p: Pt, u: Pt) => p[0] * u[0] + p[1] * u[1]
   boxes.forEach((b, i) => {
     const g = geo[i]
-    let ahead = g.thick * k
+    let ahead = Infinity
     let behind = g.thick * k
     // 同一行上的相邻框：中心在短边方向上离得近
     boxes.forEach((o, j) => {
@@ -182,7 +257,7 @@ function extendBoxes(boxes: { quad: [Pt, Pt, Pt, Pt] }[], W: number, H: number, 
         }
       return Math.max(0, t)
     }
-    ahead = Math.min(ahead, room(1))
+    ahead = Math.min(g.thick * k, ahead, room(1))
     behind = Math.min(behind, room(-1))
     // 长边上的两个端点：投影为 +half 的一端向前，-half 的一端向后
     b.quad = b.quad.map((p) => {
