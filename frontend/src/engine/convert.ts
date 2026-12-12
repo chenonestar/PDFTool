@@ -221,13 +221,32 @@ export function pageText(doc: mupdf.Document, i: number, keepLines: boolean): st
     ps.forEach((p, k) => {
       const t = keepLines && !p.cell ? p.lines.map((l) => l.chars.map((c) => c.c).join("").trimEnd()).join("\n") : p.text.trim()
       const prev = ps[k - 1]
-      if (k) out += prev.cell && p.cell && sameRow(prev, p) ? "\t" : "\n"
+      if (k) out += prev.cell && p.cell && sameRow(prev, p) ? "\t" : !keepLines && continues(prev, p) ? joiner(out, t) : "\n"
       out += t
     })
     return out
   } finally {
     page.destroy()
   }
+}
+
+type Para = ReturnType<typeof groupParagraphs>["paragraphs"][number]
+
+/**
+ * 跨栏接续：一段文字从左栏底部接到右栏顶部时被分成了两段，合回一段。
+ * 条件：后一段在右边一栏、位置更靠上；前一段最后一行写满、没有以句号等结尾；后一段首行没有缩进；字号相同。
+ */
+function continues(a: Para, b: Para): boolean {
+  if (a.cell || b.cell || Math.abs(a.size - b.size) > 0.5) return false
+  if (!(b.bbox[1] < a.bbox[1] && b.bbox[0] >= a.bbox[0] + (a.right - a.left) * 0.5)) return false
+  const last = a.lines[a.lines.length - 1]
+  if (last.bbox[2] < a.right - a.size * 1.5) return false
+  if (/[。！？!?…:：;；]["”’」』）)]*$/.test(a.text.trim())) return false
+  return b.firstIndent < a.size * 0.5 && (b.lines.length >= 2 || b.lines[0].bbox[0] - b.bbox[0] < a.size * 0.5)
+}
+/** 合段时的连接：两边都是英文、数字时加空格，中文直接接上 */
+function joiner(before: string, after: string): string {
+  return /[A-Za-z0-9,.]$/.test(before) && /^[A-Za-z0-9]/.test(after) ? " " : ""
 }
 
 /** 文本文件内容：UTF-8 带 BOM（老版本记事本也能认出来），Windows 换行 */
