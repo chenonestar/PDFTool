@@ -4,10 +4,11 @@
 // 编码 Identity-H，字码就是 Unicode（BMP），所有 CID 都映射到空字形，ToUnicode 原样映射回 Unicode。
 // 每个字单独用 Tm 定位、缩放到它在图上的位置和大小，选中时高亮和图上的字对得上。
 import * as mupdf from "mupdf"
-import { recognize, type OcrBackend } from "./ocr.ts"
+import { joinParagraph, ocrParagraphs, recognize, type OcrBackend } from "./ocr.ts"
 import { addResource } from "./stamp.ts"
 
 type Pt = [number, number]
+type Rect = [number, number, number, number]
 
 /** 一行识别结果（页面显示坐标，y 向下） */
 export interface PageOcrLine {
@@ -120,6 +121,87 @@ function contentsList(pageObj: mupdf.PDFObject): mupdf.PDFObject[] {
 }
 
 const isMine = (s: mupdf.PDFObject) => s.isStream() && s.get(MARK).asBoolean()
+
+export const isOcrStream = isMine
+
+/** OCR 文字层用的字体名（BaseFont，保存时子集化会加前缀） */
+export const isOcrFont = (name: string) => name.endsWith(FONT_NAME)
+
+/**
+ * redaction 会把页面的所有内容流合成一个，OCR 文字层的标记就丢了（之后删不掉、重新识别会重复）。
+ * 做 redaction 前先把文字层拿出来，做完再放回去。drop 给出时，删掉中心落在这些区域里的字（页面坐标）。
+ */
+export function keepOcrLayer<T>(doc: mupdf.PDFDocument, page: mupdf.PDFPage, fn: () => T, drop?: Rect[]): T {
+  const pageObj = page.getObject()
+  const list = contentsList(pageObj)
+  const mine = list.filter(isMine)
+  if (!mine.length) return fn()
+  // 文字层用到的字体：redaction 会整理资源字典，没被其余内容用到的字体可能被去掉
+  const fonts = new Map<string, mupdf.PDFObject>()
+  const fontDict = pageObj.getInheritable("Resources").get("Font")
+  for (const s of mine)
+    for (const m of s.readStream().asString().matchAll(/\/(\S+) 1 Tf/g)) {
+      const f = fontDict.isNull() ? null : fontDict.get(m[1])
+      if (f && !f.isNull()) fonts.set(m[1], f)
+    }
+  const arr = doc.newArray()
+  for (const s of list) if (!isMine(s)) arr.push(s)
+  pageObj.put("Contents", arr)
+  let r: T
+  try {
+    r = fn()
+  } finally {
+    const back = doc.newArray()
+    for (const s of contentsList(pageObj)) back.push(s)
+    for (const s of mine) {
+      const kept = drop?.length ? clipOcrStream(doc, s, drop, page.getTransform()) : s
+      if (kept) back.push(kept)
+    }
+    pageObj.put("Contents", back)
+    for (const [name, f] of fonts) {
+      let res = pageObj.get("Resources")
+      if (res.isNull()) {
+        res = doc.newDictionary()
+        const inh = pageObj.getInheritable("Resources")
+        if (!inh.isNull()) inh.forEach((v, k) => res.put(k, v))
+        pageObj.put("Resources", res)
+      }
+      let fd = res.get("Font")
+      if (fd.isNull()) {
+        fd = doc.newDictionary()
+        res.put("Font", fd)
+      }
+      if (fd.get(name).isNull()) fd.put(name, f)
+    }
+  }
+  return r
+}
+
+/** 文字层流里去掉中心落在 rects（页面坐标）里的字；一个字也不剩时返回 null */
+function clipOcrStream(doc: mupdf.PDFDocument, s: mupdf.PDFObject, rects: Rect[], ctm: mupdf.Matrix): mupdf.PDFObject | null {
+  const lines = s.readStream().asString().split("\n")
+  let removed = 0
+  let left = 0
+  const out = lines.filter((l) => {
+    const m = /^(\S+) (\S+) (\S+) (\S+) (\S+) (\S+) Tm </.exec(l)
+    if (!m) return true
+    const tm = m.slice(1, 7).map(Number) as unknown as mupdf.Matrix
+    const [x, y] = apply(mupdf.Matrix.concat(tm, ctm), 0.5, 0.5)
+    if (rects.some((r) => x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3])) {
+      removed++
+      return false
+    }
+    left++
+    return true
+  })
+  if (!removed) return s
+  if (!left) return null
+  const ns = doc.addStream(out.join("\n"), {})
+  ns.put(MARK, true)
+  return ns
+}
+
+const apply = (m: mupdf.Matrix, x: number, y: number): Pt => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
 
 export function hasOcrLayer(pageObj: mupdf.PDFObject): boolean {
   return contentsList(pageObj).some(isMine)
@@ -299,4 +381,143 @@ export function applyOcr(doc: mupdf.PDFDocument, results: { page: number; lines:
     for (const l of r.lines) chars += l.chars.length
   })
   return chars
+}
+
+// ---- 识别后编辑：把识别结果转成真实文字 ----
+
+/** 字宽（em）的估计：中文和全角符号 1，西文按常见比例 */
+function em(ch: string): number {
+  const c = ch.codePointAt(0)!
+  if (c >= 0x2e80 || (c >= 0x2018 && c <= 0x201d) || (c >= 0x2026 && c <= 0x2027)) return 1
+  if (ch === " ") return 0.3
+  if (/[.,:;'!|il]/.test(ch)) return 0.28
+  if (/[A-Z]/.test(ch)) return 0.66
+  return 0.52
+}
+
+const median = (v: number[]) => {
+  if (!v.length) return 0
+  const s = v.slice().sort((a, b) => a - b)
+  return s[s.length >> 1]
+}
+
+export interface OcrBlock {
+  x: number // 左边（页面坐标）
+  y: number // 第一行字的上边
+  w: number
+  size: number
+  pitch: number // 行距（基线间距）
+  indent: number // 首行缩进
+  text: string
+}
+
+/**
+ * 按识别出的行估计每段的位置、字号、行距、首行缩进。
+ * 字号：一行里首尾两个字中心的距离 ÷ 中间的字宽（em）之和，比用框的高度准（检测框往外扩过）。
+ * texts 给出时（用户改过的文字，按段一行），段数相同就逐段替换；不同时合成一段。
+ */
+export function ocrBlocks(lines: PageOcrLine[], texts?: string[]): OcrBlock[] {
+  const geo = lines.map((l) => {
+    const [q0, q1, q2, q3] = l.quad
+    const L = Math.hypot(q1[0] - q0[0], q1[1] - q0[1])
+    const ux = L ? (q1[0] - q0[0]) / L : 1
+    const cs = l.chars.filter((c) => c.ch.trim())
+    // 行的中线取行首处（扫描件常有一点倾斜，各行中心的横坐标不同，直接比中心会差出好几磅）
+    const cy = (q0[1] + q3[1]) / 2
+    if (!cs.length) return null
+    const c0 = ((cs[0].x0 + cs[0].x1) / 2) * L
+    const c1 = ((cs[cs.length - 1].x0 + cs[cs.length - 1].x1) / 2) * L
+    const ems = cs.reduce((n, c) => n + em(c.ch), 0) - em(cs[0].ch) / 2 - em(cs[cs.length - 1].ch) / 2
+    const h = Math.hypot(q3[0] - q0[0], q3[1] - q0[1])
+    // 字太少时按框高估计（检测框约为字高的 1.6 倍）
+    const size = cs.length >= 4 && ems > 0 ? (c1 - c0) / ems : h / 1.6
+    // 连续的中文字：首尾中心距离 ÷ 间隔数 ≈ 字号（西文字宽因字体而异，不用；
+    // 识别给出的位置有约 1/6 字的量化误差，所以用整段的总距离，不用相邻两个字的距离）
+    let span = 0
+    let gaps = 0
+    for (let k = 0; k < cs.length; ) {
+      let j = k
+      while (j + 1 < cs.length && em(cs[j + 1].ch) === 1 && em(cs[k].ch) === 1) j++
+      if (j > k) {
+        span += ((cs[j].x0 + cs[j].x1) / 2 - (cs[k].x0 + cs[k].x1) / 2) * L
+        gaps += j - k
+      }
+      k = j + 1
+    }
+    return { cy, size, span, gaps, left: q0[0] + ux * c0, right: q0[0] + ux * c1, e0: em(cs[0].ch), e1: em(cs[cs.length - 1].ch), n: cs.length }
+  })
+  const pairSize = (gs: { span: number; gaps: number }[]) => {
+    const n = gs.reduce((a, g) => a + g.gaps, 0)
+    return n >= 3 ? gs.reduce((a, g) => a + g.span, 0) / n : 0
+  }
+  const paras = ocrParagraphs(lines).map((p) => p.filter((k) => geo[k]))
+  const okParas = paras.filter((p) => p.length)
+  const allSizes = geo.flatMap((g) => (g && g.n >= 4 ? [g.size] : []))
+  const pitchAll = median(okParas.flatMap((p) => p.slice(1).map((k, j) => geo[k]!.cy - geo[p[j]]!.cy)))
+  const blocks = okParas.map((p) => {
+    const gs = p.map((k) => geo[k]!)
+    const size = Math.min(72, Math.max(5, pairSize(gs) || median(gs.filter((g) => g.n >= 4).map((g) => g.size)) || pairSize(geo.filter((g) => g !== null)) || median(allSizes) || median(gs.map((g) => g.size))))
+    const lefts = gs.map((g) => g.left - (g.e0 * size) / 2)
+    const rights = gs.map((g) => g.right + (g.e1 * size) / 2)
+    const x = gs.length > 1 ? Math.min(...lefts.slice(1)) : lefts[0]
+    const indent = lefts[0] - x > size * 0.5 ? lefts[0] - x : 0
+    const pitch = median(gs.slice(1).map((g, j) => g.cy - gs[j].cy)) || pitchAll || size * 1.5
+    return {
+      x: Math.min(x, lefts[0]),
+      y: gs[0].cy - size / 2,
+      w: Math.max(...rights) - Math.min(x, lefts[0]) + size * 0.5,
+      size,
+      pitch: Math.max(pitch, size),
+      indent,
+      text: joinParagraph(p.map((k) => lines[k].text)),
+    }
+  })
+  if (texts) {
+    const t = texts.map((x) => x.trim()).filter(Boolean)
+    if (t.length === blocks.length) blocks.forEach((b, k) => (b.text = t[k]))
+    else if (blocks.length) {
+      const b = blocks[0]
+      const x = Math.min(...blocks.map((v) => v.x))
+      return [{ ...b, x, indent: 0, w: Math.max(...blocks.map((v) => v.x + v.w)) - x, text: t.join("\n") }].filter((v) => v.text)
+    }
+  }
+  return blocks.filter((b) => b.text)
+}
+
+/** 区域里的纸张底色和文字颜色（0–1）：最亮的一部分像素平均为底色，最暗的一小部分为字色 */
+export function sampleColors(page: mupdf.PDFPage, rect: Rect): { bg: [number, number, number]; fg: [number, number, number] } {
+  const w = rect[2] - rect[0]
+  const h = rect[3] - rect[1]
+  const scale = Math.min(150 / 72, Math.sqrt(4e6 / Math.max(1, w * h)))
+  const W = Math.max(1, Math.round(w * scale))
+  const H = Math.max(1, Math.round(h * scale))
+  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], false)
+  pix.clear(255)
+  const dev = new mupdf.DrawDevice(mupdf.Matrix.identity, pix)
+  page.runPageContents(dev, mupdf.Matrix.concat(mupdf.Matrix.translate(-rect[0], -rect[1]), mupdf.Matrix.scale(scale, scale)))
+  dev.close()
+  dev.destroy()
+  const px = pix.getPixels()
+  const stride = pix.getStride()
+  const lum: number[] = []
+  const rgb: [number, number, number][] = []
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const i = y * stride + x * 3
+      rgb.push([px[i], px[i + 1], px[i + 2]])
+      lum.push(0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2])
+    }
+  pix.destroy()
+  const order = lum.map((_, i) => i).sort((a, b) => lum[a] - lum[b])
+  const avg = (ids: number[]) => {
+    const s = [0, 0, 0]
+    for (const i of ids) for (let c = 0; c < 3; c++) s[c] += rgb[i][c]
+    return s.map((v) => Math.round(v / Math.max(1, ids.length)) / 255) as [number, number, number]
+  }
+  const n = order.length
+  const bg = avg(order.slice(Math.floor(n * 0.6), Math.floor(n * 0.95)))
+  // 扫描件的字边缘模糊，平均出来偏浅，再压暗一些
+  const fg = avg(order.slice(0, Math.max(1, Math.floor(n * 0.01)))).map((v) => Math.round(v * 0.7 * 1000) / 1000) as [number, number, number]
+  // 字色太浅（框里几乎没有字）时用黑色
+  return { bg, fg: fg.every((v) => v < 0.5) ? fg : [0, 0, 0] }
 }

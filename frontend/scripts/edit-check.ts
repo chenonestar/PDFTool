@@ -1286,6 +1286,49 @@ console.log("== 表单：重置、导入导出、固化")
     const od = new mupdf.PDFDocument(out.bytes)
     check(od.needsPassword() && od.authenticatePassword("abc") > 0, "生成的文件仍要打开密码")
     check([0, 1].every((i) => od.loadPage(i).toStructuredText("").asText().replace(/\s+/g, "").includes("王五")), "生成的文件两页都有文字")
+
+    console.log("== OCR：识别后编辑（转成真实文字）、文字层不被涂黑破坏")
+    const cv = new EditorDoc(fs.readFileSync(path.join(S, "04-扫描件.pdf")), fonts)
+    cv.ready()
+    cv.ocrApply([{ page: 0, lines: await cv.ocrPage(0, be, dict) }])
+    const flat = () => pageText(cv, 0).replace(/\s+/g, "")
+    const count = (w: string) => flat().split(w).length - 1
+    check((cv as any).paragraphs(0).paragraphs.length === 0, "OCR 文字层不当作可编辑的段落")
+    const rect: [number, number, number, number] = [50, 190, 560, 300]
+    const al = await cv.ocrPage(0, be, dict, 300, rect)
+    const j0 = cv.doc.getJournal().position
+    const edited = ["组由张三、李四等8人组成，负责需求分析、系统设计与上线运维（含Windows10/11环境）。", "根据第三方测试报告，系统在100页以内文档的平均打开时间为0.8秒，PDF渲染准确率达到99.5%。对于扫描件，文字识别率约为96%，仍有提升空间。"]
+    const cr = await cv.ocrConvert(0, rect, al, edited)
+    const cps = (cv as any).paragraphs(0).paragraphs
+    check(cr.paras === 2 && cv.doc.getJournal().position === j0 + 1, `转成 ${cr.paras} 段 ${cr.chars} 个字，一步操作`)
+    check(cps.length === 2 && cps[1].text.replace(/\s+/g, "").includes("文字识别率约为96%"), "页面上有了可编辑的段落，用的是改过的文字")
+    check(cps.every((p: any) => Math.abs(p.size - 12.96) < 0.6), "字号接近扫描件（12.96 磅）：" + cps.map((p: any) => p.size).join("、"))
+    check(count("仍有提升空间") === 2 && count("1环境") === 2 && count("王五") === 2 && count("贯彻落实") === 2, "框里的 OCR 文字删掉了，换成真实文字（样本每段出现两次，数目不变、不重复）")
+    check(cv.ocrPageState(0) === "ocr", "文字层还在（可以删除、重新识别）")
+    {
+      // 原来的字被盖住：框里文字以外的地方是纸色，没有残留的黑点
+      const pix = cv.doc.loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceGray, false)
+      const px = pix.getPixels()
+      const st = pix.getStride()
+      let dark = 0
+      for (let y = 240; y < 252; y++) for (let x = 60; x < 540; x++) if (px[y * st + x] < 120) dark++
+      check(dark < 5, `两段之间的空白处没有残留（暗点 ${dark}）`)
+    }
+    const ep = await cv.editParagraph(0, cps[1].id, "根据测试报告，扫描件文字识别率约为96%。")
+    check(ep.applied && flat().includes("根据测试报告，扫描件文字识别率约为96%。"), "转成的文字可以用「编辑文字」修改")
+    cv.undo()
+    cv.undo()
+    check((cv as any).paragraphs(0).paragraphs.length === 0 && count("仍有提升空间") === 2, "撤销两步：回到转换前")
+    cv.redo()
+    check((cv as any).paragraphs(0).paragraphs.length === 2, "重做：转换回来")
+    const cvSaved = new EditorDoc(cv.save(), fonts)
+    cvSaved.ready()
+    check((cvSaved as any).paragraphs(0).paragraphs.length === 2 && cvSaved.ocrPageState(0) === "ocr", "保存后：段落和文字层都在")
+    // 涂黑一处「王五」：文字层保留（标记不丢），只删掉框里的字
+    const cvHit = cv.search(0, "王五")[0]
+    cv.redact([{ page: 0, rects: [cvHit[0] as [number, number, number, number]] }])
+    check(cv.ocrPageState(0) === "ocr" && count("王五") === 1, "涂黑后文字层还在，只删了框里的字")
+    check(cv.ocrRemove([0]) === 1 && count("王五") === 0 && (cv as any).paragraphs(0).paragraphs.length === 2, "涂黑后仍能删除文字层；转成的文字不受影响")
   }
 }
 

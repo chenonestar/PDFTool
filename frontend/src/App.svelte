@@ -950,6 +950,16 @@
     selection = null
     fitAsk = null
     if (tab?.rotate && t !== "select" && t !== "annot" && t !== "form") say("", "旋转视图下不能编辑，转回 0° 后可以编辑")
+    else if (t === "edit" && tab) {
+      // 扫描件（只有图片或 OCR 文字层）：提示先转成文字
+      const cur = tab
+      Promise.all([engine.ocrStates(cur.docId, [cur.page]), engine.paragraphs(cur.docId, cur.page)])
+        .then(([[st], paras]) => {
+          if (tool === "edit" && tab === cur && st !== "text" && !paras.paragraphs.length)
+            say("这一页没有可以编辑的文字。如果是扫描件，先用「文字识别 ▾」→「框选识别文字」框出要改的地方，再点「转成可编辑文字」")
+        })
+        .catch(() => {})
+    }
   }
 
   async function history(kind: "undo" | "redo") {
@@ -1444,6 +1454,27 @@
     }
   }
 
+  /** 识别后编辑：把框里的字换成真实文字 */
+  async function convertArea() {
+    const t = tab
+    const a = ocrArea
+    if (!t || !a || a.running || !a.text.trim() || busy) return
+    busy = true
+    say("正在转成可编辑文字…")
+    try {
+      const r = await engine.ocrConvert(t.docId, a.page, a.rect, a.text)
+      t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
+      t.search = null
+      bump(t, a.page)
+      if (ocrArea?.seq === a.seq) ocrArea = null
+      say(`已转成可编辑文字：${r.paras} 段，${r.chars} 个字。可以用「编辑文字」修改；可撤销`)
+    } catch (e) {
+      say("", "转成文字失败：" + (e as Error).message)
+    } finally {
+      busy = false
+    }
+  }
+
   async function copyArea() {
     if (!ocrArea?.text) return
     await copyText(ocrArea.text)
@@ -1887,8 +1918,14 @@
             <div class="ocrpanel" data-testid="ocr-result">
               <textarea bind:value={ocrArea.text} rows="6" spellcheck="false" placeholder="框里没有识别出文字" data-testid="ocr-text"></textarea>
               <div class="row">
-                <span class="hint">可以先修改再复制；识别结果不会写进文件</span>
+                <span class="hint">可以先修改，再复制或转成页面上的文字</span>
                 <button class="ghost" onclick={() => (ocrArea = null)}>关闭</button>
+                <button
+                  onclick={convertArea}
+                  disabled={!ocrArea.text.trim() || busy}
+                  title="用上面的文字替换页面上框里的字：盖住扫描件上的原字，放上真实文字，之后可以用「编辑文字」修改。可撤销"
+                  data-testid="ocr-convert">转成可编辑文字</button
+                >
                 <button class="primary" onclick={copyArea} disabled={!ocrArea.text.trim()} data-testid="ocr-copy">复制</button>
               </div>
             </div>

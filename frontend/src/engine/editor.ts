@@ -27,7 +27,7 @@ import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from 
 import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import type { OcrBackend } from "./ocr.ts"
-import { applyOcr, ocrPageState, ocrRecognizePage, removeOcrLayer, type PageOcrLine } from "./ocrlayer.ts"
+import { applyOcr, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
@@ -110,7 +110,7 @@ export function looksDifferent(a: mupdf.Pixmap, b: mupdf.Pixmap): boolean {
 export class EditorDoc {
   doc: mupdf.PDFDocument
   private password = ""
-  private paraCache = new Map<number, PageParagraphs>()
+  private paraCache = new Map<number, { edit?: PageParagraphs; all?: PageParagraphs }>()
   private fontRefs = new Map<string, mupdf.PDFObject>()
   private savedPosition = 0
 
@@ -181,13 +181,16 @@ export class EditorDoc {
     return out
   }
 
-  paragraphs(i: number): PageParagraphs {
-    let p = this.paraCache.get(i)
+  /** 可编辑的段落（不含 OCR 的不可见文字层） */
+  paragraphs(i: number, withOcr = false): PageParagraphs {
+    let c = this.paraCache.get(i)
+    if (!c) this.paraCache.set(i, (c = {}))
+    const key = withOcr ? "all" : "edit"
+    let p = c[key]
     if (!p) {
       const page = this.doc.loadPage(i)
       const b = page.getBounds()
-      p = groupParagraphs(extractLines(page), [b[0], b[1], b[2], b[3]])
-      this.paraCache.set(i, p)
+      p = c[key] = groupParagraphs(extractLines(page, !withOcr), [b[0], b[1], b[2], b[3]])
     }
     return p
   }
@@ -254,8 +257,8 @@ export class EditorDoc {
       align: "left",
       left: box.x,
       right: box.x + box.w,
-      firstIndent: 0,
-      pitch: size * 1.5,
+      firstIndent: box.indent ?? 0,
+      pitch: box.pitch ?? size * 1.5,
       size,
       cell: false,
       autospace: 0,
@@ -491,7 +494,8 @@ export class EditorDoc {
           res.put(k, d)
         } else res.put(k, v)
       })
-    const tmpRef = this.doc.addPage(mediabox, 0, res, readContents(pageObj))
+    // 不带 OCR 文字层（它不跟着移动；文字层按原位置保留）
+    const tmpRef = this.doc.addPage(mediabox, 0, res, readContents(pageObj, true))
     this.doc.insertPage(-1, tmpRef)
     const ti = this.doc.countPages() - 1
     try {
@@ -566,7 +570,7 @@ export class EditorDoc {
     const all = extra ? [Math.min(para.bbox[0], extra[0]), Math.min(para.bbox[1], extra[1]), Math.max(para.bbox[2], extra[2]), Math.max(para.bbox[3], extra[3])] : para.bbox
     annot.setRect(all as unknown as mupdf.Rect)
     annot.setQuadPoints(quads as unknown as mupdf.Quad[])
-    annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+    keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE))
   }
 
   private fontRef(rs: RunStyle): mupdf.PDFObject {
@@ -1015,7 +1019,7 @@ export class EditorDoc {
     const r: Rect4 = [bbox[0] + ix, bbox[1] + iy, bbox[2] - ix, bbox[3] - iy]
     const annot = page.createAnnotation("Redact")
     annot.setRect(r as unknown as mupdf.Rect)
-    annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE)
+    keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE))
   }
 
   /**
@@ -1129,7 +1133,13 @@ export class EditorDoc {
           n++
         }
         // 线条只删完全落在框里的（碰到就删会把整条表格线甚至整个表格框删掉），其余部分被黑框盖住
-        page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+        // OCR 文字层单独处理：框里的字删掉，其余保留（并保持可删除、可重新识别）
+        keepOcrLayer(
+          this.doc,
+          page,
+          () => page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE),
+          a.rects,
+        )
         this.paraCache.delete(a.page)
         this.imageCache.delete(a.page)
         this.dropText(a.page)
@@ -1431,7 +1441,7 @@ export class EditorDoc {
    * 这样改过的段落（新文字写在内容流末尾）复制时也在正确的位置。
    */
   select(i: number, a: [number, number], b: [number, number]): { rects: Rect4[]; text: string } {
-    const order = readingOrder(this.paragraphs(i).paragraphs)
+    const order = readingOrder(this.paragraphs(i, true).paragraphs)
     // 按阅读顺序展开成字，记下所在的行
     const chars: { c: string; bbox: Rect4; line: number; para: number }[] = []
     let lineNo = 0
@@ -1743,6 +1753,64 @@ export class EditorDoc {
     })
   }
 
+  /**
+   * 识别后编辑：把框里识别出的文字转成真实文字。
+   * 删掉框里原有的文字（含 OCR 文字层），用纸张底色盖住图上的字，再按段放上文字（字号、行距、缩进按扫描件估计）。
+   * texts：用户改过的文字（按段一行）。整个过程是一步操作，可撤销。
+   */
+  async ocrConvert(i: number, rect: Rect4, lines: PageOcrLine[], texts?: string[]): Promise<{ paras: number; chars: number }> {
+    const blocks = ocrBlocks(lines, texts)
+    if (!blocks.length) throw new Error("框里没有识别出文字")
+    const page = this.doc.loadPage(i)
+    const { bg, fg } = sampleColors(page, rect)
+    // 要盖住的范围：每行文字的框（稍微放大），不超出用户框的范围
+    const covers: Rect4[] = []
+    for (const l of lines) {
+      if (!l.chars.some((c) => c.ch.trim())) continue
+      const xs = l.quad.map((p) => p[0])
+      const ys = l.quad.map((p) => p[1])
+      const h = Math.max(...ys) - Math.min(...ys)
+      // 行首行尾多盖一点：识别给出的字的位置偏窄
+      const r: Rect4 = [Math.max(rect[0], Math.min(...xs) - h * 0.6), Math.max(rect[1], Math.min(...ys) - h * 0.1), Math.min(rect[2], Math.max(...xs) + h * 0.6), Math.min(rect[3], Math.max(...ys) + h * 0.1)]
+      if (r[2] > r[0] && r[3] > r[1]) covers.push(r)
+    }
+    let chars = 0
+    this.doc.beginOperation("转成可编辑文字")
+    try {
+      // 1. 框里原有的文字（包括 OCR 文字层里的）删掉，避免搜索时重复
+      const annot = page.createAnnotation("Redact")
+      annot.setRect(rect as unknown as mupdf.Rect)
+      keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE), [rect])
+      // 2. 底色盖住图上的字（不改图片本身：改像素要重新编码整张图，文件会大好几倍）
+      const pg = this.doc.loadPage(i)
+      const inv = mupdf.Matrix.invert(pg.getTransform())
+      const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
+      const res = covers.map((r) => {
+        const [x0, y0, x1, y1] = transformRect(r, inv)
+        return `${f(x0)} ${f(y0)} ${f(x1 - x0)} ${f(y1 - y0)} re`
+      })
+      appendContent(this.doc, pg.getObject(), `q ${bg.map(f).join(" ")} rg\n${res.join("\n")}\nf Q\n`)
+      this.paraCache.delete(i)
+      this.imageCache.delete(i)
+      this.dropText(i)
+      // 3. 按段放上文字
+      for (const b of blocks) {
+        const rich: RichChar[] = [...b.text].map((c) => ({ c, ov: { size: Math.round(b.size * 10) / 10, color: fg } }))
+        await this.addTextBlock(i, { x: b.x, y: b.y, w: b.w, pitch: b.pitch, indent: b.indent }, rich)
+        chars += rich.filter((r) => r.c.trim()).length
+      }
+      this.doc.endOperation()
+    } catch (e) {
+      this.doc.abandonOperation()
+      throw e
+    } finally {
+      this.paraCache.delete(i)
+      this.imageCache.delete(i)
+      this.dropText(i)
+    }
+    return { paras: blocks.length, chars }
+  }
+
   /** 删除这些页上的 OCR 文字层，返回删了几页 */
   ocrRemove(pages: number[]) {
     const list = this.pageList(pages)
@@ -2006,11 +2074,14 @@ function ownResources(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject): mupdf.P
   return res
 }
 
-function readContents(pageObj: mupdf.PDFObject): string {
+function readContents(pageObj: mupdf.PDFObject, skipOcr = false): string {
   const c = pageObj.get("Contents")
   const parts: string[] = []
-  if (c.isArray()) c.forEach((v) => parts.push(v.readStream().asString()))
-  else if (!c.isNull()) parts.push(c.readStream().asString())
+  const add = (v: mupdf.PDFObject) => {
+    if (!(skipOcr && isOcrStream(v))) parts.push(v.readStream().asString())
+  }
+  if (c.isArray()) c.forEach(add)
+  else if (!c.isNull()) add(c)
   return parts.join("\n")
 }
 

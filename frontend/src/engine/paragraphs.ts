@@ -17,7 +17,7 @@ export interface PageText {
   images: Rect4[]
 }
 
-export function extractLines(page: mupdf.Page): PageText {
+export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
   const vectors: Rect4[] = []
   const images: Rect4[] = []
   const stroked = collectGraphics(page, vectors, images)
@@ -35,6 +35,8 @@ export function extractLines(page: mupdf.Page): PageText {
     onChar(c, origin, font, size, quad, color) {
       if (!cur) return
       const name = stripSubset(font.getName())
+      // OCR 的不可见文字层不当作可编辑的正文（用「转成可编辑文字」）；选取复制时要算上
+      if (skipOcr && name.endsWith("PDFToolGlyphLess")) return
       const style: CharStyle = {
         font: name,
         size: Math.round(size * 100) / 100,

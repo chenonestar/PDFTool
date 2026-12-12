@@ -23,6 +23,7 @@ const fonts = () => {
 }
 
 // OCR：推理走 Go 后端；字典只读一次
+let lastArea: { id: number; page: number; rect: string; lines: PageOcrLine[] } | null = null
 const ocrBackend = httpOcrBackend("")
 let ocrDict: Promise<string[]> | null = null
 const dict = () => {
@@ -346,9 +347,20 @@ const methods = {
   async ocrPage(id: number, page: number, dpi = 200, rect?: Rect4) {
     return get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect)
   },
-  /** 区域识别：返回拼好段落的文字 */
+  /** 区域识别：返回拼好段落的文字（结果留着，「转成可编辑文字」时用） */
   async ocrArea(id: number, page: number, dpi: number, rect: Rect4) {
-    return joinOcrText(await get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect))
+    const lines = await get(id).ocrPage(page, ocrBackend, await dict(), dpi, rect)
+    lastArea = { id, page, rect: rect.join(), lines }
+    return joinOcrText(lines)
+  },
+  /** 把框选识别的结果转成真实文字；text 是用户改过的文字（每段一行） */
+  async ocrConvert(id: number, page: number, rect: Rect4, text: string) {
+    const d = get(id)
+    const a = lastArea
+    const lines = a && a.id === id && a.page === page && a.rect === rect.join() ? a.lines : await d.ocrPage(page, ocrBackend, await dict(), 300, rect)
+    const r = await d.ocrConvert(page, rect, lines, text.split(/\r?\n/))
+    lastArea = null
+    return { ...r, ...state(d) }
   },
   ocrApply(id: number, results: { page: number; lines: PageOcrLine[] }[]) {
     const d = get(id)

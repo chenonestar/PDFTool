@@ -433,18 +433,21 @@ function ctcDecode(idx: Int32Array, prob: Float32Array, base: number, used: numb
   return { text, score: n ? sum / n : 0, chars }
 }
 
+type QuadLine = { text: string; quad: [Pt, Pt, Pt, Pt] }
+
+const bbox = (q: [Pt, Pt, Pt, Pt]) => {
+  const xs = q.map((p) => p[0])
+  const ys = q.map((p) => p[1])
+  return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }
+}
+
 /**
- * 识别出的行拼成一段可以复制的文字：同一段里的行直接接上（西文之间补空格），段与段之间换行。
- * 分段依据：上一行明显没写满、下一行缩进、或者行距明显变大。竖排的行每行一段。
+ * 识别出的行（已按阅读顺序）分段，返回每段的行号。
+ * 分段依据：上一行明显没写满、下一行缩进、行距明显变大、同一行上的另一块；竖排的行每行一段。
  */
-export function joinOcrText(lines: { text: string; quad: [Pt, Pt, Pt, Pt] }[]): string {
-  if (!lines.length) return ""
-  const bb = (q: [Pt, Pt, Pt, Pt]) => {
-    const xs = q.map((p) => p[0])
-    const ys = q.map((p) => p[1])
-    return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }
-  }
-  const boxes = lines.map((l) => bb(l.quad))
+export function ocrParagraphs(lines: QuadLine[]): number[][] {
+  if (!lines.length) return []
+  const boxes = lines.map((l) => bbox(l.quad))
   const horiz = boxes.map((b) => b.x1 - b.x0 > b.y1 - b.y0)
   const left = Math.min(...boxes.map((b) => b.x0))
   const right = Math.max(...boxes.map((b) => b.x1))
@@ -452,10 +455,8 @@ export function joinOcrText(lines: { text: string; quad: [Pt, Pt, Pt, Pt] }[]): 
   const pitches = boxes.slice(1).map((b, k) => (b.y0 + b.y1) / 2 - (boxes[k].y0 + boxes[k].y1) / 2).filter((d) => d > 0)
   pitches.sort((a, b) => a - b)
   const pitch = pitches.length ? pitches[pitches.length >> 1] : 0
-  let out = ""
-  lines.forEach((l, k) => {
-    out += l.text
-    if (k === lines.length - 1) return
+  const out: number[][] = [[0]]
+  for (let k = 0; k + 1 < lines.length; k++) {
     const a = boxes[k]
     const b = boxes[k + 1]
     const h = a.y1 - a.y0
@@ -467,15 +468,31 @@ export function joinOcrText(lines: { text: string; quad: [Pt, Pt, Pt, Pt] }[]): 
       a.x1 < right - h * 1.5 ||
       b.x0 > left + h * 0.8 ||
       (pitches.length > 1 && gap > pitch * 1.25)
-    if (newPara) out += "\n"
-    else {
-      // 西文单词之间补空格；数字被折行拆开的（010-123456 / 78）直接接上
-      const end = l.text.slice(-1)
-      const start = lines[k + 1].text.charAt(0)
+    if (newPara) out.push([k + 1])
+    else out[out.length - 1].push(k + 1)
+  }
+  return out
+}
+
+/** 一段里的行接成一行文字：西文单词之间补空格；数字被折行拆开的（010-123456 / 78）直接接上 */
+export function joinParagraph(texts: string[]): string {
+  let out = ""
+  texts.forEach((t, k) => {
+    if (k) {
+      const end = out.slice(-1)
+      const start = t.charAt(0)
       if (/[A-Za-z0-9,.;:!?)%]/.test(end) && /[A-Za-z0-9(]/.test(start) && !(/[0-9]/.test(end) && /[0-9]/.test(start))) out += " "
     }
+    out += t
   })
   return out
+}
+
+/** 识别出的行拼成一段可以复制的文字：同一段里的行直接接上，段与段之间换行 */
+export function joinOcrText(lines: QuadLine[]): string {
+  return ocrParagraphs(lines)
+    .map((p) => joinParagraph(p.map((k) => lines[k].text)))
+    .join("\n")
 }
 
 /**

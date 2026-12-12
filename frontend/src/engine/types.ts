@@ -108,4 +108,6 @@ export interface NewBlock {
   x: number
   y: number
   w: number
+  pitch?: number // 行距（基线间距），默认字号的 1.5 倍
+  indent?: number // 首行缩进
 }
