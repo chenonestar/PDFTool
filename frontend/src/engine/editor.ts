@@ -27,9 +27,9 @@ import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from 
 import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import type { OcrBackend } from "./ocr.ts"
-import { applyOcr, backgroundBand, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
+import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
-import { extractLines, groupParagraphs, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
+import { extractLines, groupParagraphs, LIGHT_STROKE, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
   addField,
   deleteField,
@@ -69,6 +69,7 @@ interface RunStyle {
   baseSize: number // 缩小（单元格放不下、压缩以适应）之前的字号
   color: [number, number, number]
   synthBold: boolean
+  stroke: number // 轻微加粗的描边线宽 / 字号（伪粗体时不用）
 }
 
 /** 新旧文本做前后缀比对，把原样式映射到新文本上：没改动的字保留原样式，新插入的字沿用前一个字的样式 */
@@ -282,7 +283,7 @@ export class EditorDoc {
       const ch = chars[i]
       const base = rich[i].s !== undefined && rich[i].s! >= 0 ? styles[rich[i].s!] : defaultStyle
       const ov = rich[i].ov ?? {}
-      const st: CharStyle = { ...base, size: ov.size ?? base.size, color: ov.color ?? base.color, bold: ov.bold ?? base.bold }
+      const st: CharStyle = { ...base, size: ov.size ?? base.size, color: ov.color ?? base.color, bold: ov.bold ?? base.bold, stroke: ov.stroke ?? base.stroke }
       const rkey = `${ov.face ?? ""}|${st.font}|${st.bold}|${st.size}|${st.color.join(",")}`
       let entry = resolved.get(rkey)
       if (!entry) {
@@ -311,11 +312,12 @@ export class EditorDoc {
           continue
         }
       }
-      const key = `${face.id}|${st.size}|${st.color.join(",")}|${synthBold}`
+      const stroke = synthBold || st.bold ? 0 : (st.stroke ?? 0)
+      const key = `${face.id}|${st.size}|${st.color.join(",")}|${synthBold}|${stroke}`
       let ri = runIndex.get(key)
       if (ri === undefined) {
         ri = runStyles.length
-        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold })
+        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold, stroke })
         runIndex.set(key, ri)
       }
       layoutChars.push({ ch, style: ri })
@@ -617,8 +619,8 @@ export class EditorDoc {
     const gsUsed = new Set<string>()
     gsDict.forEach((_v, k) => gsUsed.add(String(k)))
     const gsNames = new Map<string, string>()
-    const boldGs = (size: number) => {
-      const lw = (size * 0.03).toFixed(3)
+    const boldGs = (lwPt: number) => {
+      const lw = lwPt.toFixed(3)
       let n = gsNames.get(lw)
       if (!n) {
         let i = 1
@@ -659,16 +661,18 @@ export class EditorDoc {
         const hex = gids.map((g) => g.toString(16).padStart(4, "0")).join("")
         noteGlyphs(this.doc, this.fontRef(rs), gids.map((g, j) => [g, line.chars[k + j].ch] as [number, string]))
         const [r, g, b] = rs.color
-        if (rs.synthBold) out.push(`q /${boldGs(rs.size)} gs ${f(r)} ${f(g)} ${f(b)} RG`)
+        // 伪粗体：描边线宽为字号的 3%；轻微加粗：按样式里的比例
+        const lw = rs.synthBold ? rs.size * 0.03 : rs.stroke * rs.size
+        if (lw > 0) out.push(`q /${boldGs(lw)} gs ${f(r)} ${f(g)} ${f(b)} RG`)
         out.push("BT")
         out.push(`/${nameFor(rs)} ${f(rs.size)} Tf`)
         out.push(`${f(r)} ${f(g)} ${f(b)} rg`)
-        out.push(rs.synthBold ? "2 Tr" : "0 Tr")
+        out.push(lw > 0 ? "2 Tr" : "0 Tr")
         out.push(`${f(spacing)} Tc`)
         out.push(`${m.map(f).join(" ")} Tm`)
         out.push(`<${hex}> Tj`)
         out.push("ET")
-        if (rs.synthBold) out.push("Q")
+        if (lw > 0) out.push("Q")
         k = e
       }
     })
@@ -1774,6 +1778,8 @@ export class EditorDoc {
       const r: Rect4 = [Math.max(rect[0], Math.min(...xs) - h * 0.6), Math.max(rect[1], Math.min(...ys) - h * 0.1), Math.min(rect[2], Math.max(...xs) + h * 0.6), Math.min(rect[3], Math.max(...ys) + h * 0.1)]
       if (r[2] > r[0] && r[3] > r[1]) covers.push(r)
     }
+    // 原来的字有多少“墨”：转成的文字要差不多（扫描件的字常常比电脑字体粗）
+    const inkBefore = inkStats(page, covers, bg, fg).mass
     let chars = 0
     this.doc.beginOperation("转成可编辑文字")
     try {
@@ -1819,10 +1825,38 @@ export class EditorDoc {
       this.imageCache.delete(i)
       this.dropText(i)
       // 3. 按段放上文字
-      for (const b of blocks) {
-        const rich: RichChar[] = [...b.text].map((c) => ({ c, ov: { size: Math.round(b.size * 10) / 10, color: fg } }))
-        await this.addTextBlock(i, { x: b.x, y: b.y, w: b.w, pitch: b.pitch, indent: b.indent }, rich)
-        chars += rich.filter((r) => r.c.trim()).length
+      const covered = pg.getObject().get("Contents")
+      const place = async (stroke: number) => {
+        chars = 0
+        for (const b of blocks) {
+          const rich: RichChar[] = [...b.text].map((c) => ({ c, ov: { size: Math.round(b.size * 10) / 10, color: fg, ...(stroke ? { stroke } : {}) } }))
+          await this.addTextBlock(i, { x: b.x, y: b.y, w: b.w, pitch: b.pitch, indent: b.indent }, rich)
+          chars += rich.filter((r) => r.c.trim()).length
+        }
+      }
+      await place(0)
+      // 4. 比原来的字细、淡：描一点边加粗，重新放。墨量 ∝ 笔画粗细，描边线宽 w 大约让笔画粗 w：
+      //    先按笔画粗细估一个线宽，放上去再量一次，按两次的墨量线性插值修正
+      const ink0 = inkStats(this.doc.loadPage(i), covers, bg, fg)
+      const size = blocks.map((b) => b.size).sort((a, b) => a - b)[blocks.length >> 1]
+      const cap = LIGHT_STROKE - 0.001
+      const round = (v: number) => Math.round(Math.min(cap, v) * 1000) / 1000
+      const replace = async (stroke: number) => {
+        pg.getObject().put("Contents", covered)
+        this.paraCache.delete(i)
+        this.dropText(i)
+        await place(stroke)
+      }
+      if (inkBefore > ink0.mass * 1.05) {
+        const s1 = round((ink0.thick * (inkBefore / ink0.mass - 1)) / size)
+        if (s1 >= 0.002) {
+          await replace(s1)
+          const m1 = inkStats(this.doc.loadPage(i), covers, bg, fg).mass
+          if (m1 > ink0.mass * 1.01 && s1 < cap) {
+            const s2 = round((s1 * (inkBefore - ink0.mass)) / (m1 - ink0.mass))
+            if (Math.abs(s2 - s1) >= 0.001) await replace(s2)
+          }
+        }
       }
       this.doc.endOperation()
     } catch (e) {

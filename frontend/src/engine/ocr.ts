@@ -59,6 +59,11 @@ export interface OcrOptions {
   recBatch?: number
   minScore?: number // 识别置信度低于它的行丢掉
   extend?: number // 识别前文字框沿阅读方向两端各延长 行高×它（检测常把行首行尾的标点漏在框外）
+  /**
+   * 每行再用 行高×它 的裁剪识别一次，两次只差标点时取并集（0 = 不用）。识别模型对小标点（、。）
+   * 很敏感，框的位置差一点就会漏；两种裁剪漏的地方不同，合起来稳很多，但识别时间加倍
+   */
+  vote?: number
 }
 
 const DEFAULTS: Required<OcrOptions> = {
@@ -70,6 +75,7 @@ const DEFAULTS: Required<OcrOptions> = {
   recBatch: 8,
   minScore: 0.5,
   extend: 0.3,
+  vote: 0,
 }
 
 export interface OcrTiming {
@@ -102,22 +108,32 @@ export async function recognize(img: OcrImage, backend: OcrBackend, dict: string
   extendBoxes(boxes, img.width, img.height, o.extend)
   // 3. 识别：按宽高比排序后分批
   const results = await recBoxes(img, boxes.map((b) => b.quad), backend, dict, o)
-  // 行尾是右括号、右引号的：标点只占字格左半边，后面的句号离得远，常常还在框外。
-  // 把行尾再延长一些重新识别，只多出行尾标点时采用。没识别出字的框（噪点、单独检测到的标点）不挡着
+  // 行尾的标点还在框外：检测模型给小标点的概率低，常把它切掉，或者单独框出来却识别不出字。
+  // 行尾是右括号、右引号的（标点只占字格左半边，后面的句号离得远），或者行尾后面紧挨着有墨迹的，
+  // 把行尾再延长一些重新识别，只多出标点时采用。没识别出字的框（噪点、单独检测到的标点）不挡着
   const valid = boxes.map((_, i) => !!results[i].text.trim() && results[i].score >= o.minScore)
-  const again = boxes.flatMap((b, i) => (valid[i] && CLOSERS.has(results[i].text.slice(-1)) ? [i] : []))
-  const room = again.map((i) => roomAhead(boxes, i, valid, img.width, img.height))
-  if (again.some((_, k) => room[k] > 1)) {
-    const quads = again.map((i, k) => extendEnd(boxes[i].quad, room[k]))
-    const more = await recBoxes(img, quads, backend, dict, o)
-    again.forEach((i, k) => {
-      const r = more[k]
-      const old = results[i].text
-      if (r.text.length > old.length && r.text.startsWith(old) && [...r.text.slice(old.length)].every((c) => TRAIL.has(c))) {
-        results[i] = r
-        boxes[i].quad = quads[k]
-      }
+  const cand = boxes.map((_, i) => (valid[i] ? roomAhead(boxes, i, valid, img.width, img.height) : 0))
+  const again = boxes.flatMap((b, i) => {
+    if (cand[i] <= 1) return []
+    if (CLOSERS.has(results[i].text.slice(-1))) return [i]
+    return inkAhead(img, b.quad, cand[i]) ? [i] : []
+  })
+  if (again.length) {
+    // 延长两种长度（1.5、0.9 倍行高）：多出来的空白长短不同，识别模型有时会把右括号和句号合成一个
+    const tries = again.flatMap((i) => [1.5, 0.9].map((f) => ({ i, quad: extendEnd(boxes[i].quad, Math.min(cand[i], boxGeo(boxes[i].quad).thick * f)) })))
+    const more = await recBoxes(img, tries.map((t) => t.quad), backend, dict, o)
+    const best = new Map<number, number>()
+    tries.forEach((t, k) => {
+      const r = more[k].text
+      const old = results[t.i].text
+      if (r.length <= old.length || !r.startsWith(old) || ![...r.slice(old.length)].every((c) => TRAIL.has(c) || CLOSERS.has(c))) return
+      const b = best.get(t.i)
+      if (b === undefined || r.length > more[b].text.length) best.set(t.i, k)
     })
+    for (const [i, k] of best) {
+      results[i] = more[k]
+      boxes[i].quad = tries[k].quad
+    }
   }
   if (timing) {
     timing.rec += performance.now() - t
@@ -161,6 +177,36 @@ function roomAhead(boxes: { quad: [Pt, Pt, Pt, Pt] }[], i: number, valid: boolea
   return Math.max(0, ahead - g.thick * 0.1)
 }
 
+/**
+ * 框的行尾后面（最多延长 1.5 倍行高、不超过 room）有没有像标点那么大的一团墨迹。
+ * 深浅按框里的字定：比纸色和字色的中间值深的算墨迹；零星噪点不够数
+ */
+function inkAhead(img: OcrImage, q: [Pt, Pt, Pt, Pt], room: number): boolean {
+  const g = boxGeo(q)
+  const { data, width: W, height: H } = img
+  const lum = (t: number, u: number) => {
+    const x = Math.round(g.c[0] + g.a[0] * t + g.s[0] * u)
+    const y = Math.round(g.c[1] + g.a[1] * t + g.s[1] * u)
+    if (x < 0 || y < 0 || x >= W || y >= H) return 255
+    const i = (y * W + x) * 4
+    return 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+  }
+  const band = g.thick * 0.4
+  // 框里的纸色、字色
+  const inside: number[] = []
+  const step = Math.max(1, Math.sqrt((2 * g.half * 2 * band) / 4000))
+  for (let t = -g.half; t < g.half; t += step) for (let u = -band; u <= band; u += step) inside.push(lum(t, u))
+  inside.sort((a, b) => a - b)
+  const ink = inside[Math.floor(inside.length * 0.03)]
+  const bg = inside[Math.floor(inside.length * 0.85)]
+  if (bg - ink < 40) return false
+  const thr = (bg + ink) / 2
+  let dark = 0
+  const len = Math.min(room, g.thick * 1.5)
+  for (let t = g.half + 1; t < g.half + len; t++) for (let u = -band; u <= band; u++) if (lum(t, u) < thr) dark++
+  return dark >= (g.thick * 0.08) ** 2
+}
+
 /** 框的中心、长边方向 a、短边方向 s、半长、厚度 */
 function boxGeo(q: [Pt, Pt, Pt, Pt]) {
   const c: Pt = [(q[0][0] + q[2][0]) / 2, (q[0][1] + q[2][1]) / 2]
@@ -186,11 +232,61 @@ function extendEnd(q: [Pt, Pt, Pt, Pt], d: number): [Pt, Pt, Pt, Pt] {
   return horiz ? [q[0], mv(q[1]), mv(q[2]), q[3]] : [q[0], q[1], mv(q[2]), mv(q[3])]
 }
 
+type RecResult = { text: string; score: number; chars: OcrLine["chars"] }
+
+/** 识别每个框；o.vote 时再用薄一些的裁剪识别一次，合并两次识别出的标点 */
+async function recBoxes(img: OcrImage, quads: [Pt, Pt, Pt, Pt][], backend: OcrBackend, dict: string[], o: Required<OcrOptions>): Promise<RecResult[]> {
+  if (!(o.vote > 0) || !quads.length) return recOnce(img, quads, backend, dict, o)
+  const all = await recOnce(img, [...quads, ...quads.map((q) => scaleThick(q, o.vote))], backend, dict, o)
+  return quads.map((_, i) => mergePunct(all[i], all[i + quads.length]))
+}
+
+/** 文字框的短边（行高方向）以中线为准缩放 f 倍 */
+function scaleThick(q: [Pt, Pt, Pt, Pt], f: number): [Pt, Pt, Pt, Pt] {
+  const g = boxGeo(q)
+  const c = g.c
+  const dot = (p: Pt) => (p[0] - c[0]) * g.s[0] + (p[1] - c[1]) * g.s[1]
+  return q.map((p) => {
+    const d = dot(p) * (f - 1)
+    return [p[0] + g.s[0] * d, p[1] + g.s[1] * d] as Pt
+  }) as [Pt, Pt, Pt, Pt]
+}
+
+const PUNCT = new Set([..."。，、；：！？.,;:!?"])
+
+/**
+ * 两次识别只差标点（去掉标点后完全一样）时取并集：一边有、另一边没有的标点补上；
+ * 同一处两边标点不同时用 a 的。文字不一样就用 a
+ */
+export function mergePunct(a: RecResult, b: RecResult): RecResult {
+  if (a.text === b.text) return a
+  const A = a.chars
+  const B = b.chars
+  const bare = (cs: RecResult["chars"]) => cs.filter((c) => !PUNCT.has(c.ch)).map((c) => c.ch).join("")
+  if (A.length !== [...a.text].length || B.length !== [...b.text].length || bare(A) !== bare(B)) return a
+  const out: RecResult["chars"] = []
+  let i = 0
+  let j = 0
+  while (i < A.length || j < B.length) {
+    const pa = i < A.length && PUNCT.has(A[i].ch)
+    const pb = j < B.length && PUNCT.has(B[j].ch)
+    if (pa) {
+      out.push(A[i++])
+      if (pb) j++
+    } else if (pb) out.push(B[j++])
+    else {
+      out.push(A[i++])
+      j++
+    }
+  }
+  return { text: out.map((c) => c.ch).join(""), score: a.score, chars: out }
+}
+
 /** 裁剪出每个框、分批识别 */
-async function recBoxes(img: OcrImage, quads: [Pt, Pt, Pt, Pt][], backend: OcrBackend, dict: string[], o: Required<OcrOptions>) {
+async function recOnce(img: OcrImage, quads: [Pt, Pt, Pt, Pt][], backend: OcrBackend, dict: string[], o: Required<OcrOptions>): Promise<RecResult[]> {
   const crops = quads.map((q) => crop(img, q, o.recHeight))
   const order = crops.map((_, i) => i).sort((a, b) => crops[a].width / crops[a].height - crops[b].width / crops[b].height)
-  const results: { text: string; score: number; chars: OcrLine["chars"] }[] = new Array(crops.length)
+  const results: RecResult[] = new Array(crops.length)
   for (let k = 0; k < order.length; k += o.recBatch) {
     const ids = order.slice(k, k + o.recBatch)
     const maxW = Math.max(...ids.map((i) => crops[i].width))

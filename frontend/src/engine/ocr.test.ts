@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { fixZeroO, joinOcrText } from "./ocr.ts"
+import { fixZeroO, joinOcrText, mergePunct } from "./ocr.ts"
 
 const fix = (s: string) => fixZeroO({ text: s, chars: [...s].map((ch, i) => ({ ch, x0: i, x1: i + 1 })) }).text
 
@@ -26,4 +26,18 @@ test("区域识别的行拼成段落", () => {
     L("  缩进的第四段", 40, 300, 210),
   ])
   assert.equal(text, "第一段第一行，还没有写完。第一段结束。\n第二段电话010-12345678，Windows and Linux 都可以。\n行距变大的第三段\n  缩进的第四段")
+})
+
+test("mergePunct：两次识别只差标点时取并集", () => {
+  const r = (text: string) => ({ text, score: 0.9, chars: [...text].map((ch, i, a) => ({ ch, x0: i / a.length, x1: (i + 1) / a.length })) })
+  assert.equal(mergePunct(r("华东华南两个区域。"), r("华东、华南两个区域")).text, "华东、华南两个区域。")
+  assert.equal(mergePunct(r("分析、系统"), r("分析、系统")).text, "分析、系统")
+  // 同一处标点不同：用第一次的
+  assert.equal(mergePunct(r("完成，"), r("完成。")).text, "完成，")
+  // 文字不一样：用第一次的
+  assert.equal(mergePunct(r("华东华南"), r("华东、华西")).text, "华东华南")
+  const m = mergePunct(r("ab"), r("a、b"))
+  assert.equal(m.chars.length, 3)
+  const mid = m.chars.map((c) => (c.x0 + c.x1) / 2)
+  assert.ok(mid[0] < mid[1] && mid[1] < mid[2])
 })

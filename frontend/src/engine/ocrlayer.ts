@@ -334,7 +334,8 @@ export async function ocrRecognizePage(
   pix.destroy()
   // 检测按约 150 DPI 做：分辨率太高时模型反而容易漏掉行尾的标点（框选一小块时尤其明显）
   const detMaxSide = Math.round(Math.max(W, H) * Math.min(1, DET_DPI / (scale * 72)))
-  const lines = await recognize({ data, width: W, height: H }, backend, dict, { detMaxSide })
+  // 框选识别（复制、转成可编辑文字）要求标点准确，区域小，每行识别两次合并标点；整页识别只用来搜索，求快
+  const lines = await recognize({ data, width: W, height: H }, backend, dict, { detMaxSide, vote: rect ? 0.8 : 0 })
   const toPage = ([x, y]: [number, number]): [number, number] => [b[0] + x / scale, b[1] + y / scale]
   const out = lines.map((l) => ({ text: l.text, quad: l.quad.map(toPage) as PageOcrLine["quad"], chars: l.chars }))
   return rect ? out.flatMap((l) => clipLine(l, rect)) : out
@@ -606,6 +607,52 @@ export function backgroundBand(page: mupdf.PDFPage, x0: number, x1: number, near
     const jpeg = band.asJPEG(85).slice()
     band.destroy()
     return { jpeg, w: W / k, h: (r1 - r0) / k }
+  } finally {
+    pix.destroy()
+  }
+}
+
+/**
+ * 这些范围里文字的“墨量”（比纸色深多少，按面积累加，单位：磅²）和笔画平均粗细（磅）。
+ * 扫描件的字发虚、边缘扩散，但模糊不改变墨量：转成的文字墨量对上，看起来就一样粗、一样深。
+ * 笔画粗细 ≈ 2 × 深色面积 ÷ 深浅交界长度
+ */
+export function inkStats(page: mupdf.PDFPage, rects: Rect[], bg: number[], fg: number[], dpi = 200): { mass: number; thick: number } {
+  const lum = (c: number[]) => 255 * (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2])
+  const bgL = lum(bg)
+  const thr = (bgL + lum(fg)) / 2
+  const k = dpi / 72
+  const x0 = Math.min(...rects.map((r) => r[0]))
+  const y0 = Math.min(...rects.map((r) => r[1]))
+  const W = Math.max(1, Math.round((Math.max(...rects.map((r) => r[2])) - x0) * k))
+  const H = Math.max(1, Math.round((Math.max(...rects.map((r) => r[3])) - y0) * k))
+  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, W, H], false)
+  pix.clear(255)
+  const dev = new mupdf.DrawDevice(mupdf.Matrix.identity, pix)
+  page.runPageContents(dev, mupdf.Matrix.concat(mupdf.Matrix.translate(-x0, -y0), mupdf.Matrix.scale(k, k)))
+  dev.close()
+  dev.destroy()
+  try {
+    const px = pix.getPixels()
+    const st = pix.getStride()
+    const inside = new Uint8Array(W * H)
+    for (const r of rects)
+      for (let y = Math.max(0, Math.round((r[1] - y0) * k)); y < Math.min(H, Math.round((r[3] - y0) * k)); y++)
+        inside.fill(1, y * W + Math.max(0, Math.round((r[0] - x0) * k)), y * W + Math.min(W, Math.round((r[2] - x0) * k)))
+    let mass = 0
+    let area = 0
+    let edge = 0
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++) {
+        if (!inside[y * W + x]) continue
+        const v = px[y * st + x]
+        mass += Math.max(0, bgL - 12 - v)
+        const d = v < thr
+        if (d) area++
+        if (x + 1 < W && d !== px[y * st + x + 1] < thr) edge++
+        if (y + 1 < H && d !== px[(y + 1) * st + x] < thr) edge++
+      }
+    return { mass: mass / (k * k), thick: edge ? (2 * area) / edge / k : 0 }
   } finally {
     pix.destroy()
   }

@@ -1537,6 +1537,8 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
   // 删除复选框
   await boxes("复选1").click()
   await act(() => page.keyboard.press("Delete"), /已删除表单域/)
+  // 状态栏先更新，表单域的框随后才刷新
+  await page.waitForFunction(() => document.querySelectorAll('[data-page="0"] [data-testid="form-box"]').length === 4, null, { timeout: 3000 }).catch(() => {})
   check((await boxes().count()) === 4 && (await boxes("复选1").count()) === 0, "Delete 删除复选框")
   await act(() => page.keyboard.press("Control+z"), /撤销/)
   await page.waitForFunction(() => document.querySelectorAll('[data-page="0"] [data-testid="form-box"]').length === 5)

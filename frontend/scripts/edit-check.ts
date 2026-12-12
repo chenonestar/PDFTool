@@ -1256,6 +1256,26 @@ console.log("== 表单：重置、导入导出、固化")
       if (ls.find((l) => l.text.includes("环境"))?.text.endsWith("环境）。")) periods++
     }
     check(periods === frames.length, `「环境）。」的句号：${periods}/${frames.length} 个框识别出来`)
+    {
+      // 随机框每一段（框的位置差一点，小标点「、」「。」就可能漏）：段尾句号都要有，整段完全正确的占绝大多数
+      const Y = [[118, 163], [173, 240], [250, 295], [305, 349], [360, 404], [415, 482], [492, 536], [546, 590]]
+      let seed = 3
+      const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+      const U = (a: number, b: number) => a + rnd() * (b - a)
+      let exact = 0
+      let ends = 0
+      const bad: string[] = []
+      for (let k = 0; k < 16; k++) {
+        const i = k % 8
+        const fr: [number, number, number, number] = [U(30, 53), Y[i][0] - U(1, 14), U(543, 580), Y[i][1] + U(1, 14)]
+        const got = (await d.ocrPage(0, be, dict, 300, fr)).map((l) => l.text).join("")
+        const want = PARAS[i % 4]
+        if (got === want) exact++
+        else bad.push(got)
+        if (got.endsWith(want.slice(-3))) ends++
+      }
+      check(ends === 16 && exact >= 14, `随机框 16 次：段尾标点 ${ends}/16，整段完全正确 ${exact}/16` + (bad.length ? "（" + bad.join(" | ") + "）" : ""))
+    }
     // 旋转过的页面：文字层仍对得上
     d.rotatePages([1], 90)
     const rl = await d.ocrPage(1, be, dict)
@@ -1342,8 +1362,18 @@ console.log("== 表单：重置、导入导出、固化")
       const p1 = paper()
       check(Math.abs(p1[0] - paper0[0]) < 2 && p1[1] > paper0[1] * 0.7 && p1[1] < paper0[1] * 1.4, `盖住的地方有纸张底纹：亮度 ${p1[0].toFixed(1)}（原 ${paper0[0].toFixed(1)}），起伏 ${p1[1].toFixed(2)}（原 ${paper0[1].toFixed(2)}）`)
     }
+    {
+      // 笔画粗细：扫描件的字比电脑字体粗，转成的文字描一点边，墨量和原来差不多；不当作粗体
+      const sts = (cv as any).paragraphs(0).styles.filter((s: any) => s.stroke)
+      check(sts.length > 0 && sts.every((s: any) => s.stroke >= 0.002 && s.stroke < 0.016 && !s.bold), "转成的文字轻微加粗（描边 / 字号）：" + sts.map((s: any) => s.stroke).join("、"))
+    }
     const ep = await cv.editParagraph(0, cps[1].id, "根据测试报告，扫描件文字识别率约为96%。")
     check(ep.applied && flat().includes("根据测试报告，扫描件文字识别率约为96%。"), "转成的文字可以用「编辑文字」修改")
+    {
+      const p1 = (cv as any).paragraphs(0).paragraphs.find((p: any) => p.text.includes("根据测试报告"))
+      const st1 = (cv as any).paragraphs(0).styles[p1.textStyles[0]]
+      check(st1.stroke > 0 && !st1.bold, `编辑后仍是同样的粗细（描边 ${st1.stroke}）`)
+    }
     cv.undo()
     cv.undo()
     check((cv as any).paragraphs(0).paragraphs.length === 0 && count("仍有提升空间") === 2, "撤销两步：回到转换前")

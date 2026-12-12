@@ -6,8 +6,11 @@ export const STEXT_OPTIONS = "inhibit-spaces"
 
 const stripSubset = (n: string) => n.replace(/^[A-Z]{6}\+/, "")
 
+/** 描边线宽 / 字号不到它的只是轻微加粗（伪粗体一般在 3% 左右） */
+export const LIGHT_STROKE = 0.016
+
 function styleKey(s: CharStyle) {
-  return `${s.font}|${s.size.toFixed(2)}|${s.color.map((v) => v.toFixed(3)).join(",")}|${s.bold}|${s.italic}`
+  return `${s.font}|${s.size.toFixed(2)}|${s.color.map((v) => v.toFixed(3)).join(",")}|${s.bold}|${s.italic}|${s.stroke ?? 0}`
 }
 
 export interface PageText {
@@ -37,15 +40,18 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
       const name = stripSubset(font.getName())
       // OCR 的不可见文字层不当作可编辑的正文（用「转成可编辑文字」）；选取复制时要算上
       if (skipOcr && name.endsWith("PDFToolGlyphLess")) return
+      const sw = stroked.get(glyphKey(origin[0], origin[1])) ?? 0
       const style: CharStyle = {
         font: name,
         size: Math.round(size * 100) / 100,
         color: toRGB(color),
         // 伪粗体：字体没有粗体时，Word/WPS/LibreOffice 常用"填充 + 描边"模拟
-        bold: font.isBold() || /bold|black|heavy|semibold|demibold|w[6-9]/i.test(name) || stroked.has(glyphKey(origin[0], origin[1])),
+        // 描边很细的（线宽不到字号的 1.6%）只是轻微加粗，不算粗体
+        bold: font.isBold() || /bold|black|heavy|semibold|demibold|w[6-9]/i.test(name) || sw >= LIGHT_STROKE,
         italic: font.isItalic() || /italic|oblique/i.test(name),
         serif: font.isSerif(),
       }
+      if (sw > 0 && sw < LIGHT_STROKE) style.stroke = Math.round(sw * 1000) / 1000
       const k = styleKey(style)
       let si = index.get(k)
       if (si === undefined) {
@@ -81,10 +87,10 @@ const glyphKey = (x: number, y: number) => `${Math.round(x * 2)},${Math.round(y 
 /**
  * 用自定义 Device 遍历页面：
  * - 收集线条/色块范围（用于找表格框线；mupdf.js 的 stext 选项不提供这项）
- * - 收集描边文字的字形原点（用于识别伪粗体）
+ * - 收集描边文字的字形原点和线宽 / 字号（用于识别伪粗体、轻微加粗）
  */
-function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Set<string> {
-  const stroked = new Set<string>()
+function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Map<string, number> {
+  const stroked = new Map<string, number>()
   const push = (r: number[]) => {
     if (r[2] - r[0] < 1e4 && r[3] - r[1] < 1e4) out.push([r[0], r[1], r[2], r[3]])
   }
@@ -101,11 +107,14 @@ function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Set<s
     fillImageMask(_img, ctm) {
       images.push(unitRect(ctm))
     },
-    strokeText(text, _stroke, ctm) {
+    strokeText(text, stroke, ctm) {
+      // 线宽在用户空间，字号看字形矩阵的竖向缩放
+      const lw = stroke.getLineWidth() * Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]))
       text.walk({
         showGlyph(_font, trm) {
           const m = mupdf.Matrix.concat(trm, ctm)
-          stroked.add(glyphKey(m[4], m[5]))
+          const size = Math.hypot(m[2], m[3])
+          stroked.set(glyphKey(m[4], m[5]), size > 0 ? lw / size : 1)
         },
       })
     },
