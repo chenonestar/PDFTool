@@ -455,7 +455,7 @@ const methods = {
     return { bytes, pages: files.length }
   },
   close(id: number) {
-    docs.get(id)?.doc.destroy()
+    docs.get(id)?.dispose()
     docs.delete(id)
   },
 }

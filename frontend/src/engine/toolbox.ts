@@ -1,6 +1,7 @@
 // 工具箱的批量处理：合并、拆分等。输入文件在 Worker 里保持打开（加密文件只需输入一次密码），
 // 处理结果以新 PDF 的字节返回，由界面写到磁盘。
 import * as mupdf from "mupdf"
+import { trackPages } from "./doclife.ts"
 import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
 import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } from "./compress.ts"
 import type { FontResolver } from "./fonts.ts"
@@ -65,7 +66,7 @@ function info(fid: number): ToolFileInfo {
 export function openFile(bytes: Uint8Array): ToolFileInfo {
   let d: mupdf.PDFDocument
   try {
-    d = new mupdf.PDFDocument(bytes)
+    d = trackPages(new mupdf.PDFDocument(bytes))
   } catch {
     throw new Error("无法读取，不是有效的 PDF 文件")
   }
@@ -222,7 +223,7 @@ export async function stamp(
   const shaper = kind === "hf" ? await prepareHeaderFooter(spec as HeaderFooterSpec, fonts) : null
   const encrypted = !f.doc.getTrailer().get("Encrypt").isNull()
   const buf = f.doc.saveToBuffer("encrypt=none")
-  const copy = new mupdf.PDFDocument(buf)
+  const copy = trackPages(new mupdf.PDFDocument(buf))
   try {
     if (assets) stampWatermark(copy, list, spec as WatermarkSpec, assets)
     else stampHeaderFooter(copy, list, spec as HeaderFooterSpec, shaper!)
@@ -237,7 +238,7 @@ export async function stamp(
 /** 复制一份可以修改的文档（保留原来的加密，用输入过的密码打开） */
 function workingCopy(f: ToolFile): mupdf.PDFDocument {
   const buf = f.doc.saveToBuffer("")
-  const copy = new mupdf.PDFDocument(buf)
+  const copy = trackPages(new mupdf.PDFDocument(buf))
   buf.destroy()
   if (copy.needsPassword()) copy.authenticatePassword(f.password)
   return copy
@@ -296,7 +297,7 @@ export function protect(fid: number, o: ProtectOptions): { bytes: Uint8Array } {
   const parts = [`encrypt=${o.method}`, `permissions=${permissionBits(o)}`]
   if (o.userPassword) parts.push(`user-password=${optValue(o.userPassword)}`)
   if (o.ownerPassword) parts.push(`owner-password=${optValue(o.ownerPassword)}`)
-  return { bytes: f.doc.saveToBuffer(`${SAVE},${parts.join(",")}`).asUint8Array().slice() }
+  return { bytes: saveCopy(f, `${SAVE},${parts.join(",")}`) }
 }
 
 /** 移除密码和权限限制 */
@@ -304,7 +305,20 @@ export function unprotect(fid: number): { bytes: Uint8Array } {
   const f = entry(fid)
   if (f.locked) throw new Error("需要密码")
   if (!info(fid).owner) throw new Error("需要权限密码")
-  return { bytes: f.doc.saveToBuffer(`${SAVE},encrypt=none`).asUint8Array().slice() }
+  return { bytes: saveCopy(f, `${SAVE},encrypt=none`) }
+}
+
+/**
+ * 在副本上按 opts 保存。直接用加密 / 垃圾回收选项保存打开着的文档会改动它本身
+ * （之后再读这个文件会解密出乱码），所以工具箱里的文件只用来读，保存都走副本
+ */
+function saveCopy(f: ToolFile, opts: string): Uint8Array {
+  const copy = workingCopy(f)
+  try {
+    return copy.saveToBuffer(opts).asUint8Array().slice()
+  } finally {
+    copy.destroy()
+  }
 }
 
 // ---- 批量 OCR：界面逐页调用（显示进度、可停止），全部识别完再一次写成新文件 ----

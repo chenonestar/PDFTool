@@ -10,7 +10,7 @@ const stripSubset = (n: string) => n.replace(/^[A-Z]{6}\+/, "")
 export const LIGHT_STROKE = 0.016
 
 function styleKey(s: CharStyle) {
-  return `${s.font}|${s.size.toFixed(2)}|${s.color.map((v) => v.toFixed(3)).join(",")}|${s.bold}|${s.italic}|${s.stroke ?? 0}`
+  return `${s.font}|${s.size.toFixed(2)}|${s.color.map((v) => v.toFixed(3)).join(",")}|${s.bold}|${s.italic}|${s.stroke ?? 0}|${s.hscale ?? 1}`
 }
 
 export interface PageText {
@@ -23,7 +23,8 @@ export interface PageText {
 export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
   const vectors: Rect4[] = []
   const images: Rect4[] = []
-  const stroked = collectGraphics(page, vectors, images)
+  const hscales = new Map<string, number>()
+  const stroked = collectGraphics(page, vectors, images, hscales)
   const st = page.toStructuredText(STEXT_OPTIONS)
   const styles: CharStyle[] = []
   const index = new Map<string, number>()
@@ -52,6 +53,12 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
         serif: font.isSerif(),
       }
       if (sw > 0 && sw < LIGHT_STROKE) style.stroke = Math.round(sw * 1000) / 1000
+      // 横向缩放：mupdf 给的字号是横竖两个方向的几何平均，换成实际的字高
+      const hs = hscales.get(glyphKey(origin[0], origin[1]))
+      if (hs && Math.abs(hs - 1) > 0.03) {
+        style.hscale = Math.round(hs * 100) / 100
+        style.size = Math.round((size / Math.sqrt(hs)) * 100) / 100
+      }
       const k = styleKey(style)
       let si = index.get(k)
       if (si === undefined) {
@@ -89,7 +96,7 @@ const glyphKey = (x: number, y: number) => `${Math.round(x * 2)},${Math.round(y 
  * - 收集线条/色块范围（用于找表格框线；mupdf.js 的 stext 选项不提供这项）
  * - 收集描边文字的字形原点和线宽 / 字号（用于识别伪粗体、轻微加粗）
  */
-function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Map<string, number> {
+function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[], hscales: Map<string, number>): Map<string, number> {
   const stroked = new Map<string, number>()
   const push = (r: number[]) => {
     if (r[2] - r[0] < 1e4 && r[3] - r[1] < 1e4) out.push([r[0], r[1], r[2], r[3]])
@@ -107,6 +114,16 @@ function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Map<s
     fillImageMask(_img, ctm) {
       images.push(unitRect(ctm))
     },
+    fillText(text, ctm) {
+      // 横向缩放：字形矩阵横向、竖向的比例
+      text.walk({
+        showGlyph(_font, trm) {
+          const m = mupdf.Matrix.concat(trm, ctm)
+          const v = Math.hypot(m[2], m[3])
+          if (v > 0) hscales.set(glyphKey(m[4], m[5]), Math.hypot(m[0], m[1]) / v)
+        },
+      })
+    },
     strokeText(text, stroke, ctm) {
       // 线宽在用户空间，字号看字形矩阵的竖向缩放
       const lw = stroke.getLineWidth() * Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]))
@@ -114,6 +131,7 @@ function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Map<s
         showGlyph(_font, trm) {
           const m = mupdf.Matrix.concat(trm, ctm)
           const size = Math.hypot(m[2], m[3])
+          if (size > 0 && !hscales.has(glyphKey(m[4], m[5]))) hscales.set(glyphKey(m[4], m[5]), Math.hypot(m[0], m[1]) / size)
           stroked.set(glyphKey(m[4], m[5]), size > 0 ? lw / size : 1)
         },
       })
@@ -253,6 +271,10 @@ function continues(g: PLine[], line: PLine): boolean {
   if (prev.bbox[2] < right - size * 1.5) return false
   // 下一行必须从上一行范围内开始（排除相邻栏）
   if (line.bbox[0] > prev.bbox[2] - size) return false
+  // 字距差得多的不是一段（联合发文的红头：每行一个单位名称，字数不同、各自撑满同样的宽度）
+  const pa = cjkPitch(prev)
+  const pb = cjkPitch(line)
+  if (pa && pb && Math.abs(pa - pb) > Math.min(pa, pb) * 0.08) return false
   // 项目符号、编号开头的行是新的一条
   // （上一行以"DB31/"这样的编号、英文断开时，下一行开头的"933、"是接着上一行的，不是编号）
   const text = line.chars.map((c) => c.c).join("")
@@ -261,6 +283,20 @@ function continues(g: PLine[], line: PLine): boolean {
     if (!(/^\s*\d/.test(text) && /[/\-–_A-Za-z0-9(（]/.test(end))) return false
   }
   return true
+}
+
+/** 一行里相邻两个汉字的间距（中位数）；汉字太少时为 0 */
+function cjkPitch(l: PLine): number {
+  const d: number[] = []
+  const cs = l.chars.filter((c) => !/\s/.test(c.c)) // "上 海 市"这样中间夹空格的也算
+  for (let i = 0; i + 1 < cs.length; i++) {
+    const a = cs[i]
+    const b = cs[i + 1]
+    if (/[\u3400-\u9fff]/.test(a.c) && /[\u3400-\u9fff]/.test(b.c)) d.push(b.ox - a.ox)
+  }
+  if (d.length < 4) return 0
+  d.sort((x, y) => x - y)
+  return d[d.length >> 1]
 }
 
 /** 列表项开头：项目符号，或"1." "2、" "(3)" "（四）" "五、" "第三条"这样的编号（"2.5 亿"这种不算） */
