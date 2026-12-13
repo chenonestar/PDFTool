@@ -14,6 +14,7 @@
     type OfficeEngine,
     type OfficeKind,
     openWithDefault,
+    wordConvert,
     pickFolder,
     pickImages,
     pickPDFs,
@@ -42,7 +43,7 @@
   }
   let { engine, askPassword, onopen, onclose, openFiles, fonts }: Props = $props()
 
-  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt" | "ocr" | "toimage" | "totext" | "img2pdf" | "office"
+  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt" | "ocr" | "toimage" | "totext" | "toword" | "img2pdf" | "office"
   interface Row {
     key: number
     path: string // 拖入但拿不到路径时为空
@@ -67,6 +68,7 @@
     { id: "ocr", name: "文字识别（OCR）", hint: "扫描件生成可以搜索、复制的 PDF", ready: true },
     { id: "toimage", name: "PDF 转图片", hint: "每页存成 PNG 或 JPG", ready: true, group: "格式转换" },
     { id: "totext", name: "PDF 转文字", hint: "按阅读顺序导出 TXT", ready: true },
+    { id: "toword", name: "PDF 转 Word", hint: "生成可以编辑的 .docx 文档", ready: true },
     { id: "img2pdf", name: "图片转 PDF", hint: "多张图片合成一个 PDF", ready: true },
     { id: "office", name: "Office 转 PDF", hint: "Word、Excel、PPT 转成 PDF", ready: true },
   ]
@@ -820,7 +822,7 @@
     }
   }
   $effect(() => {
-    if (tool === "office" && !offInfo && !offLoading) detectOffice()
+    if ((tool === "office" || tool === "toword") && !offInfo && !offLoading) detectOffice()
   })
   /** 这类文件会用哪个程序转换（null = 没有能转的） */
   function engineFor(kind: OfficeKind): OfficeEngine | null {
@@ -988,6 +990,65 @@
     }
   }
 
+  // ---------- PDF 转 Word ----------
+  let wordEngine: "builtin" | "msword" = $state("builtin")
+  /** 电脑上的 Microsoft Word 能不能打开 PDF（2013 及以上；WPS、LibreOffice 不行） */
+  const msWord = $derived(offInfo?.engines.find((e) => e.pdf2word) ?? null)
+
+  async function runToWord() {
+    error = ""
+    results = []
+    const todo = rows.map((r) => ({ r, pages: convPages(r) }))
+    const bad = todo.find((x) => typeof x.pages === "string")
+    if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    const useWord = wordEngine === "msword" && !!msWord
+    busy = true
+    const t0 = performance.now()
+    let scanned = 0
+    try {
+      for (const [k, { r, pages }] of todo.entries()) {
+        const list = pages as number[]
+        const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
+        const dst = joinPath(splitDir || dirName(r.path), `${stem(r.name)}.docx`)
+        if (useWord) {
+          progress = head + `正在用 Microsoft Word 转换（${list.length} 页，可能要等一会儿）…`
+          const path = await wordConvert(await engine.tbExtract(r.fid, list), dst)
+          results.push({ path, pages: list.length, note: "用 Microsoft Word 转换", kind: "file" })
+          continue
+        }
+        const job = await engine.tbWordBegin(r.fid, stem(r.name))
+        try {
+          for (const [j, p] of list.entries()) {
+            progress = head + `第 ${j + 1} / ${list.length} 页…`
+            await engine.tbWordPage(job, p)
+          }
+        } catch (e) {
+          await engine.tbWordAbort(job)
+          throw e
+        }
+        progress = head + "正在生成 Word 文件…"
+        const out = await engine.tbWordFinish(job)
+        const path = await writeNewFile(dst, out.bytes)
+        scanned += out.scanned
+        const parts = out.paragraphs ? [`${out.paragraphs} 段文字`] : []
+        if (out.tables) parts.push(`${out.tables} 个表格`)
+        if (out.images) parts.push(`${out.images} 张图片`)
+        if (out.scanned) parts.push(`${out.scanned} 页是扫描件（整页是图片）`)
+        results.push({ path, pages: list.length, note: parts.join("、"), kind: "file" })
+      }
+      progress =
+        `完成：生成 ${results.length} 个 Word 文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` +
+        (scanned ? `（有 ${scanned} 页是扫描件，文字不能编辑；先做「文字识别（OCR）」再转，就能得到文字）` : "")
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
   const HEAD: Record<ToolId, [string, string]> = {
     merge: ["合并 PDF", "按列表顺序把文件合成一个新文件。拖动或用 ↑↓ 调整顺序。"],
     split: ["拆分 PDF", "列表里的每个文件都按下面的方式拆分，每份生成一个新文件。原文件不会改动。"],
@@ -998,6 +1059,7 @@
     ocr: ["文字识别（OCR）", "识别扫描件里的文字，给每个文件生成一个可以搜索、复制的新文件，页面看起来不变。原文件不会改动。"],
     toimage: ["PDF 转图片", "把列表里每个文件的页面存成图片，包括批注和表单的内容。"],
     totext: ["PDF 转文字", "按阅读顺序（多栏先左后右）导出文字，存成 TXT。扫描件要先做文字识别。"],
+    toword: ["PDF 转 Word", "把 PDF 转成可以编辑的 Word 文档（.docx），尽量保留字体、字号、颜色、段落、表格、图片、印章和页面大小。每个文件生成一个，原文件不会改动。"],
     img2pdf: ["图片转 PDF", "把多张图片按顺序合成一个 PDF，每张图片一页。拖动缩略图调整顺序。"],
     office: ["Office 转 PDF", "调用电脑上装的 Microsoft Office、WPS 或 LibreOffice，把 Word、Excel、PowerPoint 文件转成 PDF，每个文件生成一个。原文件不会改动。"],
   }
@@ -1011,6 +1073,7 @@
     ocr: "开始识别",
     toimage: "转成图片",
     totext: "导出文字",
+    toword: "转成 Word",
     img2pdf: "生成 PDF",
     office: "开始转换",
   }
@@ -1024,6 +1087,7 @@
     ocr: () => runOcr(),
     toimage: () => runToImage(),
     totext: () => runToText(),
+    toword: () => runToWord(),
     img2pdf: () => runImagesPdf(),
     office: () => runOffice(),
   }
@@ -1333,7 +1397,7 @@
           {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
         </div>
         <p class="muted small">文件名为「原文件名_{encMode === "protect" ? "加密" : "解密"}.pdf」；已有同名文件时自动加编号，不会覆盖。</p>
-      {:else if tool === "toimage" || tool === "totext"}
+      {:else if tool === "toimage" || tool === "totext" || tool === "toword"}
         <div class="line">
           <span class="lab">页面</span>
           <label><input type="radio" bind:group={convScope} value="all" disabled={busy} /> 全部页面</label>
@@ -1367,7 +1431,7 @@
           </div>
           <label class="ck"><input type="checkbox" bind:checked={ownFolder} disabled={busy} data-testid="tb-own-folder" /> 每个文件的图片放进一个新文件夹（「原文件名_图片」）</label>
           <p class="muted small">图片名为「{ownFolder ? "" : "原文件名_"}第001页.{imgFormat}」这样的格式；已有同名文件时自动加编号，不会覆盖。</p>
-        {:else}
+        {:else if tool === "totext"}
           <div class="line">
             <span class="lab">换行</span>
             <label title="一段文字合成一行，复制到 Word 里不会断成很多行"><input type="radio" bind:group={keepLines} value={false} disabled={busy} data-testid="tb-txt-join" /> 段内合并成一行（推荐）</label>
@@ -1380,6 +1444,19 @@
           </div>
           {#if !txtPerPage}<label class="ck"><input type="checkbox" bind:checked={txtMarks} disabled={busy} data-testid="tb-txt-marks" /> 每页前面加一行「—— 第 N 页 ——」</label>{/if}
           <p class="muted small">TXT 用 UTF-8 编码（带 BOM），记事本、Word 都能直接打开。表格同一行的单元格用 Tab 隔开，粘贴到 Excel 里会自动分列；图片里的字导不出来。</p>
+        {:else}
+          <div class="line">
+            <span class="lab">转换方式</span>
+            <label><input type="radio" bind:group={wordEngine} value="builtin" disabled={busy} data-testid="tb-word-builtin" /> 内置（快，不需要装 Office）</label>
+            <label title={msWord ? "" : "没有检测到 Microsoft Word 2013 或更新的版本"}
+              ><input type="radio" bind:group={wordEngine} value="msword" disabled={busy || !msWord} data-testid="tb-word-ms" /> Microsoft Word（复杂版面更准，较慢）</label
+            >
+          </div>
+          {#if offInfo && !msWord}<p class="muted small" data-testid="tb-word-nomsword">没有检测到 Microsoft Word（需要 2013 或更新的版本；WPS 不能用来转换 PDF），用内置方式转换。</p>{/if}
+          <p class="muted small">
+            文字可以直接修改；双栏排版保留成 Word 的分栏，表格转成 Word 表格，图片、印章、批注按原来的位置浮在页面上，线条和边框衬在文字下面。扫描件没有文字，整页按图片放进去，先做「文字识别（OCR）」再转就能得到文字。
+          </p>
+          <p class="muted small">文件名为「原文件名.docx」；已有同名文件时自动加编号，不会覆盖。</p>
         {/if}
         <div class="line">
           <span class="lab">保存到</span>

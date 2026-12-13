@@ -352,7 +352,7 @@
   <tr><th>功能</th><th>说明</th><th>优先级</th></tr>
   <tr><td>PDF → 图片</td><td>PNG / JPG，可选 DPI 和页面范围</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>PDF → 纯文本</td><td>按页导出 TXT</td><td><span class="tag p1">P1</span></td></tr>
-  <tr><td>PDF → Word</td><td>尽力还原排版，先试 MuPDF 自带的 docx 输出；不保证复杂版式。注意：C 版 MuPDF 的 docx 输出依赖内置的 extract 库，需先确认 mupdf.js 的 WASM 构建是否包含该功能，不包含时再评估其他方案。<b>阶段 0 已确认 mupdf.js 不包含 docx 输出</b>，延后到阶段 7 另找方案</td><td><span class="tag p2">P2</span></td></tr>
+  <tr><td>PDF → Word</td><td>尽力还原排版，先试 MuPDF 自带的 docx 输出；不保证复杂版式。注意：C 版 MuPDF 的 docx 输出依赖内置的 extract 库，需先确认 mupdf.js 的 WASM 构建是否包含该功能，不包含时再评估其他方案。<b>阶段 0 已确认 mupdf.js 不包含 docx 输出</b>，延后到阶段 7 另找方案。<br><b>阶段 7 的做法</b>：① 内置转换（默认）：前端自己生成 docx——复用段落编辑的段落识别，按阅读顺序输出段落（字体、字号、颜色、粗体、对齐、缩进、行距、段间距），双栏用 Word 分栏，表格转成 Word 表格，同一行左右并排的文字用制表位，图片、印章、批注、签章按原位置浮在页面上，线条和边框画成透明图衬在文字下面，每页一节（页面大小、方向不同也行），扫描件整页放图片；② 本机装了 Microsoft Word 2013 及以上时可选用 Word 打开 PDF 再另存为 docx（复杂版面更准）。WPS、LibreOffice 不能把 PDF 转成可编辑的 Word</td><td><span class="tag p2">P2</span></td></tr>
   <tr><td>图片 → PDF</td><td>多张图片合成 PDF，可排序，可选页面尺寸和边距</td><td><span class="tag p0">P0</span></td></tr>
   <tr><td>Office → PDF</td><td>Word、Excel、PPT 文件转 PDF，调用本机 Office 或 WPS；本机没装时给出提示</td><td><span class="tag p1">P1</span></td></tr>
 </table>
@@ -470,7 +470,7 @@
   <div class="body">
     <h4>格式转换</h4>
     <p>4.7 节全部功能。</p>
-    <p>进度：分 3 步：① PDF 转图片（PNG / JPG，72–600 DPI，全部或指定页码，包括批注和表单内容；每个文件的图片放进「原文件名_图片」文件夹）、PDF 转文字（按阅读顺序，多栏先左后右，段内合成一行或保留换行，表格同一行的单元格用 Tab 隔开；合成一个 TXT 或每页一个；UTF-8 带 BOM，Windows 换行；扫描件提示先做 OCR）、图片转 PDF（JPG、PNG、BMP、GIF、TIFF、WebP，可拖动排序、按文件名排序；A4 等纸张或和图片一样大，方向跟图片、页边距、小图片是否放大；按照片的 EXIF 方向摆正；JPG 原样放入不重新压缩）——已完成；② Office 转 PDF（Word、Excel、PowerPoint 及 WPS 格式；调用本机 Microsoft Office 或 WPS（COM 自动化，后台运行不开窗口、禁止宏、有密码的文件直接报错不卡住），也支持 LibreOffice；自动按 Office → WPS → LibreOffice 顺序选择，失败时换下一个；都没装时提示安装）——已完成；③ PDF 转 Word。另外加了右键菜单（输入框里剪切 / 复制 / 粘贴 / 全选，页面上选中文字后复制）。</p>
+    <p>进度：分 3 步：① PDF 转图片（PNG / JPG，72–600 DPI，全部或指定页码，包括批注和表单内容；每个文件的图片放进「原文件名_图片」文件夹）、PDF 转文字（按阅读顺序，多栏先左后右，段内合成一行或保留换行，表格同一行的单元格用 Tab 隔开；合成一个 TXT 或每页一个；UTF-8 带 BOM，Windows 换行；扫描件提示先做 OCR）、图片转 PDF（JPG、PNG、BMP、GIF、TIFF、WebP，可拖动排序、按文件名排序；A4 等纸张或和图片一样大，方向跟图片、页边距、小图片是否放大；按照片的 EXIF 方向摆正；JPG 原样放入不重新压缩）——已完成；② Office 转 PDF（Word、Excel、PowerPoint 及 WPS 格式；调用本机 Microsoft Office 或 WPS（COM 自动化，后台运行不开窗口、禁止宏、有密码的文件直接报错不卡住），也支持 LibreOffice；自动按 Office → WPS → LibreOffice 顺序选择，失败时换下一个；都没装时提示安装）——已完成；③ PDF 转 Word（工具箱「PDF 转 Word」，全部或指定页码，生成「原文件名.docx」；内置转换不需要 Office，装了 Microsoft Word 2013 及以上时也可以用 Word 转换，做法见 4.7 节）——已完成。另外加了右键菜单（输入框里剪切 / 复制 / 粘贴 / 全选，页面上选中文字后复制）。</p>
   </div>
 </div>
 
@@ -582,6 +582,7 @@
       <li>阶段 6 实测通过</li>
       <li>阶段 7 第 1 步：PDF 转图片、PDF 转文字、图片转 PDF（7 节）</li>
       <li>阶段 7 第 2 步：Office 转 PDF；右键菜单（7 节）</li>
+      <li>阶段 7 第 3 步：PDF 转 Word（4.7 节、7 节）</li>
     </ul>
   </td></tr>
 </table>

@@ -428,6 +428,21 @@ const methods = {
   tbText(fid: number, pages: number[], keepLines: boolean, perPage: boolean, marks: boolean) {
     return toolbox.toText(fid, pages, keepLines, perPage, marks)
   },
+  tbWordBegin(fid: number, title: string) {
+    return toolbox.wordBegin(fid, title)
+  },
+  tbWordPage(job: number, page: number) {
+    toolbox.wordPage(job, page)
+  },
+  tbWordFinish(job: number) {
+    return toolbox.wordFinish(job)
+  },
+  tbWordAbort(job: number) {
+    toolbox.wordAbort(job)
+  },
+  tbExtract(fid: number, pages: number[]) {
+    return toolbox.extractPages(fid, pages)
+  },
   imageThumb(bytes: ArrayBuffer) {
     const t = imageThumb(new Uint8Array(bytes))
     return { bytes: t.png, width: t.width, height: t.height }

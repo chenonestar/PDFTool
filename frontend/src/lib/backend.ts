@@ -218,6 +218,8 @@ export interface OfficeEngine {
   name: string
   kinds: OfficeKind[]
   paths: Partial<Record<OfficeKind, string>>
+  /** 能把 PDF 转成 Word（Microsoft Word 2013 及以上） */
+  pdf2word?: boolean
 }
 /** 电脑上可以用来转换 Office 文件的程序（Microsoft Office、WPS、LibreOffice），以及支持的扩展名 */
 export async function officeEngines(): Promise<{ engines: OfficeEngine[]; exts: string[] }> {
@@ -231,6 +233,13 @@ export async function officeConvert(src: string, dir: string, engine: string): P
   const r = await fetch("/api/office/convert?" + q, { method: "POST" })
   if (!r.ok) throw new Error((await r.text()).trim())
   return r.json()
+}
+
+/** 用 Microsoft Word 把 PDF（内容）转成 Word 文档，保存为 dst（同名时自动编号），返回实际的文件名 */
+export async function wordConvert(pdf: Uint8Array, dst: string): Promise<string> {
+  const r = await fetch("/api/office/pdf2word?" + new URLSearchParams({ dst }), { method: "POST", body: pdf as BodyInit })
+  if (!r.ok) throw new Error((await r.text()).trim())
+  return (await r.json()).path
 }
 
 /** 用系统默认的程序打开文件或文件夹 */

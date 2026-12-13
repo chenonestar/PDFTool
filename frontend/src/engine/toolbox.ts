@@ -7,6 +7,7 @@ import type { FontResolver } from "./fonts.ts"
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, ocrPageState, ocrRecognizePage, type PageOcrLine } from "./ocrlayer.ts"
 import { pageImage, pageText, textFile } from "./convert.ts"
+import { DocxBuilder, type DocxReport } from "./docx.ts"
 import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 
 // locked：加密文件还没输入正确的密码（mupdf 的 needsPassword() 在认证后仍为 true，要自己记）
@@ -367,4 +368,44 @@ export function toText(fid: number, pages: number[], keepLines: boolean, perPage
     ? texts.map((t, k) => ({ label: `第${pages[k] + 1}页`, pages: 1, bytes: textFile(t + "\n") }))
     : [{ label: "", pages: pages.length, bytes: textFile(texts.map((t, k) => (marks ? `—— 第 ${pages[k] + 1} 页 ——\n` : "") + t).join("\n\n") + "\n") }]
   return { parts, empty, chars }
+}
+
+// PDF 转 Word：一页一页地加（界面可以显示进度），最后生成 docx
+const wordJobs = new Map<number, DocxBuilder>()
+let nextWordJob = 1
+
+export function wordBegin(fid: number, title: string): number {
+  const job = nextWordJob++
+  wordJobs.set(job, new DocxBuilder(file(fid), title))
+  return job
+}
+
+export function wordPage(job: number, page: number) {
+  const b = wordJobs.get(job)
+  if (!b) throw new Error("转换已取消")
+  b.addPage(page)
+}
+
+export async function wordFinish(job: number): Promise<DocxReport> {
+  const b = wordJobs.get(job)
+  wordJobs.delete(job)
+  if (!b) throw new Error("转换已取消")
+  return b.finish()
+}
+
+export function wordAbort(job: number) {
+  wordJobs.delete(job)
+}
+
+/** 取出几页存成新 PDF（没有密码；交给 Microsoft Word 转换用） */
+export function extractPages(fid: number, pages: number[]): Uint8Array {
+  const src = file(fid)
+  const out = new mupdf.PDFDocument()
+  try {
+    const outline = pagesWithOutline(out, src, pages, 0)
+    if (outline.length) writeOutline(out, outline)
+    return out.saveToBuffer(SAVE).asUint8Array().slice()
+  } finally {
+    out.destroy()
+  }
 }

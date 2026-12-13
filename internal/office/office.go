@@ -49,6 +49,8 @@ type Engine struct {
 	Kinds []Kind `json:"kinds"`
 	// 各类别对应的程序路径（显示用）
 	Paths map[Kind]string `json:"paths"`
+	// 能把 PDF 转成 Word（Microsoft Word 2013 及以上能打开 PDF；WPS、LibreOffice 不行）
+	PDFToWord bool `json:"pdf2word"`
 
 	progs   map[Kind]string // COM 的 ProgID
 	soffice string          // LibreOffice 的 soffice 路径
@@ -142,6 +144,25 @@ func (c *Converter) Convert(src, dst, prefer string) (string, error) {
 		}
 	}
 	return "", errors.New(strings.Join(errs, "；"))
+}
+
+// PDFToWord 用 Microsoft Word 把 PDF 转成 Word 文档（docx），写到 dst（已存在时覆盖）
+func (c *Converter) PDFToWord(src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Errorf("找不到文件：%s", src)
+	}
+	for _, e := range detectCOM() {
+		if e.PDFToWord {
+			if err := pdfToWordCOM(e, src, dst); err != nil {
+				return err
+			}
+			if st, err := os.Stat(dst); err != nil || st.Size() == 0 {
+				return errors.New("Word 没有生成文件")
+			}
+			return nil
+		}
+	}
+	return errors.New("没有找到 Microsoft Word（需要 Word 2013 或更新的版本）")
 }
 
 // ErrPassword 文件有打开密码

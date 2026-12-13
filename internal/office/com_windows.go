@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -100,6 +101,9 @@ func detectCOM() []Engine {
 				add(&wps, k, msProgs[k], exe)
 			} else {
 				add(&ms, k, msProgs[k], exe)
+				if k == Word {
+					ms.PDFToWord = true // 版本在转换时检查（2013 以前的打不开 PDF）
+				}
 			}
 		}
 	}
@@ -152,12 +156,16 @@ const idleQuit = time.Minute
 // 一个文件最多等多久：超时多半是 Office 弹出了对话框（例如修复文件、宏提示）
 const jobTimeout = 3 * time.Minute
 
+// PDF 转 Word 慢得多（Word 要重新排版），多等一会儿
+const pdfJobTimeout = 10 * time.Minute
+
 type comJob struct {
 	prog string
 	exe  string // 程序文件名（例如 WINWORD.EXE），用来找到我们启动的进程
 	kind Kind
 	src  string
 	dst  string
+	pdf  bool // PDF 转 Word（否则是 Office 文件转 PDF）
 	done chan error
 }
 
@@ -184,13 +192,25 @@ func getWorker() *comWorker {
 }
 
 func convertCOM(e Engine, kind Kind, src, dst string) error {
+	return runJob(e, kind, src, dst, false)
+}
+
+func pdfToWordCOM(e Engine, src, dst string) error {
+	return runJob(e, Word, src, dst, true)
+}
+
+func runJob(e Engine, kind Kind, src, dst string, pdf bool) error {
 	prog := e.progs[kind]
 	if prog == "" {
 		return fmt.Errorf("%s 不能转换这类文件", e.Name)
 	}
 	w := getWorker()
-	j := comJob{prog: prog, exe: filepath.Base(e.Paths[kind]), kind: kind, src: src, dst: dst, done: make(chan error, 1)}
-	timer := time.NewTimer(jobTimeout)
+	j := comJob{prog: prog, exe: filepath.Base(e.Paths[kind]), kind: kind, src: src, dst: dst, pdf: pdf, done: make(chan error, 1)}
+	limit := jobTimeout
+	if pdf {
+		limit = pdfJobTimeout
+	}
+	timer := time.NewTimer(limit)
 	defer timer.Stop()
 	select {
 	case w.jobs <- j:
@@ -213,7 +233,7 @@ func convertCOM(e Engine, kind Kind, src, dst string) error {
 		for _, pid := range pids {
 			killProcess(pid)
 		}
-		return fmt.Errorf("转换超时（%d 分钟），已结束卡住的 %s。文件可能已损坏，或者需要在 %s 里手动处理（例如修复文件、启用编辑）", int(jobTimeout.Minutes()), e.Name, e.Name)
+		return fmt.Errorf("转换超时（%d 分钟），已结束卡住的 %s。文件可能已损坏，或者需要在 %s 里手动处理（例如修复文件、启用编辑）", int(limit.Minutes()), e.Name, e.Name)
 	}
 }
 
@@ -359,12 +379,14 @@ func (w *comWorker) run(apps map[string]*comApp, j comJob) (err error) {
 		w.pids = nil
 		w.mu.Unlock()
 	}()
-	switch j.kind {
-	case Word:
+	switch {
+	case j.pdf:
+		err = a.pdfToWord(j.src, j.dst)
+	case j.kind == Word:
 		err = a.word(j.src, j.dst)
-	case Excel:
+	case j.kind == Excel:
 		err = a.excel(j.src, j.dst)
-	case PPT:
+	case j.kind == PPT:
 		err = a.ppt(j.src, j.dst)
 	}
 	if !a.own {
@@ -468,6 +490,50 @@ func (a *comApp) word(src, dst string) error {
 			func() error { _, e := oleutil.CallMethod(doc, "ExportPdf", dst); return e }, // 旧版 WPS
 			func() error { _, e := oleutil.CallMethod(doc, "SaveAs2", dst, int32(17)); return e },
 			func() error { _, e := oleutil.CallMethod(doc, "SaveAs", dst, int32(17)); return e },
+		)
+	}
+	return friendly(err)
+}
+
+// pdfToWord 用 Word 打开 PDF（Word 2013 起支持，会重新排版成可编辑的文档），另存为 docx
+func (a *comApp) pdfToWord(src, dst string) error {
+	if v, err := oleutil.GetProperty(a.disp, "Version"); err == nil {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v.ToString()), 64); err == nil && f < 15 {
+			return errors.New("这个版本的 Word 不能打开 PDF（需要 Word 2013 或更新的版本）")
+		}
+	}
+	// 打开 PDF 时 Word 会提示"将把 PDF 转换成可编辑的 Word 文档"：临时关掉提示，用户自己开着的 Word 用完恢复
+	if !a.own {
+		if old, err := oleutil.GetProperty(a.disp, "DisplayAlerts"); err == nil {
+			defer func() { _, _ = oleutil.PutProperty(a.disp, "DisplayAlerts", old.Value()) }()
+		}
+	}
+	_, _ = oleutil.PutProperty(a.disp, "DisplayAlerts", int32(0))
+	docs, err := a.collection("Documents")
+	if err != nil {
+		return err
+	}
+	defer docs.Release()
+	v, err := callNamed(docs, "Open", "FileName", src, "ConfirmConversions", false, "ReadOnly", true, "AddToRecentFiles", false, "Visible", false)
+	if err != nil {
+		v, err = oleutil.CallMethod(docs, "Open", src, false, true, false)
+	}
+	if err != nil {
+		return friendly(err)
+	}
+	doc := v.ToIDispatch()
+	defer doc.Release()
+	defer func() {
+		if _, err := callNamed(doc, "Close", "SaveChanges", int32(0)); err != nil {
+			_, _ = oleutil.CallMethod(doc, "Close", false)
+		}
+	}()
+	// 16 = wdFormatDocumentDefault（docx）
+	_, err = callNamed(doc, "SaveAs2", "FileName", dst, "FileFormat", int32(16), "AddToRecentFiles", false)
+	if err != nil {
+		err = tryEach(
+			func() error { _, e := oleutil.CallMethod(doc, "SaveAs2", dst, int32(16)); return e },
+			func() error { _, e := oleutil.CallMethod(doc, "SaveAs", dst, int32(16)); return e },
 		)
 	}
 	return friendly(err)

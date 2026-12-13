@@ -15,6 +15,10 @@ func convertCOM(Engine, Kind, string, string) error {
 	return errors.New("只有 Windows 能调用 Office / WPS")
 }
 
+func pdfToWordCOM(Engine, string, string) error {
+	return errors.New("只有 Windows 上能调用 Microsoft Word")
+}
+
 func shutdownCOM() {}
 
 func findSoffice() string {

@@ -1525,5 +1525,117 @@ console.log("== 表单：重置、导入导出、固化")
   }
 }
 
+{
+  console.log("== PDF 转 Word")
+  const { pdfToDocx } = await import("../src/engine/docx.ts")
+  const zlib = await import("node:zlib")
+  const os = await import("node:os")
+  const { spawnSync } = await import("node:child_process")
+  // 读 zip：中央目录里的每个文件（自己生成的，只有存储和 deflate 两种）
+  const unzip = (b: Uint8Array) => {
+    const buf = Buffer.from(b)
+    const end = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
+    const n = buf.readUInt16LE(end + 10)
+    let at = buf.readUInt32LE(end + 16)
+    const out = new Map<string, Buffer>()
+    for (let i = 0; i < n; i++) {
+      const method = buf.readUInt16LE(at + 10)
+      const size = buf.readUInt32LE(at + 20)
+      const nameLen = buf.readUInt16LE(at + 28)
+      const extra = buf.readUInt16LE(at + 30) + buf.readUInt16LE(at + 32)
+      const off = buf.readUInt32LE(at + 42)
+      const name = buf.subarray(at + 46, at + 46 + nameLen).toString()
+      const start = off + 30 + buf.readUInt16LE(off + 26) + buf.readUInt16LE(off + 28)
+      const raw = buf.subarray(start, start + size)
+      out.set(name, method === 8 ? zlib.inflateRawSync(raw) : raw)
+      at += 46 + nameLen + extra
+    }
+    return out
+  }
+  // XML 标签成对（不验证语义，只防止拼错）
+  const wellFormed = (xml: string) => {
+    const stack: string[] = []
+    for (const m of xml.replace(/<\?[^>]*\?>/g, "").matchAll(/<(\/?)([\w:]+)[^>]*?(\/?)>/g)) {
+      if (m[3]) continue
+      if (!m[1]) stack.push(m[2])
+      else if (stack.pop() !== m[2]) return false
+    }
+    return stack.length === 0
+  }
+  const conv = async (name: string, pages?: number[]) => {
+    const d = new mupdf.PDFDocument(fs.readFileSync(path.join(S, name)))
+    const r = await pdfToDocx(d, pages ?? [...Array(d.countPages()).keys()], name)
+    const files = unzip(r.bytes)
+    return { r, files, xml: files.get("word/document.xml")?.toString() ?? "" }
+  }
+  const all = await Promise.all(["01-通知-混合字体.pdf", "02-表格.pdf", "03-双栏.pdf", "08-横向纵向混排.pdf", "09-图片.pdf", "10-红章.pdf"].map((n) => conv(n)))
+  check(
+    all.every((x) => ["[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml", "word/_rels/document.xml.rels"].every((k) => x.files.has(k)) && wellFormed(x.xml)),
+    "生成的 docx 结构完整，XML 标签成对",
+  )
+  const [notice, table, two, mixed, pics, red] = all
+  check(notice.xml.includes("关于开展文档处理效率提升工作的通知") && notice.xml.includes('<w:color w:val="') && notice.xml.includes("<w:b/>"), "通知：文字、颜色、粗体")
+  check(notice.xml.includes('w:eastAsia="楷体"') || notice.xml.includes('w:eastAsia="仿宋"') || notice.xml.includes('w:eastAsia="黑体"'), "中文字体对应到 Word 里的字体")
+  check((table.xml.match(/<w:tr>/g) ?? []).length === 5 && (table.xml.match(/<w:gridCol /g) ?? []).length === 5 && table.r.tables === 1, "表格：5 行 5 列的 Word 表格")
+  check(!/<wp:anchor [^>]*behindDoc="1"/.test(table.xml), "表格的框线不再画成图（Word 表格自己有框线）")
+  const left = two.xml.indexOf("双栏排版示例")
+  const right = two.xml.indexOf("下。各部门应结合实际情况")
+  check(two.xml.includes('<w:cols w:num="2"') && two.xml.includes('<w:br w:type="column"/>') && left >= 0 && left < right, "双栏：Word 分栏，先左栏后右栏")
+  check((mixed.xml.match(/<w:pgSz /g) ?? []).length === 2 && (mixed.xml.match(/w:orient="landscape"/g) ?? []).length === 1, "横向、纵向混排：每页一节，方向跟原文一样")
+  check(/<wp:anchor [^>]*behindDoc="1"/.test(mixed.xml), "页面上的红框画成图衬在文字下面")
+  check(pics.r.images === 2 && [...pics.files.keys()].filter((k) => k.startsWith("word/media/")).length === 2, "图片：2 张")
+  check((red.xml.match(/<wp:anchor /g) ?? []).length === 4 && red.xml.includes("2026年12月4日"), "红章：正文图片、图章批注、屏幕批注、电子签章 4 个都在，压着的日期是文字")
+  {
+    // 印章是红的（透明蒙版合成对了）
+    const png = [...red.files.entries()].find(([k]) => k.startsWith("word/media/"))![1]
+    const pix = new mupdf.Image(new Uint8Array(png)).toPixmap()
+    const px = pix.getPixels()
+    const n = pix.getNumberOfComponents()
+    let redPx = 0
+    for (let i = 0; i < px.length; i += n) if (px[i] > 180 && px[i + 1] < 90 && px[i + 2] < 90 && (n < 4 || px[i + 3] > 128)) redPx++
+    check(redPx > 1000, `印章图片是红色的（${redPx} 个红色像素）`)
+  }
+  {
+    const scan = await conv("04-扫描件.pdf", [1])
+    check(scan.r.scanned === 1 && scan.r.pages === 1 && (scan.xml.match(/<wp:inline /g) ?? []).length === 1, "扫描件：只转第 2 页，整页一张图片")
+    const t0 = performance.now()
+    const big = await conv("07-大文件-600页.pdf")
+    const media = [...big.files.keys()].filter((k) => k.startsWith("word/media/"))
+    check(big.r.pages === 600 && media.length <= 1 && big.r.bytes.length < 2_000_000, `600 页：${((performance.now() - t0) / 1000).toFixed(1)} 秒，${Math.round(big.r.bytes.length / 1024)} KB，每页一样的边框只存一份`)
+  }
+  // 用 LibreOffice 打开生成的 docx，页数要和原文一样（没装 LibreOffice 时跳过）
+  const soffice = process.env.PDFTOOL_SOFFICE ?? "soffice"
+  if (spawnSync(soffice, ["--version"]).status === 0) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pdftool-docx-"))
+    try {
+      const names = ["01-通知-混合字体", "02-表格", "03-双栏", "08-横向纵向混排", "09-图片", "10-红章"]
+      names.forEach((n, i) => fs.writeFileSync(path.join(tmp, n + ".docx"), all[i].r.bytes))
+      spawnSync(soffice, [`-env:UserInstallation=file://${tmp}/profile`, "--headless", "--convert-to", "pdf", "--outdir", tmp, ...names.map((n) => path.join(tmp, n + ".docx"))], { timeout: 180000 })
+      const counts = names.map((n) => {
+        const f = path.join(tmp, n + ".pdf")
+        if (!fs.existsSync(f)) return "无"
+        const a = new mupdf.PDFDocument(fs.readFileSync(path.join(S, n + ".pdf"))).countPages()
+        const b = new mupdf.PDFDocument(fs.readFileSync(f)).countPages()
+        return a === b ? "同" : `${a}→${b}`
+      })
+      check(counts.every((c) => c === "同"), "LibreOffice 打开生成的 Word 文件，页数和原文一样：" + counts.join(" "))
+      // Office 导出的 PDF：编号列表一条一段，"1." 和后面的文字不拆开
+      const off = path.join(S, "../manual/07-Office/通知.docx")
+      spawnSync(soffice, [`-env:UserInstallation=file://${tmp}/profile`, "--headless", "--convert-to", "pdf", "--outdir", tmp, off], { timeout: 120000 })
+      const op = path.join(tmp, "通知.pdf")
+      if (fs.existsSync(op)) {
+        const d = new mupdf.PDFDocument(fs.readFileSync(op))
+        const x = unzip((await pdfToDocx(d, [0], "通知")).bytes).get("word/document.xml")!.toString()
+        const items = [...x.matchAll(/<w:p>(.*?)<\/w:p>/g)].map((m) => [...m[1].matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map((t) => t[1]).join(""))
+        const list = items.filter((t) => /^\d+\.\s*第\s*\d+\s*周/.test(t))
+        check(list.length === 15 && list[0].replace(/\s/g, "") === "1.第1周：完成第1阶段的工作，并提交周报。", `Office 导出的编号列表：每条一段（${list.length} 条，第一条「${list[0]}」）`)
+        check(!x.includes("<w:tbl>") || x.indexOf("序号") > x.indexOf("<w:tbl>"), "表头在表格里，不和上面的小标题连成一段")
+      } else check(false, "LibreOffice 没有生成 通知.pdf")
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  } else console.log("  （没有 LibreOffice，跳过往返检查）")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

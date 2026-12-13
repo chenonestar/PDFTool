@@ -174,7 +174,7 @@ function toRGB(color: number[]): RGB {
   return [0, 0, 0]
 }
 
-function makeLine(chars: PChar[], styles: CharStyle[]): PLine {
+export function makeLine(chars: PChar[], styles: CharStyle[]): PLine {
   // 去掉行首行尾空白（行尾空格会让行宽偏大，影响对齐判断）
   let a = 0
   let b = chars.length
@@ -206,15 +206,23 @@ const isAsciiWord = (c: string | undefined) => !!c && /[A-Za-z0-9]/.test(c)
 /** 把行合并为段落 */
 export function groupParagraphs(pt: PageText, pageBounds: Rect4): PageParagraphs {
   const { lines, styles } = pt
-  const groups: PLine[][] = []
-  for (const line of lines) {
-    const g = groups[groups.length - 1]
-    if (g && continues(g, line)) g.push(line)
-    else groups.push([line])
-  }
   // 页面正文范围（用于判断单行段落的对齐方式）
   const textLeft = Math.min(...lines.map((l) => l.bbox[0]), pageBounds[2])
   const textRight = Math.max(...lines.map((l) => l.bbox[2]), pageBounds[0])
+  // 左右都有框线的行在表格单元格里，不和外面的行连成一段（如小标题下面紧跟着表头）
+  const inCell = (l: PLine) => {
+    const lim = horizontalLimits(l, pt.vectors, textLeft, textRight)
+    return lim.boundedL && lim.boundedR
+  }
+  const groups: PLine[][] = []
+  let prevCell = false
+  for (const line of lines) {
+    const g = groups[groups.length - 1]
+    const cell = inCell(line)
+    if (g && cell === prevCell && continues(g, line)) g.push(line)
+    else groups.push([line])
+    prevCell = cell
+  }
   const paragraphs = groups.map((g, id) => buildParagraph(id, g, pt, textLeft, textRight))
   return { styles, paragraphs, obstacles: [...pt.vectors, ...pt.images] }
 }
@@ -241,8 +249,13 @@ function continues(g: PLine[], line: PLine): boolean {
   if (prev.bbox[2] < right - size * 1.5) return false
   // 下一行必须从上一行范围内开始（排除相邻栏）
   if (line.bbox[0] > prev.bbox[2] - size) return false
+  // 项目符号、编号开头的行是新的一条
+  if (LIST_MARK.test(line.chars.map((c) => c.c).join(""))) return false
   return true
 }
+
+/** 列表项开头：项目符号，或"1." "2、" "(3)" "（四）" "五、"这样的编号（"2.5 亿"这种不算） */
+export const LIST_MARK = /^\s*(?:[•●○■□◆◇▪▫►▶➢✓✔※]|\d{1,3}[.、)）](?!\d)|[(（]\d{1,3}[)）]|[(（][一二三四五六七八九十]{1,3}[)）]|[一二三四五六七八九十]{1,3}、)/
 
 function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: number, textRight: number): Paragraph {
   const bbox: Rect4 = [Infinity, Infinity, -Infinity, -Infinity]
