@@ -96,12 +96,30 @@ const glyphKey = (x: number, y: number) => `${Math.round(x * 2)},${Math.round(y 
  * - 收集线条/色块范围（用于找表格框线；mupdf.js 的 stext 选项不提供这项）
  * - 收集描边文字的字形原点和线宽 / 字号（用于识别伪粗体、轻微加粗）
  */
+/**
+ * 设备回调收到的路径、文字、图片、颜色空间等对象各自持有一份引用，要等 JS 垃圾回收才释放；
+ * 这里只读一下就不用了，回调结束立刻释放（逐页解析大文件时不让 WASM 内存越积越多）
+ */
+function releaseArgs<T extends object>(callbacks: T): T {
+  const out: Record<string, unknown> = {}
+  for (const [k, fn] of Object.entries(callbacks)) {
+    out[k] = (...args: unknown[]) => {
+      try {
+        return (fn as (...a: unknown[]) => unknown)(...args)
+      } finally {
+        for (const a of args) if (a && typeof (a as { destroy?: unknown }).destroy === "function") (a as { destroy(): void }).destroy()
+      }
+    }
+  }
+  return out as T
+}
+
 function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[], hscales: Map<string, number>): Map<string, number> {
   const stroked = new Map<string, number>()
   const push = (r: number[]) => {
     if (r[2] - r[0] < 1e4 && r[3] - r[1] < 1e4) out.push([r[0], r[1], r[2], r[3]])
   }
-  const dev = new mupdf.Device({
+  const dev = new mupdf.Device(releaseArgs({
     fillPath(path, _eo, ctm) {
       push(path.getBounds(null as unknown as mupdf.StrokeState, ctm))
     },
@@ -136,7 +154,7 @@ function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[], hscale
         },
       })
     },
-  })
+  }))
   try {
     page.runPageContents(dev, mupdf.Matrix.identity)
   } finally {
@@ -271,10 +289,13 @@ function continues(g: PLine[], line: PLine): boolean {
   if (prev.bbox[2] < right - size * 1.5) return false
   // 下一行必须从上一行范围内开始（排除相邻栏）
   if (line.bbox[0] > prev.bbox[2] - size) return false
-  // 字距差得多的不是一段（联合发文的红头：每行一个单位名称，字数不同、各自撑满同样的宽度）
-  const pa = cjkPitch(prev)
-  const pb = cjkPitch(line)
-  if (pa && pb && Math.abs(pa - pb) > Math.min(pa, pb) * 0.08) return false
+  // 大字（标题、红头）字距差得多的不是一段（联合发文的红头：每行一个单位名称，字数不同、各自撑满同样的宽度）。
+  // 正文不看：两端对齐时后面跟着放不下的网址、长英文词，这一行的字距会被拉得很大
+  if (size >= 20) {
+    const pa = cjkPitch(prev)
+    const pb = cjkPitch(line)
+    if (pa && pb && Math.abs(pa - pb) > Math.min(pa, pb) * 0.08) return false
+  }
   // 项目符号、编号开头的行是新的一条
   // （上一行以"DB31/"这样的编号、英文断开时，下一行开头的"933、"是接着上一行的，不是编号）
   const text = line.chars.map((c) => c.c).join("")
