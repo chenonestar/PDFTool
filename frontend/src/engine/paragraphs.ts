@@ -215,15 +215,19 @@ export function groupParagraphs(pt: PageText, pageBounds: Rect4): PageParagraphs
     return lim.boundedL && lim.boundedR
   }
   const groups: PLine[][] = []
+  const cells: boolean[] = []
   let prevCell = false
   for (const line of lines) {
     const g = groups[groups.length - 1]
     const cell = inCell(line)
     if (g && cell === prevCell && continues(g, line)) g.push(line)
-    else groups.push([line])
+    else {
+      groups.push([line])
+      cells.push(cell)
+    }
     prevCell = cell
   }
-  const paragraphs = groups.map((g, id) => buildParagraph(id, g, pt, textLeft, textRight))
+  const paragraphs = groups.map((g, id) => buildParagraph(id, g, pt, textLeft, textRight, cells[id]))
   return { styles, paragraphs, obstacles: [...pt.vectors, ...pt.images] }
 }
 
@@ -250,14 +254,19 @@ function continues(g: PLine[], line: PLine): boolean {
   // 下一行必须从上一行范围内开始（排除相邻栏）
   if (line.bbox[0] > prev.bbox[2] - size) return false
   // 项目符号、编号开头的行是新的一条
-  if (LIST_MARK.test(line.chars.map((c) => c.c).join(""))) return false
+  // （上一行以"DB31/"这样的编号、英文断开时，下一行开头的"933、"是接着上一行的，不是编号）
+  const text = line.chars.map((c) => c.c).join("")
+  if (LIST_MARK.test(text)) {
+    const end = prev.chars.map((c) => c.c).join("").trimEnd().slice(-1)
+    if (!(/^\s*\d/.test(text) && /[/\-–_A-Za-z0-9(（]/.test(end))) return false
+  }
   return true
 }
 
-/** 列表项开头：项目符号，或"1." "2、" "(3)" "（四）" "五、"这样的编号（"2.5 亿"这种不算） */
-export const LIST_MARK = /^\s*(?:[•●○■□◆◇▪▫►▶➢✓✔※]|\d{1,3}[.、)）](?!\d)|[(（]\d{1,3}[)）]|[(（][一二三四五六七八九十]{1,3}[)）]|[一二三四五六七八九十]{1,3}、)/
+/** 列表项开头：项目符号，或"1." "2、" "(3)" "（四）" "五、" "第三条"这样的编号（"2.5 亿"这种不算） */
+export const LIST_MARK = /^\s*(?:[•●○■□◆◇▪▫►▶➢✓✔※❖]|第[一二三四五六七八九十百零〇\d]{1,4}[条章节](?!件)|\d{1,3}[.、)）](?!\d)|[(（]\d{1,3}[)）]|[(（][一二三四五六七八九十]{1,3}[)）]|[一二三四五六七八九十]{1,3}、)/
 
-function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: number, textRight: number): Paragraph {
+function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: number, textRight: number, inCell = false): Paragraph {
   const bbox: Rect4 = [Infinity, Infinity, -Infinity, -Infinity]
   for (const l of lines) {
     bbox[0] = Math.min(bbox[0], l.bbox[0])
@@ -294,6 +303,8 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
     left = Math.min(...lines.slice(1).map((l) => l.bbox[0]))
     right = Math.max(...lines.map((l) => l.bbox[2]))
     firstIndent = Math.max(0, lines[0].bbox[0] - left)
+    // 多行的表格单元格（每行左右都有框线）
+    cell = inCell
     const body = lines.slice(0, -1)
     const centers = lines.map((l) => (l.bbox[0] + l.bbox[2]) / 2)
     if (body.every((l) => Math.abs(l.bbox[2] - right) < size * 0.3)) align = "justify"
