@@ -21,6 +21,8 @@ func pdfToWordCOM(Engine, string, string) error {
 
 func shutdownCOM() {}
 
+func recoverSettings([]byte) {}
+
 func findSoffice() string {
 	for _, n := range []string{"soffice", "libreoffice"} {
 		if p, err := exec.LookPath(n); err == nil {

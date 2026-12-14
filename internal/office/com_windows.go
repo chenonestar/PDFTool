@@ -3,6 +3,7 @@
 package office
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -544,51 +545,89 @@ func (a *comApp) pdfToWord(src, dst string) error {
 	return friendly(err)
 }
 
+const pdfWarningValue = "DisableConvertPdfWarning"
+
+// pdfWarningChange 改过的一个 Word 版本的设置：Old 为 nil 表示原来没有这一项
+type pdfWarningChange struct {
+	Ver string  `json:"ver"`
+	Old *uint32 `json:"old"`
+}
+
 // quietPdfReflow 临时关掉 Word 打开 PDF 时的"Word 现在会将您的 PDF 转换为可编辑的 Word 文档"提示
-// （各个用过的 Word 版本都设），返回的函数把用户原来的设置恢复回去
+// （各个用过的 Word 版本都设），返回的函数把用户原来的设置恢复回去。
+//
+// 改之前先把原来的值记到 data/ 里的恢复记录；万一转换途中程序崩溃、没来得及恢复，
+// 下次启动时按记录改回去（RecoverSettings）。记录写不进去时不改，宁可让 Word 弹提示。
 func quietPdfReflow() func() {
-	const name = "DisableConvertPdfWarning"
-	var vers []string
+	var changes []pdfWarningChange
 	if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Office`, registry.ENUMERATE_SUB_KEYS); err == nil {
 		if names, err := k.ReadSubKeyNames(-1); err == nil {
-			for _, n := range names {
-				if f, err := strconv.ParseFloat(n, 64); err == nil && f >= 15 {
-					vers = append(vers, n)
+			for _, ver := range names {
+				if f, err := strconv.ParseFloat(ver, 64); err != nil || f < 15 {
+					continue
 				}
+				// 只改用过的 Word（有 Word 子键），不新建别的版本的键
+				w, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Office\`+ver+`\Word`, registry.QUERY_VALUE)
+				if err != nil {
+					continue
+				}
+				w.Close()
+				c := pdfWarningChange{Ver: ver}
+				if o, err := registry.OpenKey(registry.CURRENT_USER, optionsKey(ver), registry.QUERY_VALUE); err == nil {
+					if v, _, err := o.GetIntegerValue(pdfWarningValue); err == nil {
+						if v == 1 {
+							o.Close()
+							continue // 用户自己已经关掉了提示
+						}
+						old := uint32(v)
+						c.Old = &old
+					}
+					o.Close()
+				}
+				changes = append(changes, c)
 			}
 		}
 		k.Close()
 	}
-	var undo []func()
-	for _, ver := range vers {
-		// 只改装过的 Word（用过的版本才有 Word 子键），不新建别的版本的键
-		if w, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Office\`+ver+`\Word`, registry.QUERY_VALUE); err == nil {
-			w.Close()
-		} else {
-			continue
+	if len(changes) == 0 || !writeRecovery(changes) {
+		return func() {}
+	}
+	for _, c := range changes {
+		if k, _, err := registry.CreateKey(registry.CURRENT_USER, optionsKey(c.Ver), registry.SET_VALUE); err == nil {
+			_ = k.SetDWordValue(pdfWarningValue, 1)
+			k.Close()
 		}
-		k, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Office\`+ver+`\Word\Options`, registry.QUERY_VALUE|registry.SET_VALUE)
+	}
+	return func() {
+		restorePdfWarning(changes)
+		clearRecovery()
+	}
+}
+
+func optionsKey(ver string) string { return `Software\Microsoft\Office\` + ver + `\Word\Options` }
+
+// restorePdfWarning 改回原来的设置；值已经不是我们设的 1（用户在这期间自己改过）就不动
+func restorePdfWarning(changes []pdfWarningChange) {
+	for _, c := range changes {
+		k, err := registry.OpenKey(registry.CURRENT_USER, optionsKey(c.Ver), registry.QUERY_VALUE|registry.SET_VALUE)
 		if err != nil {
 			continue
 		}
-		old, _, oldErr := k.GetIntegerValue(name)
-		if (oldErr == nil && old == 1) || k.SetDWordValue(name, 1) != nil {
-			k.Close()
-			continue
-		}
-		undo = append(undo, func() {
-			defer k.Close()
-			if oldErr == nil {
-				_ = k.SetDWordValue(name, uint32(old))
+		if v, _, err := k.GetIntegerValue(pdfWarningValue); err == nil && v == 1 {
+			if c.Old != nil {
+				_ = k.SetDWordValue(pdfWarningValue, *c.Old)
 			} else {
-				_ = k.DeleteValue(name)
+				_ = k.DeleteValue(pdfWarningValue)
 			}
-		})
-	}
-	return func() {
-		for _, f := range undo {
-			f()
 		}
+		k.Close()
+	}
+}
+
+func recoverSettings(data []byte) {
+	var changes []pdfWarningChange
+	if json.Unmarshal(data, &changes) == nil {
+		restorePdfWarning(changes)
 	}
 }
 

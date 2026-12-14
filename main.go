@@ -39,6 +39,8 @@ func main() {
 	if f, err := os.OpenFile(filepath.Join(store.DataDir, "crash.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
 		_ = debug.SetCrashOutput(f, debug.CrashOptions{})
 	}
+	// 上次转换途中崩溃、没来得及改回去的 Word 设置，按 data/ 里的记录恢复
+	office.RecoverSettings(store.DataDir)
 	store.BackupDays = store.LoadSettings().BackupDays
 	_, _ = store.CleanBackups()
 
