@@ -1018,7 +1018,7 @@
         const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
         const dst = joinPath(splitDir || dirName(r.path), `${stem(r.name)}.docx`)
         if (useWord) {
-          progress = head + `正在用 Microsoft Word 转换（${list.length} 页，可能要等一会儿）…`
+          progress = head + `正在用 Microsoft Word 转换（${list.length} 页，可能要等一会儿；Word 弹出提示时请点「确定」）…`
           const path = await wordConvert(await engine.tbExtract(r.fid, list), dst)
           results.push({ path, pages: list.length, note: "用 Microsoft Word 转换", kind: "file" })
           continue

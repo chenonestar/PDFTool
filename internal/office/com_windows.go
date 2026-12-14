@@ -3,7 +3,6 @@
 package office
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -218,6 +217,10 @@ func runJob(e Engine, kind Kind, src, dst string, pdf bool) error {
 	case <-timer.C:
 		return errors.New("前一个文件还没转换完")
 	}
+	// 转换过程中 Office 弹出的提示框（例如 Word 打开 PDF 时的"将转换为可编辑的 Word 文档"）
+	// 会被我们的窗口挡住：盯着它，一出现就提到最上层，让用户看到并确认
+	stop := watchDialogs(j.exe)
+	defer stop()
 	select {
 	case err := <-j.done:
 		return err
@@ -264,6 +267,96 @@ func shutdownCOM() {
 		}
 	}
 }
+
+var (
+	user32                   = windows.NewLazySystemDLL("user32.dll")
+	procEnumWindows          = user32.NewProc("EnumWindows")
+	procGetClassName         = user32.NewProc("GetClassNameW")
+	procIsWindowVisible      = user32.NewProc("IsWindowVisible")
+	procSetWindowPos         = user32.NewProc("SetWindowPos")
+	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
+	procAllowSetForeground   = user32.NewProc("AllowSetForegroundWindow")
+	procGetWindowThreadProcs = user32.NewProc("GetWindowThreadProcessId")
+)
+
+// watchDialogs 转换期间每隔一会儿找一次 exe（WINWORD.EXE 等）弹出的对话框，
+// 新出现的放到所有窗口最上层并激活。返回的函数停止查找
+func watchDialogs(exe string) func() {
+	if exe == "" || exe == "." {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		raised := map[uintptr]bool{}
+		allowed := map[uint32]bool{}
+		t := time.NewTicker(400 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+			}
+			pids := processIDs(exe)
+			for pid := range pids {
+				if !allowed[pid] {
+					// 允许 Office 自己把提示框放到前台
+					procAllowSetForeground.Call(uintptr(pid))
+					allowed[pid] = true
+				}
+			}
+			for _, h := range dialogWindows(pids) {
+				if raised[h] {
+					continue
+				}
+				raised[h] = true
+				const hwndTopmost = ^uintptr(0) // (HWND)-1
+				const swpNoSize, swpNoMove, swpShowWindow = 0x1, 0x2, 0x40
+				procSetWindowPos.Call(h, hwndTopmost, 0, 0, 0, 0, swpNoSize|swpNoMove|swpShowWindow)
+				procSetForegroundWindow.Call(h)
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// dialogWindows 这些进程当前显示着的对话框（标准对话框和 Office 自己的对话框；不含文档窗口）
+func dialogWindows(pids map[uint32]bool) []uintptr {
+	if len(pids) == 0 {
+		return nil
+	}
+	enumMu.Lock()
+	defer enumMu.Unlock()
+	enumPids, enumOut = pids, nil
+	procEnumWindows.Call(enumCallback, 0)
+	out := enumOut
+	enumPids, enumOut = nil, nil
+	return out
+}
+
+// EnumWindows 的回调只建一次（Go 能建的回调数量有限，不能每次查找都新建）
+var (
+	enumMu       sync.Mutex
+	enumPids     map[uint32]bool
+	enumOut      []uintptr
+	enumCallback = windows.NewCallback(func(h uintptr, _ uintptr) uintptr {
+		if v, _, _ := procIsWindowVisible.Call(h); v == 0 {
+			return 1
+		}
+		var pid uint32
+		procGetWindowThreadProcs.Call(h, uintptr(unsafe.Pointer(&pid)))
+		if !enumPids[pid] {
+			return 1
+		}
+		var buf [64]uint16
+		n, _, _ := procGetClassName.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		cls := windows.UTF16ToString(buf[:n])
+		if cls == "#32770" || cls == "NUIDialog" || strings.HasPrefix(cls, "bosa_sdm") {
+			enumOut = append(enumOut, h)
+		}
+		return 1
+	})
+)
 
 // processIDs 列出某个程序（按文件名）正在运行的进程
 func processIDs(exe string) map[uint32]bool {
@@ -336,11 +429,6 @@ func (w *comWorker) run(apps map[string]*comApp, j comJob) (err error) {
 			err = fmt.Errorf("调用出错：%v", r)
 		}
 	}()
-	if j.pdf {
-		// Word 打开 PDF 时的"将转换为可编辑文档"提示 DisplayAlerts 关不掉，只认注册表选项；
-		// 在启动 / 打开之前设好（Word 可能在启动时就读了选项）
-		defer quietPdfReflow()()
-	}
 	a := apps[j.prog]
 	if a != nil {
 		// 用户可能把程序关了
@@ -508,7 +596,8 @@ func (a *comApp) pdfToWord(src, dst string) error {
 			return errors.New("这个版本的 Word 不能打开 PDF（需要 Word 2013 或更新的版本）")
 		}
 	}
-	// 打开 PDF 时 Word 会提示"将把 PDF 转换成可编辑的 Word 文档"：临时关掉提示，用户自己开着的 Word 用完恢复
+	// 其他提示（宏、只读等）尽量关掉；打开 PDF 时"将转换为可编辑的 Word 文档"的提示关不掉，
+	// 由 watchDialogs 提到最上层让用户确认
 	if !a.own {
 		if old, err := oleutil.GetProperty(a.disp, "DisplayAlerts"); err == nil {
 			defer func() { _, _ = oleutil.PutProperty(a.disp, "DisplayAlerts", old.Value()) }()
@@ -543,92 +632,6 @@ func (a *comApp) pdfToWord(src, dst string) error {
 		)
 	}
 	return friendly(err)
-}
-
-const pdfWarningValue = "DisableConvertPdfWarning"
-
-// pdfWarningChange 改过的一个 Word 版本的设置：Old 为 nil 表示原来没有这一项
-type pdfWarningChange struct {
-	Ver string  `json:"ver"`
-	Old *uint32 `json:"old"`
-}
-
-// quietPdfReflow 临时关掉 Word 打开 PDF 时的"Word 现在会将您的 PDF 转换为可编辑的 Word 文档"提示
-// （各个用过的 Word 版本都设），返回的函数把用户原来的设置恢复回去。
-//
-// 改之前先把原来的值记到 data/ 里的恢复记录；万一转换途中程序崩溃、没来得及恢复，
-// 下次启动时按记录改回去（RecoverSettings）。记录写不进去时不改，宁可让 Word 弹提示。
-func quietPdfReflow() func() {
-	var changes []pdfWarningChange
-	if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Office`, registry.ENUMERATE_SUB_KEYS); err == nil {
-		if names, err := k.ReadSubKeyNames(-1); err == nil {
-			for _, ver := range names {
-				if f, err := strconv.ParseFloat(ver, 64); err != nil || f < 15 {
-					continue
-				}
-				// 只改用过的 Word（有 Word 子键），不新建别的版本的键
-				w, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Office\`+ver+`\Word`, registry.QUERY_VALUE)
-				if err != nil {
-					continue
-				}
-				w.Close()
-				c := pdfWarningChange{Ver: ver}
-				if o, err := registry.OpenKey(registry.CURRENT_USER, optionsKey(ver), registry.QUERY_VALUE); err == nil {
-					if v, _, err := o.GetIntegerValue(pdfWarningValue); err == nil {
-						if v == 1 {
-							o.Close()
-							continue // 用户自己已经关掉了提示
-						}
-						old := uint32(v)
-						c.Old = &old
-					}
-					o.Close()
-				}
-				changes = append(changes, c)
-			}
-		}
-		k.Close()
-	}
-	if len(changes) == 0 || !writeRecovery(changes) {
-		return func() {}
-	}
-	for _, c := range changes {
-		if k, _, err := registry.CreateKey(registry.CURRENT_USER, optionsKey(c.Ver), registry.SET_VALUE); err == nil {
-			_ = k.SetDWordValue(pdfWarningValue, 1)
-			k.Close()
-		}
-	}
-	return func() {
-		restorePdfWarning(changes)
-		clearRecovery()
-	}
-}
-
-func optionsKey(ver string) string { return `Software\Microsoft\Office\` + ver + `\Word\Options` }
-
-// restorePdfWarning 改回原来的设置；值已经不是我们设的 1（用户在这期间自己改过）就不动
-func restorePdfWarning(changes []pdfWarningChange) {
-	for _, c := range changes {
-		k, err := registry.OpenKey(registry.CURRENT_USER, optionsKey(c.Ver), registry.QUERY_VALUE|registry.SET_VALUE)
-		if err != nil {
-			continue
-		}
-		if v, _, err := k.GetIntegerValue(pdfWarningValue); err == nil && v == 1 {
-			if c.Old != nil {
-				_ = k.SetDWordValue(pdfWarningValue, *c.Old)
-			} else {
-				_ = k.DeleteValue(pdfWarningValue)
-			}
-		}
-		k.Close()
-	}
-}
-
-func recoverSettings(data []byte) {
-	var changes []pdfWarningChange
-	if json.Unmarshal(data, &changes) == nil {
-		restorePdfWarning(changes)
-	}
 }
 
 func (a *comApp) excel(src, dst string) error {
