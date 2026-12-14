@@ -18,13 +18,16 @@ export interface PageText {
   lines: PLine[]
   vectors: Rect4[] // 线条、色块
   images: Rect4[]
+  /** 有颜色的矩形色块（表格底纹等；不含白色） */
+  fills?: { rect: Rect4; color: RGB }[]
 }
 
 export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
   const vectors: Rect4[] = []
   const images: Rect4[] = []
   const hscales = new Map<string, number>()
-  const stroked = collectGraphics(page, vectors, images, hscales)
+  const fills: { rect: Rect4; color: RGB }[] = []
+  const stroked = collectGraphics(page, vectors, images, hscales, fills)
   const st = page.toStructuredText(STEXT_OPTIONS)
   const styles: CharStyle[] = []
   const index = new Map<string, number>()
@@ -86,7 +89,44 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
     },
   })
   st.destroy()
-  return { styles, lines, vectors, images }
+  return { styles, lines, vectors, images, fills }
+}
+
+/** 路径是不是一个横平竖直的矩形（4 个角，或 5 个点首尾相同） */
+function isAxisRect(path: mupdf.Path, ctm: mupdf.Matrix): boolean {
+  if (Math.abs(ctm[1]) > 1e-3 || Math.abs(ctm[2]) > 1e-3) return false
+  const pts: number[][] = []
+  let ok = true
+  let moves = 0
+  path.walk({
+    moveTo(x, y) {
+      moves++
+      pts.push([x, y])
+    },
+    lineTo(x, y) {
+      pts.push([x, y])
+    },
+    curveTo() {
+      ok = false
+    },
+  })
+  if (!ok || moves !== 1) return false
+  const last = pts[pts.length - 1]
+  if (pts.length === 5 && Math.abs(last[0] - pts[0][0]) < 0.01 && Math.abs(last[1] - pts[0][1]) < 0.01) pts.pop()
+  if (pts.length !== 4) return false
+  // 相邻两点要么 x 相同、要么 y 相同
+  return pts.every((p, i) => {
+    const q = pts[(i + 1) % 4]
+    return Math.abs(p[0] - q[0]) < 0.01 || Math.abs(p[1] - q[1]) < 0.01
+  })
+}
+
+/** 设备颜色转成 RGB（0–1）；不认识的颜色空间返回 null */
+function fillRGB(cs: mupdf.ColorSpace, c: ArrayLike<number>): RGB | null {
+  if (cs.isRGB() && c.length >= 3) return [c[0], c[1], c[2]]
+  if (cs.isGray() && c.length >= 1) return [c[0], c[0], c[0]]
+  if (cs.isCMYK() && c.length >= 4) return [0, 1, 2].map((i) => (1 - c[i]) * (1 - c[3])) as RGB
+  return null
 }
 
 const glyphKey = (x: number, y: number) => `${Math.round(x * 2)},${Math.round(y * 2)}`
@@ -114,14 +154,20 @@ function releaseArgs<T extends object>(callbacks: T): T {
   return out as T
 }
 
-function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[], hscales: Map<string, number>): Map<string, number> {
+function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[], hscales: Map<string, number>, fills: { rect: Rect4; color: RGB }[]): Map<string, number> {
   const stroked = new Map<string, number>()
   const push = (r: number[]) => {
     if (r[2] - r[0] < 1e4 && r[3] - r[1] < 1e4) out.push([r[0], r[1], r[2], r[3]])
   }
   const dev = new mupdf.Device(releaseArgs({
-    fillPath(path, _eo, ctm) {
-      push(path.getBounds(null as unknown as mupdf.StrokeState, ctm))
+    fillPath(path, _eo, ctm, cs, color, alpha) {
+      const r = path.getBounds(null as unknown as mupdf.StrokeState, ctm)
+      push(r)
+      // 横平竖直的矩形色块（表格底纹）：记下颜色
+      if (alpha > 0.5 && r[2] - r[0] > 3 && r[3] - r[1] > 3 && isAxisRect(path, ctm)) {
+        const rgb = fillRGB(cs, color)
+        if (rgb && rgb.some((v) => v < 0.97)) fills.push({ rect: [r[0], r[1], r[2], r[3]], color: rgb })
+      }
     },
     strokePath(path, stroke, ctm) {
       push(path.getBounds(stroke, ctm))

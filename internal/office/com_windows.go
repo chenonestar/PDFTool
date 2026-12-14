@@ -335,6 +335,11 @@ func (w *comWorker) run(apps map[string]*comApp, j comJob) (err error) {
 			err = fmt.Errorf("调用出错：%v", r)
 		}
 	}()
+	if j.pdf {
+		// Word 打开 PDF 时的"将转换为可编辑文档"提示 DisplayAlerts 关不掉，只认注册表选项；
+		// 在启动 / 打开之前设好（Word 可能在启动时就读了选项）
+		defer quietPdfReflow()()
+	}
 	a := apps[j.prog]
 	if a != nil {
 		// 用户可能把程序关了
@@ -537,6 +542,54 @@ func (a *comApp) pdfToWord(src, dst string) error {
 		)
 	}
 	return friendly(err)
+}
+
+// quietPdfReflow 临时关掉 Word 打开 PDF 时的"Word 现在会将您的 PDF 转换为可编辑的 Word 文档"提示
+// （各个用过的 Word 版本都设），返回的函数把用户原来的设置恢复回去
+func quietPdfReflow() func() {
+	const name = "DisableConvertPdfWarning"
+	var vers []string
+	if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Office`, registry.ENUMERATE_SUB_KEYS); err == nil {
+		if names, err := k.ReadSubKeyNames(-1); err == nil {
+			for _, n := range names {
+				if f, err := strconv.ParseFloat(n, 64); err == nil && f >= 15 {
+					vers = append(vers, n)
+				}
+			}
+		}
+		k.Close()
+	}
+	var undo []func()
+	for _, ver := range vers {
+		// 只改装过的 Word（用过的版本才有 Word 子键），不新建别的版本的键
+		if w, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Office\`+ver+`\Word`, registry.QUERY_VALUE); err == nil {
+			w.Close()
+		} else {
+			continue
+		}
+		k, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Office\`+ver+`\Word\Options`, registry.QUERY_VALUE|registry.SET_VALUE)
+		if err != nil {
+			continue
+		}
+		old, _, oldErr := k.GetIntegerValue(name)
+		if (oldErr == nil && old == 1) || k.SetDWordValue(name, 1) != nil {
+			k.Close()
+			continue
+		}
+		undo = append(undo, func() {
+			defer k.Close()
+			if oldErr == nil {
+				_ = k.SetDWordValue(name, uint32(old))
+			} else {
+				_ = k.DeleteValue(name)
+			}
+		})
+	}
+	return func() {
+		for _, f := range undo {
+			f()
+		}
+	}
 }
 
 func (a *comApp) excel(src, dst string) error {

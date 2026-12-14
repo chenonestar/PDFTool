@@ -51,12 +51,16 @@ func main() {
 		return
 	}
 
+	// 先载入 OCR 自带的 VC++ 运行库，免得之后被系统组件抢先载入旧版（见 ocr.Preload）
+	ocrDir := filepath.Join(exeDir, "ocr")
+	ocr.Preload(ocrDir)
+
 	api := &backend.Server{
 		Store:        store,
 		Fonts:        &backend.FontIndex{Dirs: backend.DefaultFontDirs()},
 		StartupFiles: pdfArgs(os.Args[1:]),
 		Version:      Version,
-		OCR:          &ocr.Engine{Dir: filepath.Join(exeDir, "ocr")},
+		OCR:          &ocr.Engine{Dir: ocrDir},
 	}
 	app := NewApp()
 

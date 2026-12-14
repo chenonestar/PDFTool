@@ -200,12 +200,18 @@
     await engine.tbClose(r.fid)
   }
 
+  /** 清空时连同上次生成的文件列表、进度提示一起清掉 */
+  function clearOutput() {
+    results = []
+    error = ""
+    progress = ""
+  }
+
   async function clearAll() {
     const old = rows
     rows = []
     selKey = -1
-    results = []
-    error = ""
+    clearOutput()
     for (const r of old) await engine.tbClose(r.fid)
   }
 
@@ -712,8 +718,7 @@
   function clearImages() {
     for (const r of images) URL.revokeObjectURL(r.thumb)
     images = []
-    results = []
-    error = ""
+    clearOutput()
   }
   /** 按文件名排序（数字按大小：图2 在 图10 前面） */
   function sortImages() {
@@ -1177,7 +1182,10 @@
           <span class="grow"></span>
           {#if offices.length}
             <span class="muted">{offices.length} 个文件</span>
-            <button onclick={() => (offices = [])} disabled={busy} data-testid="tb-office-clear">清空</button>
+            <button onclick={() => {
+                offices = []
+                clearOutput()
+              }} disabled={busy} data-testid="tb-office-clear">清空</button>
           {/if}
         </div>
         <div class="list" data-testid="tb-offices">

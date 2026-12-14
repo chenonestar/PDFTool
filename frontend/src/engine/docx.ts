@@ -3,7 +3,7 @@
 // 不追求和原文一模一样（PDF 没有"段落""表格"的概念，都是推测出来的）；复杂版式用 Microsoft Word 转换效果更好。
 import * as mupdf from "mupdf"
 import { extractLines, groupParagraphs, makeLine, readingOrder, verticalRules, type PageText } from "./paragraphs.ts"
-import type { CharStyle, Paragraph, PChar, PLine, Rect4 } from "./types.ts"
+import type { CharStyle, Paragraph, PChar, PLine, Rect4, RGB } from "./types.ts"
 import { crc32, zip, type ZipEntry } from "./zip.ts"
 
 export interface DocxReport {
@@ -652,7 +652,14 @@ function anchorXml(rid: string, r: Rect4, name: string, behind = false): string 
 // ---------- 表格 ----------
 
 /** 把连续的表格单元格段落拼成 Word 表格 */
-function tableXml(cells: Paragraph[], styles: CharStyle[], vectors: Rect4[], x0: number, region: Rect4 | null): { xml: string; height: number } | null {
+function tableXml(
+  cells: Paragraph[],
+  styles: CharStyle[],
+  vectors: Rect4[],
+  x0: number,
+  region: Rect4 | null,
+  fills: { rect: Rect4; color: RGB }[] = [],
+): { xml: string; height: number } | null {
   const sorted = [...cells].sort((a, b) => a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0])
   const mid = (c: Paragraph) => (c.bbox[1] + c.bbox[3]) / 2
   // 横线：表格范围内细长的横向图形
@@ -769,6 +776,7 @@ function tableXml(cells: Paragraph[], styles: CharStyle[], vectors: Rect4[], x0:
     ys.push(region && region[3] > lastBottom ? region[3] : lastBottom + 2)
   }
   const Y = ys
+  const tableArea = (edges[edges.length - 1] - edges[0]) * (Y[Y.length - 1] - Y[0])
   // 只有一列的（正文外面的边框、色块里上下几段字），没有横线又有一整列都空着的（并排的几个色块），不是表格
   const usedCols = new Set<number>()
   let height = 0
@@ -806,8 +814,10 @@ function tableXml(cells: Paragraph[], styles: CharStyle[], vectors: Rect4[], x0:
     let col = 0
     const cell = (span: number, inner: string, vm = "") => {
       const w = cols.slice(col, col + span).reduce((s, v) => s + v, 0)
+      const fill = cellFill(fills, [edges[col], Y[ri], edges[col + span], Y[ri + 1]], tableArea)
       col += span
-      return `<w:tc><w:tcPr><w:tcW w:w="${tw(w)}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ""}${vm}<w:vAlign w:val="center"/></w:tcPr>${inner}</w:tc>`
+      const shd = fill ? `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>` : ""
+      return `<w:tc><w:tcPr><w:tcW w:w="${tw(w)}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ""}${vm}${shd}<w:vAlign w:val="center"/></w:tcPr>${inner}</w:tc>`
     }
     const empty = `<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr></w:p>`
     for (const m of entries) {
@@ -847,6 +857,24 @@ function tableXml(cells: Paragraph[], styles: CharStyle[], vectors: Rect4[], x0:
  * 把单元格按表格分组：连在一起的框线算一个表格（读的顺序里一个表格的格子可能被拆散，比如第一列被当成单独的一栏）。
  * 认不成表格的"单元格"（色块里的字）当普通段落。返回新的段落顺序（每个表格的格子挨在一起，放在它第一个格子的位置）。
  */
+/**
+ * 格子的底色：盖住格子大部分的色块（最上面画的那个）。
+ * 比整个表格还大的色块是页面、文本框的背景，不算格子底色
+ */
+function cellFill(fills: { rect: Rect4; color: RGB }[], c: Rect4, tableArea: number): string | null {
+  const area = (c[2] - c[0]) * (c[3] - c[1])
+  if (area <= 0) return null
+  let hit: RGB | null = null
+  for (const f of fills) {
+    const r = f.rect
+    if ((r[2] - r[0]) * (r[3] - r[1]) > tableArea * 0.9) continue
+    const w = Math.min(r[2], c[2]) - Math.max(r[0], c[0])
+    const h = Math.min(r[3], c[3]) - Math.max(r[1], c[1])
+    if (w > 0 && h > 0 && w * h >= area * 0.7) hit = f.color
+  }
+  return hit ? hit.map((v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, "0")).join("").toUpperCase() : null
+}
+
 function groupTables(ps: Paragraph[], vectors: Rect4[], styles: CharStyle[]) {
   // 框线聚类（挨着、交叉的算一组）
   const n = vectors.length
@@ -1262,7 +1290,7 @@ export class DocxBuilder {
             const cells = items.slice(i, j + 1)
             const cb = cells.map((c) => c.bbox)
             const region = tables[tableOf.get(p) ?? -1] ?? null
-            const t = cells.length >= 2 ? tableXml(cells, styles, pt.vectors, x0, region) : null
+            const t = cells.length >= 2 ? tableXml(cells, styles, pt.vectors, x0, region, pt.fills) : null
             if (t) {
               const top = region ? region[1] : Math.min(...cb.map((r) => r[1])) - 2
               const gap = Math.min(ph, top - st.cursor)

@@ -17,6 +17,9 @@ func init() {
 	}
 }
 
+// Preload 只在 Windows 上需要（先载入自带的 VC++ 运行库）
+func Preload(string) {}
+
 func apiBase(path string) (uintptr, error) {
 	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil {
