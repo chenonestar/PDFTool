@@ -272,14 +272,20 @@ var (
 	user32                   = windows.NewLazySystemDLL("user32.dll")
 	procEnumWindows          = user32.NewProc("EnumWindows")
 	procGetClassName         = user32.NewProc("GetClassNameW")
+	procGetWindowText        = user32.NewProc("GetWindowTextW")
+	procGetWindowRect        = user32.NewProc("GetWindowRect")
 	procIsWindowVisible      = user32.NewProc("IsWindowVisible")
 	procSetWindowPos         = user32.NewProc("SetWindowPos")
 	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
+	procBringWindowToTop     = user32.NewProc("BringWindowToTop")
 	procAllowSetForeground   = user32.NewProc("AllowSetForegroundWindow")
 	procGetWindowThreadProcs = user32.NewProc("GetWindowThreadProcessId")
 )
 
-// watchDialogs 转换期间每隔一会儿找一次 exe（WINWORD.EXE 等）弹出的对话框，
+// 各程序放文档的主窗口（用户自己开着的文档不去动它）
+var frameClasses = map[string]bool{"OpusApp": true, "XLMAIN": true, "PPTFrameClass": true, "PP12FrameClass": true, "PPTFrameClassBeta": true}
+
+// watchDialogs 转换期间每隔一会儿找一次 exe（WINWORD.EXE 等）弹出的窗口（提示框、对话框），
 // 新出现的放到所有窗口最上层并激活。返回的函数停止查找
 func watchDialogs(exe string) func() {
 	if exe == "" || exe == "." {
@@ -289,7 +295,7 @@ func watchDialogs(exe string) func() {
 	go func() {
 		raised := map[uintptr]bool{}
 		allowed := map[uint32]bool{}
-		t := time.NewTicker(400 * time.Millisecond)
+		t := time.NewTicker(300 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
@@ -305,23 +311,33 @@ func watchDialogs(exe string) func() {
 					allowed[pid] = true
 				}
 			}
-			for _, h := range dialogWindows(pids) {
-				if raised[h] {
+			for _, w := range promptWindows(pids) {
+				if raised[w.h] {
 					continue
 				}
-				raised[h] = true
+				raised[w.h] = true
 				const hwndTopmost = ^uintptr(0) // (HWND)-1
 				const swpNoSize, swpNoMove, swpShowWindow = 0x1, 0x2, 0x40
-				procSetWindowPos.Call(h, hwndTopmost, 0, 0, 0, 0, swpNoSize|swpNoMove|swpShowWindow)
-				procSetForegroundWindow.Call(h)
+				r, _, _ := procSetWindowPos.Call(w.h, hwndTopmost, 0, 0, 0, 0, swpNoSize|swpNoMove|swpShowWindow)
+				procBringWindowToTop.Call(w.h)
+				fg, _, _ := procSetForegroundWindow.Call(w.h)
+				logWindow(exe, w, r != 0, fg != 0)
 			}
 		}
 	}()
 	return func() { close(done) }
 }
 
-// dialogWindows 这些进程当前显示着的对话框（标准对话框和 Office 自己的对话框；不含文档窗口）
-func dialogWindows(pids map[uint32]bool) []uintptr {
+type topWindow struct {
+	h     uintptr
+	pid   uint32
+	class string
+	title string
+	w, h2 int32
+}
+
+// promptWindows 这些进程当前显示着的、不是文档主窗口的顶层窗口（提示框、对话框）
+func promptWindows(pids map[uint32]bool) []topWindow {
 	if len(pids) == 0 {
 		return nil
 	}
@@ -338,7 +354,7 @@ func dialogWindows(pids map[uint32]bool) []uintptr {
 var (
 	enumMu       sync.Mutex
 	enumPids     map[uint32]bool
-	enumOut      []uintptr
+	enumOut      []topWindow
 	enumCallback = windows.NewCallback(func(h uintptr, _ uintptr) uintptr {
 		if v, _, _ := procIsWindowVisible.Call(h); v == 0 {
 			return 1
@@ -348,15 +364,41 @@ var (
 		if !enumPids[pid] {
 			return 1
 		}
-		var buf [64]uint16
+		var buf [256]uint16
 		n, _, _ := procGetClassName.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 		cls := windows.UTF16ToString(buf[:n])
-		if cls == "#32770" || cls == "NUIDialog" || strings.HasPrefix(cls, "bosa_sdm") {
-			enumOut = append(enumOut, h)
+		if frameClasses[cls] {
+			return 1
 		}
+		var rc [4]int32
+		procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&rc[0])))
+		w, ht := rc[2]-rc[0], rc[3]-rc[1]
+		// 太小的（工具提示、看不见的辅助窗口）不算
+		if w < 80 || ht < 40 {
+			return 1
+		}
+		n, _, _ = procGetWindowText.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		enumOut = append(enumOut, topWindow{h: h, pid: pid, class: cls, title: windows.UTF16ToString(buf[:n]), w: w, h2: ht})
 		return 1
 	})
 )
+
+func logWindow(exe string, w topWindow, topmost, foreground bool) {
+	if LogDir == "" {
+		return
+	}
+	p := filepath.Join(LogDir, "office.log")
+	if st, err := os.Stat(p); err == nil && st.Size() > 256<<10 {
+		_ = os.Remove(p)
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %s pid=%d class=%q title=%q size=%dx%d 置顶=%v 前台=%v\n",
+		time.Now().Format("2006-01-02 15:04:05"), exe, w.pid, w.class, w.title, w.w, w.h2, topmost, foreground)
+}
 
 // processIDs 列出某个程序（按文件名）正在运行的进程
 func processIDs(exe string) map[uint32]bool {

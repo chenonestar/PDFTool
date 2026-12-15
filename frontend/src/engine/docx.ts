@@ -234,12 +234,15 @@ function paraXml(p: Paragraph, styles: CharStyle[], x0: number, x1: number, befo
   let right = 0
   let first = 0
   let jc: string
+  // 不到半个字（扫描件识别出的文字不到一个字）的缩进是误差（行的位置差几磅），对齐到页边
+  const jitter = p.size * (p.lines.some((l) => l.ocr) ? 1 : 0.5)
   if (reflow) {
     left = p.align === "center" ? 0 : p.left - x0
     right = p.align === "center" ? 0 : x1 - p.right
     first = p.firstIndent
     jc = JC[p.align] ?? "left"
-    left = Math.max(0, left)
+    left = left < jitter ? 0 : left
+    if (Math.abs(first) < jitter) first = 0
     // 留一点余量（不到一个汉字宽，不会多挤进一个字）：Word 里的字体（特别是数字、英文）稍宽时，不至于每段都多折出一行
     right = (right > 6 ? right : 0) - p.size * 0.8
   } else {
@@ -256,9 +259,9 @@ function paraXml(p: Paragraph, styles: CharStyle[], x0: number, x1: number, befo
       left = -slack
       jc = "right"
     } else {
-      left = Math.max(0, l - x0)
+      left = l - x0 < jitter ? 0 : l - x0
       right = -slack
-      first = multi ? p.firstIndent : 0
+      first = multi && Math.abs(p.firstIndent) >= jitter ? p.firstIndent : 0
       jc = "left"
     }
   }

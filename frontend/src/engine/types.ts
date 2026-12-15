@@ -43,6 +43,8 @@ export interface PLine {
   bbox: Rect4
   baseline: number
   size: number
+  /** OCR 文字层的行（位置是估计的，有几磅误差） */
+  ocr?: boolean
 }
 
 export type Align = "left" | "justify" | "center" | "right"

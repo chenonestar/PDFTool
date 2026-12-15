@@ -82,6 +82,7 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
     endLine() {
       if (cur && cur.length && horizontal) {
         const chars = cur.filter((ch) => ch.c !== "\n")
+        evenOcrSizes(chars, styles, index)
         // MuPDF 会把紧挨着的表格单元格文字合成一行，这里按竖线和大间距再切开
         for (const seg of splitAtRules(chars, styles, vectors)) lines.push(makeLine(seg, styles))
       }
@@ -127,6 +128,31 @@ function fillRGB(cs: mupdf.ColorSpace, c: ArrayLike<number>): RGB | null {
   if (cs.isGray() && c.length >= 1) return [c[0], c[0], c[0]]
   if (cs.isCMYK() && c.length >= 4) return [0, 1, 2].map((i) => (1 - c[i]) * (1 - c[3])) as RGB
   return null
+}
+
+/**
+ * OCR 文字层每个字的宽度是按识别出的位置拉伸的，mupdf 给的字号（横竖缩放的几何平均）跟着宽窄变：
+ * 数字、字母偏小，字距大的汉字偏大。同一行的 OCR 字统一用这一行汉字字号的中位数（取到 0.5 磅）
+ */
+function evenOcrSizes(chars: PChar[], styles: CharStyle[], index: Map<string, number>) {
+  const ocr = chars.filter((c) => styles[c.style].font.endsWith("PDFToolGlyphLess"))
+  if (!ocr.length) return
+  const cjk = ocr.filter((c) => /[\u3400-\u9fff]/.test(c.c)).map((c) => styles[c.style].size)
+  // 没有汉字的行（英文、数字）：按字高估计
+  const sizes = cjk.length ? cjk : ocr.map((c) => (c.bbox[3] - c.bbox[1]) * 0.9)
+  sizes.sort((a, b) => a - b)
+  const size = Math.max(1, Math.round(sizes[sizes.length >> 1] * 2) / 2)
+  for (const c of ocr) {
+    const style = { ...styles[c.style], size }
+    const k = styleKey(style)
+    let si = index.get(k)
+    if (si === undefined) {
+      si = styles.length
+      styles.push(style)
+      index.set(k, si)
+    }
+    c.style = si
+  }
 }
 
 const glyphKey = (x: number, y: number) => `${Math.round(x * 2)},${Math.round(y * 2)}`
@@ -275,7 +301,9 @@ export function makeLine(chars: PChar[], styles: CharStyle[]): PLine {
   }
   const size = [...sizeCount.entries()].sort((a, b) => b[1] - a[1])[0][0]
   // 行基线取出现最多的基线
-  return { chars, bbox, baseline: median(chars.map((c) => c.oy)), size }
+  const line: PLine = { chars, bbox, baseline: median(chars.map((c) => c.oy)), size }
+  if (chars.some((c) => styles[c.style]?.font.endsWith("PDFToolGlyphLess"))) line.ocr = true
+  return line
 }
 
 function median(a: number[]) {
@@ -321,7 +349,8 @@ function continues(g: PLine[], line: PLine): boolean {
   if (gap <= size * 0.5 || gap > size * 2.4) return false
   if (g.length >= 2) {
     const pitch = g[1].baseline - g[0].baseline
-    if (Math.abs(gap - pitch) > size * 0.25) return false
+    // OCR 识别出的行位置有几磅的误差（短行、带标点的行尤其明显）
+    if (Math.abs(gap - pitch) > size * (prev.ocr || line.ocr ? 0.4 : 0.25)) return false
   }
   const left = g.length >= 2 ? Math.min(...g.slice(1).map((l) => l.bbox[0])) : prev.bbox[0]
   // 续行应从段落左边界开始（第一行可以有缩进）
@@ -415,6 +444,8 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
   } else {
     const l = lines[0]
     const mid = (l.bbox[0] + l.bbox[2]) / 2
+    // 扫描件识别出的行位置、页面正文范围都有几磅误差
+    const tol = l.ocr ? Math.max(3, size * 0.5) : 3
     // 单行段落：可用宽度扩展到页面正文范围，但遇到竖线（表格框线）或色块边缘就停下
     const lim = horizontalLimits(l, pt.vectors, textLeft, textRight)
     if (lim.boundedL && lim.boundedR) {
@@ -435,12 +466,12 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
         left = l.bbox[0]
         right = lim.right - 1
       }
-    } else if (Math.abs(mid - (textLeft + textRight) / 2) < 3 && l.bbox[0] - textLeft > size * 2) {
+    } else if (Math.abs(mid - (textLeft + textRight) / 2) < tol && l.bbox[0] - textLeft > size * 2) {
       align = "center"
       const half = Math.min(mid - lim.left, lim.right - mid)
       left = mid - half
       right = mid + half
-    } else if (Math.abs(l.bbox[2] - textRight) < 3 && l.bbox[0] - textLeft > size * 4) {
+    } else if (Math.abs(l.bbox[2] - textRight) < tol && l.bbox[0] - textLeft > size * 4) {
       align = "right"
       left = lim.left
       right = l.bbox[2]
