@@ -212,19 +212,23 @@ func runJob(e Engine, kind Kind, src, dst string, pdf bool) error {
 	}
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
+	// 转换过程中 Office 弹出的提示框（例如 Word 打开 PDF 时的"将转换为可编辑的 Word 文档"）
+	// 会被我们的窗口挡住：盯着它，一出现就提到最上层，让用户看到并确认
+	stop := watchDialogs(j.exe, fmt.Sprintf("%s（%s，%s）", filepath.Base(src), e.Name, j.exe))
+	defer stop()
 	select {
 	case w.jobs <- j:
 	case <-timer.C:
 		return errors.New("前一个文件还没转换完")
 	}
-	// 转换过程中 Office 弹出的提示框（例如 Word 打开 PDF 时的"将转换为可编辑的 Word 文档"）
-	// 会被我们的窗口挡住：盯着它，一出现就提到最上层，让用户看到并确认
-	stop := watchDialogs(j.exe)
-	defer stop()
 	select {
 	case err := <-j.done:
+		if err != nil {
+			logLine("出错：" + err.Error())
+		}
 		return err
 	case <-timer.C:
+		logLine("超时")
 		// 这个线程卡住了：丢掉它，后面的文件用新线程；我们启动的程序在后台看不见，直接结束掉
 		workerMu.Lock()
 		if worker == w {
@@ -285,17 +289,34 @@ var (
 // 各程序放文档的主窗口（用户自己开着的文档不去动它）
 var frameClasses = map[string]bool{"OpusApp": true, "XLMAIN": true, "PPTFrameClass": true, "PP12FrameClass": true, "PPTFrameClassBeta": true}
 
-// watchDialogs 转换期间每隔一会儿找一次 exe（WINWORD.EXE 等）弹出的窗口（提示框、对话框），
-// 新出现的放到所有窗口最上层并激活。返回的函数停止查找
-func watchDialogs(exe string) func() {
-	if exe == "" || exe == "." {
-		return func() {}
+var officeExes = map[string]bool{"winword.exe": true, "excel.exe": true, "powerpnt.exe": true, "wps.exe": true, "et.exe": true, "wpp.exe": true, "wpsoffice.exe": true}
+
+// officeTitle 标题像 Office / WPS 的提示框（"Microsoft Word" 等）
+func officeTitle(t string) bool {
+	for _, k := range []string{"Microsoft Word", "Microsoft Excel", "Microsoft PowerPoint", "Microsoft Office", "WPS"} {
+		if strings.Contains(t, k) {
+			return true
+		}
 	}
+	return false
+}
+
+// watchDialogs 转换期间每隔一会儿看一次新出现的窗口：Office / WPS 弹出的提示框、对话框
+// （属于 exe 等 Office 进程、或者标题是"Microsoft Word"之类）放到所有窗口最上层并激活。
+// 期间新出现的窗口都记到 data/office.log（看不到提示框时用来排查）。返回的函数停止查找
+func watchDialogs(exe, what string) func() {
 	done := make(chan struct{})
+	finished := make(chan struct{})
+	self := windows.GetCurrentProcessId()
+	logLine("开始转换：" + what)
+	seen := map[uintptr]bool{}
+	for _, w := range topWindows() {
+		seen[w.h] = true // 转换前就有的窗口
+	}
 	go func() {
-		raised := map[uintptr]bool{}
+		defer close(finished)
 		allowed := map[uint32]bool{}
-		t := time.NewTicker(300 * time.Millisecond)
+		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
@@ -303,29 +324,41 @@ func watchDialogs(exe string) func() {
 				return
 			case <-t.C:
 			}
-			pids := processIDs(exe)
-			for pid := range pids {
-				if !allowed[pid] {
-					// 允许 Office 自己把提示框放到前台
-					procAllowSetForeground.Call(uintptr(pid))
-					allowed[pid] = true
-				}
-			}
-			for _, w := range promptWindows(pids) {
-				if raised[w.h] {
+			var procs map[uint32]string
+			for _, w := range topWindows() {
+				if seen[w.h] || w.pid == self {
 					continue
 				}
-				raised[w.h] = true
-				const hwndTopmost = ^uintptr(0) // (HWND)-1
-				const swpNoSize, swpNoMove, swpShowWindow = 0x1, 0x2, 0x40
-				r, _, _ := procSetWindowPos.Call(w.h, hwndTopmost, 0, 0, 0, 0, swpNoSize|swpNoMove|swpShowWindow)
-				procBringWindowToTop.Call(w.h)
-				fg, _, _ := procSetForegroundWindow.Call(w.h)
-				logWindow(exe, w, r != 0, fg != 0)
+				seen[w.h] = true
+				if procs == nil {
+					procs = processNames()
+				}
+				name := procs[w.pid]
+				prompt := !frameClasses[w.class] && w.w >= 80 && w.h2 >= 40 &&
+					(officeExes[name] || strings.EqualFold(name, exe) || officeTitle(w.title))
+				res := ""
+				if prompt {
+					if !allowed[w.pid] {
+						// 允许 Office 自己把提示框放到前台
+						procAllowSetForeground.Call(uintptr(w.pid))
+						allowed[w.pid] = true
+					}
+					const hwndTopmost = ^uintptr(0) // (HWND)-1
+					const swpNoSize, swpNoMove, swpShowWindow = 0x1, 0x2, 0x40
+					r, _, _ := procSetWindowPos.Call(w.h, hwndTopmost, 0, 0, 0, 0, swpNoSize|swpNoMove|swpShowWindow)
+					procBringWindowToTop.Call(w.h)
+					fg, _, _ := procSetForegroundWindow.Call(w.h)
+					res = fmt.Sprintf(" → 提到最上层（置顶=%v 前台=%v）", r != 0, fg != 0)
+				}
+				logLine(fmt.Sprintf("新窗口：%s pid=%d class=%q title=%q size=%dx%d%s", name, w.pid, w.class, w.title, w.w, w.h2, res))
 			}
 		}
 	}()
-	return func() { close(done) }
+	return func() {
+		close(done)
+		<-finished
+		logLine("转换结束")
+	}
 }
 
 type topWindow struct {
@@ -336,24 +369,20 @@ type topWindow struct {
 	w, h2 int32
 }
 
-// promptWindows 这些进程当前显示着的、不是文档主窗口的顶层窗口（提示框、对话框）
-func promptWindows(pids map[uint32]bool) []topWindow {
-	if len(pids) == 0 {
-		return nil
-	}
+// topWindows 当前显示着的顶层窗口
+func topWindows() []topWindow {
 	enumMu.Lock()
 	defer enumMu.Unlock()
-	enumPids, enumOut = pids, nil
+	enumOut = nil
 	procEnumWindows.Call(enumCallback, 0)
 	out := enumOut
-	enumPids, enumOut = nil, nil
+	enumOut = nil
 	return out
 }
 
 // EnumWindows 的回调只建一次（Go 能建的回调数量有限，不能每次查找都新建）
 var (
 	enumMu       sync.Mutex
-	enumPids     map[uint32]bool
 	enumOut      []topWindow
 	enumCallback = windows.NewCallback(func(h uintptr, _ uintptr) uintptr {
 		if v, _, _ := procIsWindowVisible.Call(h); v == 0 {
@@ -361,29 +390,35 @@ var (
 		}
 		var pid uint32
 		procGetWindowThreadProcs.Call(h, uintptr(unsafe.Pointer(&pid)))
-		if !enumPids[pid] {
-			return 1
-		}
 		var buf [256]uint16
 		n, _, _ := procGetClassName.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 		cls := windows.UTF16ToString(buf[:n])
-		if frameClasses[cls] {
-			return 1
-		}
 		var rc [4]int32
 		procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&rc[0])))
-		w, ht := rc[2]-rc[0], rc[3]-rc[1]
-		// 太小的（工具提示、看不见的辅助窗口）不算
-		if w < 80 || ht < 40 {
-			return 1
-		}
 		n, _, _ = procGetWindowText.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		enumOut = append(enumOut, topWindow{h: h, pid: pid, class: cls, title: windows.UTF16ToString(buf[:n]), w: w, h2: ht})
+		enumOut = append(enumOut, topWindow{h: h, pid: pid, class: cls, title: windows.UTF16ToString(buf[:n]), w: rc[2] - rc[0], h2: rc[3] - rc[1]})
 		return 1
 	})
 )
 
-func logWindow(exe string, w topWindow, topmost, foreground bool) {
+// processNames 进程号 → 程序文件名（小写）
+func processNames() map[uint32]string {
+	out := map[uint32]string{}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return out
+	}
+	defer windows.CloseHandle(snap)
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	for err = windows.Process32First(snap, &pe); err == nil; err = windows.Process32Next(snap, &pe) {
+		out[pe.ProcessID] = strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
+	}
+	return out
+}
+
+// logLine 往 data/office.log 记一行（超过 256 KB 时重新开始）
+func logLine(msg string) {
 	if LogDir == "" {
 		return
 	}
@@ -396,8 +431,7 @@ func logWindow(exe string, w topWindow, topmost, foreground bool) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "%s %s pid=%d class=%q title=%q size=%dx%d 置顶=%v 前台=%v\n",
-		time.Now().Format("2006-01-02 15:04:05"), exe, w.pid, w.class, w.title, w.w, w.h2, topmost, foreground)
+	fmt.Fprintf(f, "%s %s\r\n", time.Now().Format("2006-01-02 15:04:05"), msg)
 }
 
 // processIDs 列出某个程序（按文件名）正在运行的进程
