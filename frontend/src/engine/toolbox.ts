@@ -1,11 +1,14 @@
 // 工具箱的批量处理：合并、拆分等。输入文件在 Worker 里保持打开（加密文件只需输入一次密码），
 // 处理结果以新 PDF 的字节返回，由界面写到磁盘。
 import * as mupdf from "mupdf"
+import { trackPages } from "./doclife.ts"
 import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
 import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } from "./compress.ts"
 import type { FontResolver } from "./fonts.ts"
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, ocrPageState, ocrRecognizePage, type PageOcrLine } from "./ocrlayer.ts"
+import { pageImage, pageText, textFile } from "./convert.ts"
+import { DocxBuilder, type DocxReport } from "./docx.ts"
 import { prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
 
 // locked：加密文件还没输入正确的密码（mupdf 的 needsPassword() 在认证后仍为 true，要自己记）
@@ -63,7 +66,7 @@ function info(fid: number): ToolFileInfo {
 export function openFile(bytes: Uint8Array): ToolFileInfo {
   let d: mupdf.PDFDocument
   try {
-    d = new mupdf.PDFDocument(bytes)
+    d = trackPages(new mupdf.PDFDocument(bytes))
   } catch {
     throw new Error("无法读取，不是有效的 PDF 文件")
   }
@@ -220,7 +223,7 @@ export async function stamp(
   const shaper = kind === "hf" ? await prepareHeaderFooter(spec as HeaderFooterSpec, fonts) : null
   const encrypted = !f.doc.getTrailer().get("Encrypt").isNull()
   const buf = f.doc.saveToBuffer("encrypt=none")
-  const copy = new mupdf.PDFDocument(buf)
+  const copy = trackPages(new mupdf.PDFDocument(buf))
   try {
     if (assets) stampWatermark(copy, list, spec as WatermarkSpec, assets)
     else stampHeaderFooter(copy, list, spec as HeaderFooterSpec, shaper!)
@@ -235,7 +238,7 @@ export async function stamp(
 /** 复制一份可以修改的文档（保留原来的加密，用输入过的密码打开） */
 function workingCopy(f: ToolFile): mupdf.PDFDocument {
   const buf = f.doc.saveToBuffer("")
-  const copy = new mupdf.PDFDocument(buf)
+  const copy = trackPages(new mupdf.PDFDocument(buf))
   buf.destroy()
   if (copy.needsPassword()) copy.authenticatePassword(f.password)
   return copy
@@ -294,7 +297,7 @@ export function protect(fid: number, o: ProtectOptions): { bytes: Uint8Array } {
   const parts = [`encrypt=${o.method}`, `permissions=${permissionBits(o)}`]
   if (o.userPassword) parts.push(`user-password=${optValue(o.userPassword)}`)
   if (o.ownerPassword) parts.push(`owner-password=${optValue(o.ownerPassword)}`)
-  return { bytes: f.doc.saveToBuffer(`${SAVE},${parts.join(",")}`).asUint8Array().slice() }
+  return { bytes: saveCopy(f, `${SAVE},${parts.join(",")}`) }
 }
 
 /** 移除密码和权限限制 */
@@ -302,7 +305,20 @@ export function unprotect(fid: number): { bytes: Uint8Array } {
   const f = entry(fid)
   if (f.locked) throw new Error("需要密码")
   if (!info(fid).owner) throw new Error("需要权限密码")
-  return { bytes: f.doc.saveToBuffer(`${SAVE},encrypt=none`).asUint8Array().slice() }
+  return { bytes: saveCopy(f, `${SAVE},encrypt=none`) }
+}
+
+/**
+ * 在副本上按 opts 保存。直接用加密 / 垃圾回收选项保存打开着的文档会改动它本身
+ * （之后再读这个文件会解密出乱码），所以工具箱里的文件只用来读，保存都走副本
+ */
+function saveCopy(f: ToolFile, opts: string): Uint8Array {
+  const copy = workingCopy(f)
+  try {
+    return copy.saveToBuffer(opts).asUint8Array().slice()
+  } finally {
+    copy.destroy()
+  }
 }
 
 // ---- 批量 OCR：界面逐页调用（显示进度、可停止），全部识别完再一次写成新文件 ----
@@ -344,4 +360,66 @@ export function ocrFinish(fid: number): { bytes: Uint8Array; pages: number; char
 
 export function ocrAbort(fid: number) {
   ocrJobs.delete(fid)
+}
+
+// ---------- 格式转换 ----------
+
+/** 一页渲染成图片 */
+export function toImage(fid: number, page: number, dpi: number, format: "png" | "jpg", quality: number) {
+  return pageImage(file(fid), page, dpi, format, quality)
+}
+
+/**
+ * 导出纯文本：perPage 时每页一个 TXT，否则合成一个（marks 时每页前加「第 N 页」）。
+ * 返回各个文件的内容，以及没有文字的页数（扫描件要先识别）
+ */
+export function toText(fid: number, pages: number[], keepLines: boolean, perPage: boolean, marks: boolean) {
+  const d = file(fid)
+  const texts = pages.map((p) => pageText(d, p, keepLines))
+  const empty = texts.filter((t) => !t.trim()).length
+  const chars = texts.reduce((s, t) => s + t.replace(/\s/g, "").length, 0)
+  const parts = perPage
+    ? texts.map((t, k) => ({ label: `第${pages[k] + 1}页`, pages: 1, bytes: textFile(t + "\n") }))
+    : [{ label: "", pages: pages.length, bytes: textFile(texts.map((t, k) => (marks ? `—— 第 ${pages[k] + 1} 页 ——\n` : "") + t).join("\n\n") + "\n") }]
+  return { parts, empty, chars }
+}
+
+// PDF 转 Word：一页一页地加（界面可以显示进度），最后生成 docx
+const wordJobs = new Map<number, DocxBuilder>()
+let nextWordJob = 1
+
+export function wordBegin(fid: number, title: string): number {
+  const job = nextWordJob++
+  wordJobs.set(job, new DocxBuilder(file(fid), title))
+  return job
+}
+
+export function wordPage(job: number, page: number) {
+  const b = wordJobs.get(job)
+  if (!b) throw new Error("转换已取消")
+  b.addPage(page)
+}
+
+export async function wordFinish(job: number): Promise<DocxReport> {
+  const b = wordJobs.get(job)
+  wordJobs.delete(job)
+  if (!b) throw new Error("转换已取消")
+  return b.finish()
+}
+
+export function wordAbort(job: number) {
+  wordJobs.delete(job)
+}
+
+/** 取出几页存成新 PDF（没有密码；交给 Microsoft Word 转换用） */
+export function extractPages(fid: number, pages: number[]): Uint8Array {
+  const src = file(fid)
+  const out = new mupdf.PDFDocument()
+  try {
+    const outline = pagesWithOutline(out, src, pages, 0)
+    if (outline.length) writeOutline(out, outline)
+    return out.saveToBuffer(SAVE).asUint8Array().slice()
+  } finally {
+    out.destroy()
+  }
 }

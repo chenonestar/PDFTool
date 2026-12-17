@@ -1,7 +1,29 @@
 <script lang="ts">
   // 工具箱：对磁盘上的 PDF 文件做批量处理（合并、拆分…），结果写成新文件，不改原文件。
   // 文件列表在各个功能之间共用；组件关闭后保持挂载，列表和选项都还在。
-  import { dirName, fileName, joinPath, ocrStatus, pickFolder, pickPDFs, readFile, revealInFolder, writeNewFile, inWails, type OcrStatus } from "./backend"
+  import {
+    dirName,
+    fileName,
+    joinPath,
+    newFolder,
+    ocrStatus,
+    officeConvert,
+    officeEngines,
+    pickOffice,
+    OFFICE_EXT,
+    type OfficeEngine,
+    type OfficeKind,
+    openWithDefault,
+    wordConvert,
+    pickFolder,
+    pickImages,
+    pickPDFs,
+    readFile,
+    revealInFolder,
+    writeNewFile,
+    inWails,
+    type OcrStatus,
+  } from "./backend"
   import type { Engine } from "./engine"
   import { parseRange } from "./print"
   import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./stamp.svelte"
@@ -21,7 +43,7 @@
   }
   let { engine, askPassword, onopen, onclose, openFiles, fonts }: Props = $props()
 
-  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt" | "ocr"
+  type ToolId = "merge" | "split" | "watermark" | "hf" | "compress" | "encrypt" | "ocr" | "toimage" | "totext" | "toword" | "img2pdf" | "office"
   interface Row {
     key: number
     path: string // 拖入但拿不到路径时为空
@@ -36,24 +58,35 @@
     owner: boolean
     parts?: number | string // 拆分预览：份数，或错误提示
   }
-  const TOOLS: { id: ToolId | string; name: string; hint: string; ready: boolean }[] = [
-    { id: "merge", name: "合并", hint: "把多个 PDF 按顺序合成一个", ready: true },
+  const TOOLS: { id: ToolId | string; name: string; hint: string; ready: boolean; group?: string }[] = [
+    { id: "merge", name: "合并", hint: "把多个 PDF 按顺序合成一个", ready: true, group: "PDF 处理" },
     { id: "split", name: "拆分", hint: "按页码范围、每 N 页或书签拆成多个文件", ready: true },
     { id: "watermark", name: "水印", hint: "文字或图片水印，可设透明度、角度、平铺", ready: true },
     { id: "hf", name: "页码 / 页眉页脚", hint: "页码格式、位置、起始页码，页眉页脚文字", ready: true },
     { id: "compress", name: "压缩", hint: "图片降低分辨率、清理冗余、字体子集化", ready: true },
     { id: "encrypt", name: "加密 / 解密", hint: "设置打开密码、权限密码，或移除密码", ready: true },
     { id: "ocr", name: "文字识别（OCR）", hint: "扫描件生成可以搜索、复制的 PDF", ready: true },
+    { id: "toimage", name: "PDF 转图片", hint: "每页存成 PNG 或 JPG", ready: true, group: "格式转换" },
+    { id: "totext", name: "PDF 转文字", hint: "按阅读顺序导出 TXT", ready: true },
+    { id: "toword", name: "PDF 转 Word", hint: "生成可以编辑的 .docx 文档", ready: true },
+    { id: "img2pdf", name: "图片转 PDF", hint: "多张图片合成一个 PDF", ready: true },
+    { id: "office", name: "Office 转 PDF", hint: "Word、Excel、PPT 转成 PDF", ready: true },
   ]
 
   let tool = $state<ToolId>("merge")
+  /** 图片转 PDF 的输入是图片，其他功能的输入是 PDF */
+  const imageTool = $derived(tool === "img2pdf")
+  /** Office 转 PDF 的输入是 Office 文件（只要路径，由 Office / WPS 打开） */
+  const officeTool = $derived(tool === "office")
   let rows: Row[] = $state([])
   let nextKey = 1
   let selKey = $state(-1)
   let busy = $state(false)
   let progress = $state("")
   let error = $state("")
-  let results: { path: string; pages: number; note?: string }[] = $state([])
+  // kind：pdf 可以在标签页里打开；file 用系统默认程序打开；dir 是放结果的文件夹
+  /** first：文件夹里的第一个文件（可以直接打开看） */
+  let results: { path: string; pages: number; note?: string; kind?: "pdf" | "file" | "dir"; first?: string; firstLabel?: string }[] = $state([])
 
   // 合并选项
   let fileBookmarks = $state(true)
@@ -80,8 +113,26 @@
 
   // ---------- 文件列表 ----------
 
-  /** 加入文件（按路径）。不是 PDF 的忽略。 */
+  const IMAGE_EXT = /\.(png|jpe?g|bmp|gif|tiff?|webp)$/i
+  /** 拖进来的文件里，工具箱能接收的：PDF、图片和 Office 文件 */
+  export function accepts(name: string) {
+    return /\.pdf$/i.test(name) || IMAGE_EXT.test(name) || OFFICE_EXT.test(name)
+  }
+
+  /** 加入文件（按路径）。PDF 加到 PDF 列表，图片加到「图片转 PDF」的列表，其他的忽略。 */
   export async function addPaths(paths: string[]) {
+    // 图片：在「图片转 PDF」里，或者拖入的全是图片（切换过去）时才加入；和 PDF 混在一起时忽略
+    const imgs = paths.filter((x) => IMAGE_EXT.test(x))
+    if (imgs.length && (imageTool || imgs.length === paths.length)) {
+      if (!imageTool) selectTool("img2pdf")
+      for (const p of imgs) await addImage(p, fileName(p))
+    }
+    // Office 文件：同样，在「Office 转 PDF」里或者拖入的全是 Office 文件时才加入
+    const offs = paths.filter((x) => OFFICE_EXT.test(x))
+    if (offs.length && (officeTool || offs.length === paths.length)) {
+      if (!officeTool) selectTool("office")
+      for (const p of offs) addOffice(p)
+    }
     for (const p of paths.filter((x) => /\.pdf$/i.test(x))) {
       try {
         await addBytes(await readFile(p), fileName(p), p)
@@ -94,6 +145,16 @@
   /** 加入文件（按内容；浏览器拖入拿不到路径时用） */
   export async function addBytes(bytes: ArrayBuffer, name: string, path = "") {
     error = ""
+    if (IMAGE_EXT.test(name)) {
+      if (!imageTool) selectTool("img2pdf")
+      return addImage(path, name, bytes)
+    }
+    if (OFFICE_EXT.test(name)) {
+      if (!officeTool) selectTool("office")
+      if (path) return addOffice(path)
+      error = `「${name}」：不知道文件在哪里，请用「添加文件…」选择`
+      return
+    }
     let info = await engine.tbOpen(bytes)
     if (info.needsPassword) {
       let err = ""
@@ -119,7 +180,16 @@
   }
 
   async function addDialog() {
-    await addPaths(await pickPDFs())
+    if (imageTool) await addPaths(await pickImages("选择图片（可以多选）"))
+    else if (officeTool) await addPaths(await pickOffice("选择 Word、Excel、PowerPoint 文件（可以多选）"))
+    else await addPaths(await pickPDFs())
+  }
+
+  function selectTool(id: ToolId) {
+    tool = id
+    results = []
+    error = ""
+    progress = ""
   }
 
   async function remove(key: number) {
@@ -130,12 +200,18 @@
     await engine.tbClose(r.fid)
   }
 
+  /** 清空时连同上次生成的文件列表、进度提示一起清掉 */
+  function clearOutput() {
+    results = []
+    error = ""
+    progress = ""
+  }
+
   async function clearAll() {
     const old = rows
     rows = []
     selKey = -1
-    results = []
-    error = ""
+    clearOutput()
     for (const r of old) await engine.tbClose(r.fid)
   }
 
@@ -557,6 +633,427 @@
     }
   }
 
+  // ---------- 图片转 PDF ----------
+  interface ImgRow {
+    key: number
+    path: string // 拖入但拿不到路径时为空
+    name: string
+    bytes?: ArrayBuffer // 没有路径的、WebP 转换过的：内容留在这里
+    thumb: string // 缩略图（对象 URL）
+    width: number
+    height: number
+  }
+  let images: ImgRow[] = $state([])
+  let imgSize = $state("a4")
+  let imgOrient: "auto" | "portrait" | "landscape" = $state("auto")
+  let imgMargin = $state(0)
+  let imgEnlarge = $state(false)
+  let imgName = $state("")
+  let imgNameTouched = $state(false)
+  let imgDir = $state("")
+  let imgDirTouched = $state(false)
+  $effect(() => {
+    const first = images[0]
+    if (!imgNameTouched) imgName = first ? `${first.name.replace(/\.[^.]+$/, "")}${images.length > 1 ? `_等${images.length}张` : ""}.pdf` : ""
+    if (!imgDirTouched) imgDir = images.find((r) => r.path) ? dirName(images.find((r) => r.path)!.path) : ""
+  })
+
+  /** WebP 本程序的 PDF 引擎读不了，用浏览器解码后转成 PNG */
+  async function webpToPng(bytes: ArrayBuffer): Promise<ArrayBuffer> {
+    const bmp = await createImageBitmap(new Blob([bytes]))
+    const c = new OffscreenCanvas(bmp.width, bmp.height)
+    c.getContext("2d")!.drawImage(bmp, 0, 0)
+    bmp.close()
+    return (await c.convertToBlob({ type: "image/png" })).arrayBuffer()
+  }
+
+  async function imageBytes(r: { path: string; name: string; bytes?: ArrayBuffer }): Promise<ArrayBuffer> {
+    if (r.bytes) return r.bytes.slice(0)
+    const b = await readFile(r.path)
+    return /\.webp$/i.test(r.name) ? webpToPng(b) : b
+  }
+
+  async function addImage(path: string, name: string, bytes?: ArrayBuffer) {
+    error = ""
+    try {
+      let b = bytes ?? (await readFile(path))
+      const webp = /\.webp$/i.test(name)
+      if (webp) {
+        try {
+          b = await webpToPng(b)
+        } catch {
+          throw new Error("无法读取")
+        }
+      }
+      const keep = !path || webp ? b.slice(0) : undefined
+      const t = await engine.imageThumb(b)
+      images.push({
+        key: nextKey++,
+        path,
+        name,
+        bytes: keep,
+        thumb: URL.createObjectURL(new Blob([t.bytes as BlobPart], { type: "image/png" })),
+        width: t.width,
+        height: t.height,
+      })
+      results = []
+    } catch (e) {
+      error = `「${name}」${(e as Error).message.replace(/^图片/, "")}`
+    }
+  }
+
+  function removeImage(key: number) {
+    const i = images.findIndex((r) => r.key === key)
+    if (i < 0) return
+    URL.revokeObjectURL(images[i].thumb)
+    images.splice(i, 1)
+  }
+  function moveImage(key: number, delta: number) {
+    const i = images.findIndex((r) => r.key === key)
+    const j = i + delta
+    if (i < 0 || j < 0 || j >= images.length) return
+    const [r] = images.splice(i, 1)
+    images.splice(j, 0, r)
+  }
+  function clearImages() {
+    for (const r of images) URL.revokeObjectURL(r.thumb)
+    images = []
+    clearOutput()
+  }
+  /** 按文件名排序（数字按大小：图2 在 图10 前面） */
+  function sortImages() {
+    const coll = new Intl.Collator("zh-CN", { numeric: true })
+    images.sort((a, b) => coll.compare(a.name, b.name))
+  }
+  // 拖动排序（图片格子）
+  let imgDrag = $state(-1)
+  let imgDropAt = $state(-1)
+  function imgDragOver(e: DragEvent, i: number) {
+    if (imgDrag < 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    imgDropAt = e.clientX < r.left + r.width / 2 ? i : i + 1
+  }
+  function imgDropped(e: DragEvent) {
+    if (imgDrag < 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const i = images.findIndex((r) => r.key === imgDrag)
+    if (i >= 0 && imgDropAt >= 0) {
+      const [r] = images.splice(i, 1)
+      images.splice(imgDropAt > i ? imgDropAt - 1 : imgDropAt, 0, r)
+    }
+    imgDrag = -1
+    imgDropAt = -1
+  }
+  async function chooseImgDir() {
+    const d = await pickFolder("PDF 保存到")
+    if (d) {
+      imgDir = d
+      imgDirTouched = true
+    }
+  }
+
+  async function runImagesPdf() {
+    error = ""
+    results = []
+    let name = imgName.trim()
+    if (!name) return (error = "请填写文件名")
+    if (!/\.pdf$/i.test(name)) name += ".pdf"
+    name = name.replace(/[\\/:*?"<>|]/g, "_")
+    if (!imgDir) return (error = "请选择保存位置")
+    busy = true
+    const t0 = performance.now()
+    try {
+      progress = `正在读取 ${images.length} 张图片…`
+      const files: ArrayBuffer[] = []
+      for (const r of images) files.push(await imageBytes(r))
+      progress = "正在生成 PDF…"
+      const out = await engine.imagesToPdf(
+        files,
+        images.map((r) => r.name),
+        { size: imgSize, orient: imgOrient, margin: imgMargin, enlarge: imgEnlarge },
+      )
+      const path = await writeNewFile(joinPath(imgDir, name), out.bytes)
+      results = [{ path, pages: out.pages, kind: "pdf" }]
+      progress = `完成：${out.pages} 页，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+    } catch (e) {
+      error = (e as Error).message
+      progress = ""
+    } finally {
+      busy = false
+    }
+  }
+
+  // ---------- Office 转 PDF ----------
+  interface OffRow {
+    key: number
+    path: string
+    name: string
+    kind: OfficeKind
+    status: "" | "busy" | "ok" | "err"
+    msg: string
+  }
+  const KIND_NAME: Record<OfficeKind, string> = { word: "Word", excel: "Excel", ppt: "PowerPoint" }
+  function officeKind(name: string): OfficeKind {
+    const e = name.toLowerCase().replace(/^.*\./, "")
+    if (/^(xlsx?|xlsm|xlsb|csv|ods|et|ett)$/.test(e)) return "excel"
+    if (/^(pptx?|pptm|ppsx?|odp|dps|dpt)$/.test(e)) return "ppt"
+    return "word"
+  }
+  let offices: OffRow[] = $state([])
+  let offInfo = $state<{ engines: OfficeEngine[]; exts: string[] } | null>(null)
+  let offLoading = $state(false)
+  let offEngine = $state("") // 空 = 自动
+  let offDir = $state("") // 空 = 和原文件同一个文件夹
+  function addOffice(path: string) {
+    if (offices.some((r) => r.path.toLowerCase() === path.toLowerCase())) return
+    offices.push({ key: nextKey++, path, name: fileName(path), kind: officeKind(path), status: "", msg: "" })
+  }
+  function removeOffice(key: number) {
+    const i = offices.findIndex((r) => r.key === key)
+    if (i >= 0) offices.splice(i, 1)
+  }
+  async function detectOffice() {
+    offLoading = true
+    try {
+      offInfo = await officeEngines()
+      if (offEngine && !offInfo.engines.some((e) => e.id === offEngine)) offEngine = ""
+    } catch (e) {
+      error = "检测 Office 失败：" + (e as Error).message
+    } finally {
+      offLoading = false
+    }
+  }
+  $effect(() => {
+    if ((tool === "office" || tool === "toword") && !offInfo && !offLoading) detectOffice()
+  })
+  /** 这类文件会用哪个程序转换（null = 没有能转的） */
+  function engineFor(kind: OfficeKind): OfficeEngine | null {
+    const es = offInfo?.engines ?? []
+    return es.find((e) => (!offEngine || e.id === offEngine) && e.kinds.includes(kind)) ?? null
+  }
+  const kindsText = (e: OfficeEngine) => e.kinds.map((k) => KIND_NAME[k]).join("、")
+  async function chooseOffDir() {
+    const d = await pickFolder("选择保存位置")
+    if (d) offDir = d
+  }
+
+  async function runOffice() {
+    error = ""
+    // 已经转换成功的不再转（之前的结果保留）；全都成功过时重新全部转换
+    let todo = offices.filter((r) => r.status !== "ok")
+    if (!todo.length || todo.length === offices.length) {
+      todo = offices
+      results = []
+    }
+    busy = true
+    const t0 = performance.now()
+    let ok = 0
+    let bad = 0
+    try {
+      for (const [k, r] of todo.entries()) {
+        r.status = "busy"
+        r.msg = ""
+        progress = `正在转换第 ${k + 1} / ${todo.length} 个「${r.name}」…` + (k === 0 ? "（要先启动 Office，稍等）" : "")
+        try {
+          const out = await officeConvert(r.path, offDir, offEngine)
+          let pages = 0
+          try {
+            const info = await engine.tbOpen(await readFile(out.path))
+            pages = info.pages
+            await engine.tbClose(info.fid)
+          } catch {
+            // 数不出页数也不影响
+          }
+          r.status = "ok"
+          r.msg = `已转换（${out.engine}）`
+          results.push({ path: out.path, pages, note: `用 ${out.engine} 转换`, kind: "pdf" })
+          ok++
+        } catch (e) {
+          r.status = "err"
+          r.msg = (e as Error).message
+          bad++
+        }
+      }
+      progress = `完成：生成 ${ok} 个 PDF` + (bad ? `，${bad} 个失败（原因见列表）` : "") + `，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+    } finally {
+      busy = false
+    }
+  }
+
+  // ---------- PDF 转图片、PDF 转文字 ----------
+  let convScope: "all" | "range" = $state("all")
+  let convRange = $state("")
+  let imgFormat: "png" | "jpg" = $state("png")
+  let imgDpi = $state(150)
+  let jpgQuality = $state(90)
+  let ownFolder = $state(true) // 每个文件的结果放进单独的文件夹
+  let keepLines = $state(false)
+  let txtPerPage = $state(false)
+  let txtMarks = $state(true)
+
+  /** 要转换的页（从 0 开始）；页码范围不对时返回错误文字 */
+  function convPages(r: Row): number[] | string {
+    if (convScope === "all") return Array.from({ length: r.pages }, (_, k) => k)
+    const p = parseRange(convRange, r.pages)
+    if (!p) return convRange.trim() ? `页码范围「${convRange}」不对` : "请输入页码范围"
+    return p.length ? p : "范围里没有页面"
+  }
+
+  /** 输出位置：ownFolder 时新建「原文件名_后缀」文件夹 */
+  async function outDir(r: Row, suffix: string, folder: boolean) {
+    const base = splitDir || dirName(r.path)
+    return folder ? newFolder(joinPath(base, `${stem(r.name)}_${suffix}`)) : base
+  }
+
+  async function runToImage() {
+    error = ""
+    results = []
+    const todo = rows.map((r) => ({ r, pages: convPages(r) }))
+    const bad = todo.find((x) => typeof x.pages === "string")
+    if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    busy = true
+    const t0 = performance.now()
+    let count = 0
+    try {
+      for (const [k, { r, pages }] of todo.entries()) {
+        const list = pages as number[]
+        const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
+        const dir = await outDir(r, "图片", ownFolder)
+        const digits = String(r.pages).length
+        let first = ""
+        let size = ""
+        for (const [j, p] of list.entries()) {
+          progress = head + `第 ${j + 1} / ${list.length} 页…`
+          const img = await engine.tbImage(r.fid, p, imgDpi, imgFormat, jpgQuality)
+          const n = `第${String(p + 1).padStart(digits, "0")}页.${imgFormat}`
+          const path = await writeNewFile(joinPath(dir, ownFolder ? n : `${stem(r.name)}_${n}`), img.bytes)
+          if (!first) {
+            first = path
+            size = `${img.width}×${img.height}`
+          }
+          count++
+        }
+        results.push(
+          ownFolder
+            ? { path: dir, pages: list.length, note: `${list.length} 张 ${imgFormat.toUpperCase()} 图片（第一张 ${size} 像素）`, kind: "dir", first, firstLabel: list.length > 1 ? "打开第一张" : "打开图片" }
+            : { path: first, pages: list.length, note: `${list.length} 张 ${imgFormat.toUpperCase()} 图片，和原文件放在一起`, kind: "file" },
+        )
+      }
+      progress = `完成：生成 ${count} 张图片，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+    } catch (e) {
+      error = (e as Error).message
+      progress = count ? `已生成 ${count} 张图片后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
+  async function runToText() {
+    error = ""
+    results = []
+    const todo = rows.map((r) => ({ r, pages: convPages(r) }))
+    const bad = todo.find((x) => typeof x.pages === "string")
+    if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    busy = true
+    const t0 = performance.now()
+    let empty = 0
+    try {
+      for (const [k, { r, pages }] of todo.entries()) {
+        progress = rows.length > 1 ? `正在导出第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在导出「${r.name}」…`
+        const list = pages as number[]
+        const out = await engine.tbText(r.fid, list, keepLines, txtPerPage, txtMarks)
+        empty += out.empty
+        const note = `${out.chars} 个字` + (out.empty ? `，${out.empty} 页没有文字` : "")
+        if (txtPerPage) {
+          const dir = await outDir(r, "文字", true)
+          let first = ""
+          for (const part of out.parts) {
+            const path = await writeNewFile(joinPath(dir, `${part.label}.txt`), part.bytes)
+            first ||= path
+          }
+          results.push({ path: dir, pages: list.length, note: `${out.parts.length} 个 TXT，` + note, kind: "dir", first, firstLabel: out.parts.length > 1 ? "打开第一个" : "打开" })
+        } else {
+          const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}.txt`), out.parts[0].bytes)
+          results.push({ path, pages: list.length, note, kind: "file" })
+        }
+      }
+      progress =
+        `完成：导出 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` +
+        (empty ? `（有 ${empty} 页没有文字，可能是扫描件，可以先用「文字识别（OCR）」）` : "")
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已导出 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
+  // ---------- PDF 转 Word ----------
+  let wordEngine: "builtin" | "msword" = $state("builtin")
+  /** 电脑上的 Microsoft Word 能不能打开 PDF（2013 及以上；WPS、LibreOffice 不行） */
+  const msWord = $derived(offInfo?.engines.find((e) => e.pdf2word) ?? null)
+
+  async function runToWord() {
+    error = ""
+    results = []
+    const todo = rows.map((r) => ({ r, pages: convPages(r) }))
+    const bad = todo.find((x) => typeof x.pages === "string")
+    if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
+    const noPath = rows.find((r) => !r.path)
+    if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
+    const useWord = wordEngine === "msword" && !!msWord
+    busy = true
+    const t0 = performance.now()
+    let scanned = 0
+    try {
+      for (const [k, { r, pages }] of todo.entries()) {
+        const list = pages as number[]
+        const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
+        const dst = joinPath(splitDir || dirName(r.path), `${stem(r.name)}.docx`)
+        if (useWord) {
+          progress = head + `正在用 Microsoft Word 转换（${list.length} 页，可能要等一会儿；Word 弹出提示时请点「确定」）…`
+          const path = await wordConvert(await engine.tbExtract(r.fid, list), dst)
+          results.push({ path, pages: list.length, note: "用 Microsoft Word 转换", kind: "file" })
+          continue
+        }
+        const job = await engine.tbWordBegin(r.fid, stem(r.name))
+        try {
+          for (const [j, p] of list.entries()) {
+            progress = head + `第 ${j + 1} / ${list.length} 页…`
+            await engine.tbWordPage(job, p)
+          }
+        } catch (e) {
+          await engine.tbWordAbort(job)
+          throw e
+        }
+        progress = head + "正在生成 Word 文件…"
+        const out = await engine.tbWordFinish(job)
+        const path = await writeNewFile(dst, out.bytes)
+        scanned += out.scanned
+        const parts = out.paragraphs ? [`${out.paragraphs} 段文字`] : []
+        if (out.tables) parts.push(`${out.tables} 个表格`)
+        if (out.images) parts.push(`${out.images} 张图片`)
+        if (out.scanned) parts.push(`${out.scanned} 页是扫描件（整页是图片）`)
+        results.push({ path, pages: list.length, note: parts.join("、"), kind: "file" })
+      }
+      progress =
+        `完成：生成 ${results.length} 个 Word 文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` +
+        (scanned ? `（有 ${scanned} 页是扫描件，文字不能编辑；先做「文字识别（OCR）」再转，就能得到文字）` : "")
+    } catch (e) {
+      error = (e as Error).message
+      progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
+    } finally {
+      busy = false
+    }
+  }
+
   const HEAD: Record<ToolId, [string, string]> = {
     merge: ["合并 PDF", "按列表顺序把文件合成一个新文件。拖动或用 ↑↓ 调整顺序。"],
     split: ["拆分 PDF", "列表里的每个文件都按下面的方式拆分，每份生成一个新文件。原文件不会改动。"],
@@ -565,11 +1062,47 @@
     compress: ["压缩 PDF", "降低图片分辨率、去掉冗余数据、只保留用到的字形，生成更小的新文件。原文件不会改动。"],
     encrypt: ["加密 / 解密", "给文件设置打开密码、权限限制，或者移除它们，生成新文件。原文件不会改动。"],
     ocr: ["文字识别（OCR）", "识别扫描件里的文字，给每个文件生成一个可以搜索、复制的新文件，页面看起来不变。原文件不会改动。"],
+    toimage: ["PDF 转图片", "把列表里每个文件的页面存成图片，包括批注和表单的内容。"],
+    totext: ["PDF 转文字", "按阅读顺序（多栏先左后右）导出文字，存成 TXT。扫描件要先做文字识别。"],
+    toword: ["PDF 转 Word", "把 PDF 转成可以编辑的 Word 文档（.docx），尽量保留字体、字号、颜色、段落、表格、图片、印章和页面大小。每个文件生成一个，原文件不会改动。"],
+    img2pdf: ["图片转 PDF", "把多张图片按顺序合成一个 PDF，每张图片一页。拖动缩略图调整顺序。"],
+    office: ["Office 转 PDF", "调用电脑上装的 Microsoft Office、WPS 或 LibreOffice，把 Word、Excel、PowerPoint 文件转成 PDF，每个文件生成一个。原文件不会改动。"],
   }
-  const RUN: Record<ToolId, string> = { merge: "合并", split: "拆分", watermark: "加水印", hf: "加页码 / 页眉页脚", compress: "压缩", encrypt: "加密", ocr: "开始识别" }
+  const RUN: Record<ToolId, string> = {
+    merge: "合并",
+    split: "拆分",
+    watermark: "加水印",
+    hf: "加页码 / 页眉页脚",
+    compress: "压缩",
+    encrypt: "加密",
+    ocr: "开始识别",
+    toimage: "转成图片",
+    totext: "导出文字",
+    toword: "转成 Word",
+    img2pdf: "生成 PDF",
+    office: "开始转换",
+  }
+  const RUNNERS: Record<ToolId, () => Promise<unknown>> = {
+    merge: () => runMerge(),
+    split: () => runSplit(),
+    watermark: () => runStamp(),
+    hf: () => runStamp(),
+    compress: () => runCompress(),
+    encrypt: () => runEncrypt(),
+    ocr: () => runOcr(),
+    toimage: () => runToImage(),
+    totext: () => runToText(),
+    toword: () => runToWord(),
+    img2pdf: () => runImagesPdf(),
+    office: () => runOffice(),
+  }
 
   const totalPages = $derived(rows.reduce((s, r) => s + r.pages, 0))
-  const canRun = $derived(!busy && (tool === "merge" ? rows.length >= 2 : rows.length >= 1) && (tool !== "ocr" || !!ocrSt?.available))
+  const canRun = $derived(
+    !busy &&
+      (imageTool ? images.length >= 1 : officeTool ? offices.length >= 1 && !!offInfo?.engines.length : tool === "merge" ? rows.length >= 2 : rows.length >= 1) &&
+      (tool !== "ocr" || !!ocrSt?.available),
+  )
   const addable = $derived(openFiles.filter((p) => !rows.some((r) => r.path.toLowerCase() === p.toLowerCase())))
 </script>
 
@@ -577,19 +1110,8 @@
   <nav class="tools">
     <h3>工具箱</h3>
     {#each TOOLS as t (t.id)}
-      <button
-        class="tool"
-        class:on={tool === t.id}
-        disabled={!t.ready || busy}
-        title={t.hint}
-        onclick={() => {
-          tool = t.id as ToolId
-          results = []
-          error = ""
-          progress = ""
-        }}
-        data-testid={"tb-" + t.id}
-      >
+      {#if t.group}<h4 class="group">{t.group}</h4>{/if}
+      <button class="tool" class:on={tool === t.id} disabled={!t.ready || busy} title={t.hint} onclick={() => selectTool(t.id as ToolId)} data-testid={"tb-" + t.id}>
         <b>{t.name}</b><span>{t.hint}</span>
       </button>
     {/each}
@@ -603,6 +1125,96 @@
       <p class="muted">{HEAD[tool][1]}</p>
     </div>
 
+    {#if imageTool}
+      <div class="files">
+        <div class="fbar">
+          <button class="ghost" onclick={addDialog} disabled={busy} data-testid="tb-add-images">添加图片…</button>
+          {#if images.length > 1}<button class="ghost" onclick={sortImages} disabled={busy} title="按文件名排序，数字按大小（图2 在 图10 前面）" data-testid="tb-img-sort">按文件名排序</button>{/if}
+          <span class="grow"></span>
+          {#if images.length}
+            <span class="muted">{images.length} 张图片</span>
+            <button onclick={clearImages} disabled={busy} data-testid="tb-img-clear">清空</button>
+          {/if}
+        </div>
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="grid" ondragover={(e) => imgDrag >= 0 && e.preventDefault()} ondrop={imgDropped} data-testid="tb-images">
+          {#each images as r, i (r.key)}
+            <div
+              class="cell"
+              class:before={imgDropAt === i}
+              class:after={imgDropAt === i + 1 && i === images.length - 1}
+              class:dragging={imgDrag === r.key}
+              draggable={!busy}
+              ondragstart={(e) => {
+                imgDrag = r.key
+                e.dataTransfer!.effectAllowed = "move"
+                e.dataTransfer!.setData("text/plain", r.name)
+              }}
+              ondragend={() => {
+                imgDrag = -1
+                imgDropAt = -1
+              }}
+              ondragover={(e) => imgDragOver(e, i)}
+              role="listitem"
+              title={(r.path || r.name) + `\n${r.width}×${r.height} 像素`}
+              data-testid="tb-image"
+            >
+              <div class="thumb"><img src={r.thumb} alt={r.name} draggable="false" /></div>
+              <span class="cname"><b>{i + 1}</b> {r.name}</span>
+              <span class="cacts">
+                <button onclick={() => moveImage(r.key, -1)} disabled={busy || i === 0} title="前移" aria-label="前移">←</button>
+                <button onclick={() => moveImage(r.key, 1)} disabled={busy || i === images.length - 1} title="后移" aria-label="后移">→</button>
+                <button onclick={() => removeImage(r.key)} disabled={busy} title="从列表中移除（不删除文件）" aria-label="移除" data-testid="tb-img-remove">×</button>
+              </span>
+            </div>
+          {:else}
+            <div class="drop-hint">
+              <p>把图片拖到这里，或点「添加图片…」</p>
+              <p class="muted">支持 JPG、PNG、BMP、GIF、TIFF、WebP，可以一次加入多张；手机照片会自动转正</p>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {:else if officeTool}
+      <div class="files">
+        <div class="fbar">
+          <button class="ghost" onclick={addDialog} disabled={busy} data-testid="tb-add-office">添加文件…</button>
+          <span class="grow"></span>
+          {#if offices.length}
+            <span class="muted">{offices.length} 个文件</span>
+            <button onclick={() => {
+                offices = []
+                clearOutput()
+              }} disabled={busy} data-testid="tb-office-clear">清空</button>
+          {/if}
+        </div>
+        <div class="list" data-testid="tb-offices">
+          {#each offices as r, i (r.key)}
+            {@const eng = engineFor(r.kind)}
+            <div class="row" style="cursor:default" data-testid="tb-office-row">
+              <span class="num">{i + 1}</span>
+              <span class="fname" title={r.path}><b>{r.name}</b><small>{dirName(r.path)}</small></span>
+              <span class="meta">
+                <span class="badge kind-{r.kind}">{KIND_NAME[r.kind]}</span>
+                {#if r.status === "busy"}<em>转换中…</em>
+                {:else if r.status === "ok"}<em class="good">✓ {r.msg}</em>
+                {:else if r.status === "err"}<em class="bad" title={r.msg} data-testid="tb-office-err">⚠ {r.msg}</em>
+                {:else if offInfo && !eng}<em class="bad">没有能转换 {KIND_NAME[r.kind]} 文件的程序</em>
+                {:else if eng}<span class="muted">用 {eng.name}</span>{/if}
+              </span>
+              <span class="acts">
+                <button onclick={() => removeOffice(r.key)} disabled={busy} title="从列表中移除（不删除文件）" aria-label="移除" data-testid="tb-office-remove">×</button>
+              </span>
+            </div>
+          {:else}
+            <div class="drop-hint">
+              <p>把 Word、Excel、PowerPoint 文件拖到这里，或点「添加文件…」</p>
+              <p class="muted">支持 doc、docx、rtf、wps、xls、xlsx、csv、et、ppt、pptx、dps 等，可以一次加入多个</p>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {:else}
     <div class="files">
       <div class="fbar">
         <button class="ghost" onclick={addDialog} disabled={busy} data-testid="tb-add">添加文件…</button>
@@ -670,6 +1282,7 @@
         {/each}
       </div>
     </div>
+    {/if}
 
     <div class="opts">
       {#if tool === "merge"}
@@ -792,6 +1405,144 @@
           {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
         </div>
         <p class="muted small">文件名为「原文件名_{encMode === "protect" ? "加密" : "解密"}.pdf」；已有同名文件时自动加编号，不会覆盖。</p>
+      {:else if tool === "toimage" || tool === "totext" || tool === "toword"}
+        <div class="line">
+          <span class="lab">页面</span>
+          <label><input type="radio" bind:group={convScope} value="all" disabled={busy} /> 全部页面</label>
+          <label><input type="radio" bind:group={convScope} value="range" disabled={busy} data-testid="tb-conv-range-on" /> 指定页码</label>
+          {#if convScope === "range"}<input class="n2" placeholder="如 1-3,5" bind:value={convRange} data-testid="tb-conv-range" />{/if}
+        </div>
+        {#if tool === "toimage"}
+          <div class="line">
+            <span class="lab">格式</span>
+            <label><input type="radio" bind:group={imgFormat} value="png" disabled={busy} data-testid="tb-fmt-png" /> PNG（清晰，适合文字、表格）</label>
+            <label><input type="radio" bind:group={imgFormat} value="jpg" disabled={busy} data-testid="tb-fmt-jpg" /> JPG（文件小，适合照片）</label>
+            {#if imgFormat === "jpg"}
+              <select bind:value={jpgQuality} disabled={busy} data-testid="tb-jpg-quality">
+                <option value={95}>质量 最高</option>
+                <option value={90}>质量 高</option>
+                <option value={80}>质量 中</option>
+                <option value={65}>质量 较低（更小）</option>
+              </select>
+            {/if}
+          </div>
+          <div class="line">
+            <span class="lab">分辨率</span>
+            <select bind:value={imgDpi} disabled={busy} data-testid="tb-dpi">
+              <option value={72}>72 DPI（A4 约 595×842 像素）</option>
+              <option value={96}>96 DPI（和屏幕上 100% 一样大）</option>
+              <option value={150}>150 DPI（推荐，A4 约 1240×1754 像素）</option>
+              <option value={200}>200 DPI</option>
+              <option value={300}>300 DPI（打印质量，A4 约 2480×3508 像素）</option>
+              <option value={600}>600 DPI（很大，较慢）</option>
+            </select>
+          </div>
+          <label class="ck"><input type="checkbox" bind:checked={ownFolder} disabled={busy} data-testid="tb-own-folder" /> 每个文件的图片放进一个新文件夹（「原文件名_图片」）</label>
+          <p class="muted small">图片名为「{ownFolder ? "" : "原文件名_"}第001页.{imgFormat}」这样的格式；已有同名文件时自动加编号，不会覆盖。</p>
+        {:else if tool === "totext"}
+          <div class="line">
+            <span class="lab">换行</span>
+            <label title="一段文字合成一行，复制到 Word 里不会断成很多行"><input type="radio" bind:group={keepLines} value={false} disabled={busy} data-testid="tb-txt-join" /> 段内合并成一行（推荐）</label>
+            <label><input type="radio" bind:group={keepLines} value={true} disabled={busy} data-testid="tb-txt-keep" /> 保留原来的换行</label>
+          </div>
+          <div class="line">
+            <span class="lab">输出</span>
+            <label><input type="radio" bind:group={txtPerPage} value={false} disabled={busy} /> 每个 PDF 一个 TXT</label>
+            <label><input type="radio" bind:group={txtPerPage} value={true} disabled={busy} data-testid="tb-txt-perpage" /> 每页一个 TXT（放进新文件夹「原文件名_文字」）</label>
+          </div>
+          {#if !txtPerPage}<label class="ck"><input type="checkbox" bind:checked={txtMarks} disabled={busy} data-testid="tb-txt-marks" /> 每页前面加一行「—— 第 N 页 ——」</label>{/if}
+          <p class="muted small">TXT 用 UTF-8 编码（带 BOM），记事本、Word 都能直接打开。表格同一行的单元格用 Tab 隔开，粘贴到 Excel 里会自动分列；图片里的字导不出来。</p>
+        {:else}
+          <div class="line">
+            <span class="lab">转换方式</span>
+            <label><input type="radio" bind:group={wordEngine} value="builtin" disabled={busy} data-testid="tb-word-builtin" /> 内置（快，不需要装 Office）</label>
+            <label title={msWord ? "" : "没有检测到 Microsoft Word 2013 或更新的版本"}
+              ><input type="radio" bind:group={wordEngine} value="msword" disabled={busy || !msWord} data-testid="tb-word-ms" /> Microsoft Word（复杂版面更准，较慢）</label
+            >
+          </div>
+          {#if offInfo && !msWord}<p class="muted small" data-testid="tb-word-nomsword">没有检测到 Microsoft Word（需要 2013 或更新的版本；WPS 不能用来转换 PDF），用内置方式转换。</p>{/if}
+          <p class="muted small">
+            文字可以直接修改；双栏排版保留成 Word 的分栏，表格转成 Word 表格，图片、印章、批注按原来的位置浮在页面上，线条和边框衬在文字下面。扫描件没有文字，整页按图片放进去，先做「文字识别（OCR）」再转就能得到文字。
+          </p>
+          <p class="muted small">文件名为「原文件名.docx」；已有同名文件时自动加编号，不会覆盖。</p>
+        {/if}
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={splitDir}>{splitDir || "和原文件同一个文件夹"}</span>
+          <button class="ghost" onclick={chooseSplitDir} disabled={busy} data-testid="tb-conv-dir">更改…</button>
+          {#if splitDir}<button onclick={() => (splitDir = "")} disabled={busy}>恢复默认</button>{/if}
+        </div>
+      {:else if tool === "office"}
+        {#if !offInfo}
+          <p class="muted">正在检测电脑上的 Office…</p>
+        {:else if !offInfo.engines.length}
+          <div class="warn" data-testid="tb-office-none">
+            <b>没有找到 Microsoft Office、WPS 或 LibreOffice，不能转换。</b>
+            <p>请先安装其中一个（WPS Office、LibreOffice 都可以免费使用），装好后点「重新检测」。</p>
+            <button onclick={detectOffice} disabled={offLoading}>重新检测</button>
+          </div>
+        {:else}
+          <div class="line">
+            <span class="lab">转换程序</span>
+            <select bind:value={offEngine} disabled={busy} data-testid="tb-office-engine">
+              <option value="">自动（{offInfo.engines.map((e) => e.name).join(" → ")}）</option>
+              {#each offInfo.engines as e (e.id)}
+                <option value={e.id}>{e.name}（{kindsText(e)}）</option>
+              {/each}
+            </select>
+            <button class="ghost" onclick={detectOffice} disabled={busy || offLoading} title="装了新的 Office 后重新检测">重新检测</button>
+          </div>
+          <p class="muted small">
+            自动时优先用 Microsoft Office，没有再用 WPS、LibreOffice；一个程序转换失败时会换下一个。转换时会在后台启动程序，不会打开窗口（PowerPoint 可能会闪一下）。宏不会运行；有打开密码的文件请先去掉密码。
+          </p>
+        {/if}
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={offDir}>{offDir || "和原文件同一个文件夹"}</span>
+          <button class="ghost" onclick={chooseOffDir} disabled={busy} data-testid="tb-office-dir">更改…</button>
+          {#if offDir}<button onclick={() => (offDir = "")} disabled={busy}>恢复默认</button>{/if}
+        </div>
+        <p class="muted small">文件名为「原文件名.pdf」；已有同名文件时自动加编号，不会覆盖。转换成功的文件再点「开始转换」时跳过，只转换剩下的。</p>
+      {:else if tool === "img2pdf"}
+        <div class="line">
+          <span class="lab">页面大小</span>
+          <select bind:value={imgSize} disabled={busy} data-testid="tb-img-size">
+            <option value="a4">A4（210×297 毫米）</option>
+            <option value="a3">A3（297×420 毫米）</option>
+            <option value="a5">A5（148×210 毫米）</option>
+            <option value="b5">B5（176×250 毫米）</option>
+            <option value="letter">Letter（8.5×11 英寸）</option>
+            <option value="legal">Legal（8.5×14 英寸）</option>
+            <option value="image">和图片一样大（按图片自带的分辨率）</option>
+          </select>
+          {#if imgSize !== "image"}
+            <select bind:value={imgOrient} disabled={busy} data-testid="tb-img-orient">
+              <option value="auto">方向跟图片一致</option>
+              <option value="portrait">全部纵向</option>
+              <option value="landscape">全部横向</option>
+            </select>
+          {/if}
+        </div>
+        <div class="line">
+          <span class="lab">页边距</span>
+          <select bind:value={imgMargin} disabled={busy} data-testid="tb-img-margin">
+            <option value={0}>无</option>
+            <option value={5}>窄（5 毫米）</option>
+            <option value={10}>中（10 毫米）</option>
+            <option value={20}>宽（20 毫米）</option>
+          </select>
+          {#if imgSize !== "image"}<label><input type="checkbox" bind:checked={imgEnlarge} disabled={busy} data-testid="tb-img-enlarge" /> 小图片放大到铺满页面</label>{/if}
+        </div>
+        <p class="muted small">图片居中、按比例缩放，不裁剪、不变形；{imgSize === "image" ? "页面和图片一样大（加上页边距）" : imgEnlarge ? "小图片也放大到页面大小（可能变模糊）" : "比页面大的图片缩小，小图片保持原来的大小"}。JPG 原样放进 PDF，不重新压缩。</p>
+        <div class="line">
+          <span class="lab">文件名</span>
+          <input class="name" bind:value={imgName} oninput={() => (imgNameTouched = true)} data-testid="tb-img-name" />
+        </div>
+        <div class="line">
+          <span class="lab">保存到</span>
+          <span class="dir" title={imgDir}>{imgDir || "（请选择）"}</span>
+          <button class="ghost" onclick={chooseImgDir} disabled={busy} data-testid="tb-img-dir">更改…</button>
+        </div>
       {:else}
         <div class="line">
           <span class="lab">拆分方式</span>
@@ -821,7 +1572,7 @@
         <p class="muted small">文件名为「原文件名_第1-3页.pdf」这样的格式；已有同名文件时自动加编号，不会覆盖。</p>
       {/if}
       <div class="run">
-        <button class="primary" onclick={tool === "merge" ? runMerge : tool === "split" ? runSplit : tool === "compress" ? runCompress : tool === "encrypt" ? runEncrypt : tool === "ocr" ? runOcr : runStamp} disabled={!canRun} data-testid="tb-run">
+        <button class="primary" onclick={() => RUNNERS[tool]()} disabled={!canRun} data-testid="tb-run">
           {tool === "encrypt" && encMode === "unprotect" ? "移除密码" : RUN[tool]}
         </button>
         {#if tool === "ocr" && busy}<button onclick={() => (ocrStop = true)} disabled={ocrStop} data-testid="tb-ocr-stop">{ocrStop ? "正在停止…" : "停止"}</button>{/if}
@@ -836,9 +1587,19 @@
         <h4>生成的文件</h4>
         {#each results as r (r.path)}
           <div class="res" data-testid="tb-result">
-            <span class="fname" title={r.path}><b>{fileName(r.path)}</b><small>{r.pages} 页{r.note ? ` · ${r.note}` : ""} · {dirName(r.path)}</small></span>
-            <button class="ghost" onclick={() => onopen(r.path)} data-testid="tb-open">打开</button>
-            {#if inWails()}<button class="ghost" onclick={() => revealInFolder(r.path)}>在文件夹中显示</button>{/if}
+            <span class="fname" title={r.path}
+              ><b>{fileName(r.path)}{r.kind === "dir" ? "（文件夹）" : ""}</b><small>{r.pages} 页{r.note ? ` · ${r.note}` : ""} · {dirName(r.path)}</small></span
+            >
+            {#if r.kind === "dir"}
+              {#if inWails() && r.first}<button class="ghost" onclick={() => openWithDefault(r.first!)} title={r.first} data-testid="tb-open-first">{r.firstLabel}</button>{/if}
+              {#if inWails()}<button class="ghost" onclick={() => openWithDefault(r.path)} data-testid="tb-open-dir">打开文件夹</button>{/if}
+            {:else if r.kind === "file"}
+              {#if inWails()}<button class="ghost" onclick={() => openWithDefault(r.path)} data-testid="tb-open-file">打开</button>{/if}
+              {#if inWails()}<button class="ghost" onclick={() => revealInFolder(r.path)}>在文件夹中显示</button>{/if}
+            {:else}
+              <button class="ghost" onclick={() => onopen(r.path)} data-testid="tb-open">打开</button>
+              {#if inWails()}<button class="ghost" onclick={() => revealInFolder(r.path)}>在文件夹中显示</button>{/if}
+            {/if}
           </div>
         {/each}
       </div>
@@ -868,17 +1629,103 @@
     margin: 0 6px 8px;
     font-size: 15px;
   }
+  .tools .group {
+    margin: 10px 8px 2px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .tools .group:first-of-type {
+    margin-top: 0;
+  }
+  .grid {
+    min-height: 120px;
+    max-height: 45vh;
+    overflow-y: auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 10px;
+    padding: 10px;
+  }
+  .grid .drop-hint {
+    flex: 1;
+  }
+  .cell {
+    width: 132px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--panel);
+    cursor: grab;
+    position: relative;
+  }
+  .cell.dragging {
+    opacity: 0.4;
+  }
+  .cell.before::before,
+  .cell.after::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background: var(--accent);
+  }
+  .cell.before::before {
+    left: -7px;
+  }
+  .cell.after::after {
+    right: -7px;
+  }
+  .thumb {
+    height: 110px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #fff;
+  }
+  .thumb img {
+    max-width: 100%;
+    max-height: 110px;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08);
+  }
+  .cname {
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cname b {
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .cacts {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .cacts button {
+    padding: 0 6px;
+  }
   .tool {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     text-align: left;
-    padding: 7px 10px;
+    padding: 5px 10px;
     white-space: normal;
   }
   .tool span {
     font-size: 12px;
     color: var(--muted);
+    /* 一行，放不下的省略（鼠标停留时显示完整说明），工具多了左栏也不用滚动 */
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .tool:disabled span {
     color: #a3a8b0;
@@ -1004,6 +1851,32 @@
     font-style: normal;
     color: var(--accent);
     margin-left: 6px;
+  }
+  .meta em.good {
+    color: #2e7d32;
+    font-style: normal;
+  }
+  .badge.kind-word {
+    background: #e3ecfa;
+    color: #1f4e9c;
+  }
+  .badge.kind-excel {
+    background: #e2f3e6;
+    color: #1d6b34;
+  }
+  .badge.kind-ppt {
+    background: #fbe9e1;
+    color: #a3401c;
+  }
+  .warn {
+    padding: 10px 12px;
+    border: 1px solid #f0c36d;
+    background: #fff8e6;
+    border-radius: 6px;
+    margin-bottom: 8px;
+  }
+  .warn p {
+    margin: 4px 0 8px;
   }
   .meta em.bad {
     color: var(--warn);

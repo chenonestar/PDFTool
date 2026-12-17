@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"net/http"
 	"os"
@@ -15,10 +16,11 @@ import (
 
 	"pdftool/internal/backend"
 	"pdftool/internal/ocr"
+	"pdftool/internal/office"
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
-const Version = "0.6.0"
+const Version = "0.7.1"
 
 //go:embed all:frontend/dist
 var assets embed.FS
@@ -37,6 +39,7 @@ func main() {
 	if f, err := os.OpenFile(filepath.Join(store.DataDir, "crash.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
 		_ = debug.SetCrashOutput(f, debug.CrashOptions{})
 	}
+	office.LogDir = store.DataDir
 	store.BackupDays = store.LoadSettings().BackupDays
 	_, _ = store.CleanBackups()
 
@@ -49,12 +52,16 @@ func main() {
 		return
 	}
 
+	// 先载入 OCR 自带的 VC++ 运行库，免得之后被系统组件抢先载入旧版（见 ocr.Preload）
+	ocrDir := filepath.Join(exeDir, "ocr")
+	ocr.Preload(ocrDir)
+
 	api := &backend.Server{
 		Store:        store,
 		Fonts:        &backend.FontIndex{Dirs: backend.DefaultFontDirs()},
 		StartupFiles: pdfArgs(os.Args[1:]),
 		Version:      Version,
-		OCR:          &ocr.Engine{Dir: filepath.Join(exeDir, "ocr")},
+		OCR:          &ocr.Engine{Dir: ocrDir},
 	}
 	app := NewApp()
 
@@ -79,6 +86,7 @@ func main() {
 		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 1},
 		OnStartup:        app.startup,
 		OnBeforeClose:    app.beforeClose,
+		OnShutdown:       func(context.Context) { office.Shutdown() },
 		DragAndDrop:      &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: true},
 		Bind:             []interface{}{app},
 		Windows: &windows.Options{

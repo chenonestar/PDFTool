@@ -10,7 +10,7 @@ const stripSubset = (n: string) => n.replace(/^[A-Z]{6}\+/, "")
 export const LIGHT_STROKE = 0.016
 
 function styleKey(s: CharStyle) {
-  return `${s.font}|${s.size.toFixed(2)}|${s.color.map((v) => v.toFixed(3)).join(",")}|${s.bold}|${s.italic}|${s.stroke ?? 0}`
+  return `${s.font}|${s.size.toFixed(2)}|${s.color.map((v) => v.toFixed(3)).join(",")}|${s.bold}|${s.italic}|${s.stroke ?? 0}|${s.hscale ?? 1}`
 }
 
 export interface PageText {
@@ -18,12 +18,16 @@ export interface PageText {
   lines: PLine[]
   vectors: Rect4[] // 线条、色块
   images: Rect4[]
+  /** 有颜色的矩形色块（表格底纹等；不含白色） */
+  fills?: { rect: Rect4; color: RGB }[]
 }
 
 export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
   const vectors: Rect4[] = []
   const images: Rect4[] = []
-  const stroked = collectGraphics(page, vectors, images)
+  const hscales = new Map<string, number>()
+  const fills: { rect: Rect4; color: RGB }[] = []
+  const stroked = collectGraphics(page, vectors, images, hscales, fills)
   const st = page.toStructuredText(STEXT_OPTIONS)
   const styles: CharStyle[] = []
   const index = new Map<string, number>()
@@ -52,6 +56,12 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
         serif: font.isSerif(),
       }
       if (sw > 0 && sw < LIGHT_STROKE) style.stroke = Math.round(sw * 1000) / 1000
+      // 横向缩放：mupdf 给的字号是横竖两个方向的几何平均，换成实际的字高
+      const hs = hscales.get(glyphKey(origin[0], origin[1]))
+      if (hs && Math.abs(hs - 1) > 0.03) {
+        style.hscale = Math.round(hs * 100) / 100
+        style.size = Math.round((size / Math.sqrt(hs)) * 100) / 100
+      }
       const k = styleKey(style)
       let si = index.get(k)
       if (si === undefined) {
@@ -72,6 +82,7 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
     endLine() {
       if (cur && cur.length && horizontal) {
         const chars = cur.filter((ch) => ch.c !== "\n")
+        evenOcrSizes(chars, styles, index)
         // MuPDF 会把紧挨着的表格单元格文字合成一行，这里按竖线和大间距再切开
         for (const seg of splitAtRules(chars, styles, vectors)) lines.push(makeLine(seg, styles))
       }
@@ -79,7 +90,69 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
     },
   })
   st.destroy()
-  return { styles, lines, vectors, images }
+  return { styles, lines, vectors, images, fills }
+}
+
+/** 路径是不是一个横平竖直的矩形（4 个角，或 5 个点首尾相同） */
+function isAxisRect(path: mupdf.Path, ctm: mupdf.Matrix): boolean {
+  if (Math.abs(ctm[1]) > 1e-3 || Math.abs(ctm[2]) > 1e-3) return false
+  const pts: number[][] = []
+  let ok = true
+  let moves = 0
+  path.walk({
+    moveTo(x, y) {
+      moves++
+      pts.push([x, y])
+    },
+    lineTo(x, y) {
+      pts.push([x, y])
+    },
+    curveTo() {
+      ok = false
+    },
+  })
+  if (!ok || moves !== 1) return false
+  const last = pts[pts.length - 1]
+  if (pts.length === 5 && Math.abs(last[0] - pts[0][0]) < 0.01 && Math.abs(last[1] - pts[0][1]) < 0.01) pts.pop()
+  if (pts.length !== 4) return false
+  // 相邻两点要么 x 相同、要么 y 相同
+  return pts.every((p, i) => {
+    const q = pts[(i + 1) % 4]
+    return Math.abs(p[0] - q[0]) < 0.01 || Math.abs(p[1] - q[1]) < 0.01
+  })
+}
+
+/** 设备颜色转成 RGB（0–1）；不认识的颜色空间返回 null */
+function fillRGB(cs: mupdf.ColorSpace, c: ArrayLike<number>): RGB | null {
+  if (cs.isRGB() && c.length >= 3) return [c[0], c[1], c[2]]
+  if (cs.isGray() && c.length >= 1) return [c[0], c[0], c[0]]
+  if (cs.isCMYK() && c.length >= 4) return [0, 1, 2].map((i) => (1 - c[i]) * (1 - c[3])) as RGB
+  return null
+}
+
+/**
+ * OCR 文字层每个字的宽度是按识别出的位置拉伸的，mupdf 给的字号（横竖缩放的几何平均）跟着宽窄变：
+ * 数字、字母偏小，字距大的汉字偏大。同一行的 OCR 字统一用这一行汉字字号的中位数（取到 0.5 磅）
+ */
+function evenOcrSizes(chars: PChar[], styles: CharStyle[], index: Map<string, number>) {
+  const ocr = chars.filter((c) => styles[c.style].font.endsWith("PDFToolGlyphLess"))
+  if (!ocr.length) return
+  const cjk = ocr.filter((c) => /[\u3400-\u9fff]/.test(c.c)).map((c) => styles[c.style].size)
+  // 没有汉字的行（英文、数字）：按字高估计
+  const sizes = cjk.length ? cjk : ocr.map((c) => (c.bbox[3] - c.bbox[1]) * 0.9)
+  sizes.sort((a, b) => a - b)
+  const size = Math.max(1, Math.round(sizes[sizes.length >> 1] * 2) / 2)
+  for (const c of ocr) {
+    const style = { ...styles[c.style], size }
+    const k = styleKey(style)
+    let si = index.get(k)
+    if (si === undefined) {
+      si = styles.length
+      styles.push(style)
+      index.set(k, si)
+    }
+    c.style = si
+  }
 }
 
 const glyphKey = (x: number, y: number) => `${Math.round(x * 2)},${Math.round(y * 2)}`
@@ -89,14 +162,38 @@ const glyphKey = (x: number, y: number) => `${Math.round(x * 2)},${Math.round(y 
  * - 收集线条/色块范围（用于找表格框线；mupdf.js 的 stext 选项不提供这项）
  * - 收集描边文字的字形原点和线宽 / 字号（用于识别伪粗体、轻微加粗）
  */
-function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Map<string, number> {
+/**
+ * 设备回调收到的路径、文字、图片、颜色空间等对象各自持有一份引用，要等 JS 垃圾回收才释放；
+ * 这里只读一下就不用了，回调结束立刻释放（逐页解析大文件时不让 WASM 内存越积越多）
+ */
+function releaseArgs<T extends object>(callbacks: T): T {
+  const out: Record<string, unknown> = {}
+  for (const [k, fn] of Object.entries(callbacks)) {
+    out[k] = (...args: unknown[]) => {
+      try {
+        return (fn as (...a: unknown[]) => unknown)(...args)
+      } finally {
+        for (const a of args) if (a && typeof (a as { destroy?: unknown }).destroy === "function") (a as { destroy(): void }).destroy()
+      }
+    }
+  }
+  return out as T
+}
+
+function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[], hscales: Map<string, number>, fills: { rect: Rect4; color: RGB }[]): Map<string, number> {
   const stroked = new Map<string, number>()
   const push = (r: number[]) => {
     if (r[2] - r[0] < 1e4 && r[3] - r[1] < 1e4) out.push([r[0], r[1], r[2], r[3]])
   }
-  const dev = new mupdf.Device({
-    fillPath(path, _eo, ctm) {
-      push(path.getBounds(null as unknown as mupdf.StrokeState, ctm))
+  const dev = new mupdf.Device(releaseArgs({
+    fillPath(path, _eo, ctm, cs, color, alpha) {
+      const r = path.getBounds(null as unknown as mupdf.StrokeState, ctm)
+      push(r)
+      // 横平竖直的矩形色块（表格底纹）：记下颜色
+      if (alpha > 0.5 && r[2] - r[0] > 3 && r[3] - r[1] > 3 && isAxisRect(path, ctm)) {
+        const rgb = fillRGB(cs, color)
+        if (rgb && rgb.some((v) => v < 0.97)) fills.push({ rect: [r[0], r[1], r[2], r[3]], color: rgb })
+      }
     },
     strokePath(path, stroke, ctm) {
       push(path.getBounds(stroke, ctm))
@@ -107,6 +204,16 @@ function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Map<s
     fillImageMask(_img, ctm) {
       images.push(unitRect(ctm))
     },
+    fillText(text, ctm) {
+      // 横向缩放：字形矩阵横向、竖向的比例
+      text.walk({
+        showGlyph(_font, trm) {
+          const m = mupdf.Matrix.concat(trm, ctm)
+          const v = Math.hypot(m[2], m[3])
+          if (v > 0) hscales.set(glyphKey(m[4], m[5]), Math.hypot(m[0], m[1]) / v)
+        },
+      })
+    },
     strokeText(text, stroke, ctm) {
       // 线宽在用户空间，字号看字形矩阵的竖向缩放
       const lw = stroke.getLineWidth() * Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]))
@@ -114,11 +221,12 @@ function collectGraphics(page: mupdf.Page, out: Rect4[], images: Rect4[]): Map<s
         showGlyph(_font, trm) {
           const m = mupdf.Matrix.concat(trm, ctm)
           const size = Math.hypot(m[2], m[3])
+          if (size > 0 && !hscales.has(glyphKey(m[4], m[5]))) hscales.set(glyphKey(m[4], m[5]), Math.hypot(m[0], m[1]) / size)
           stroked.set(glyphKey(m[4], m[5]), size > 0 ? lw / size : 1)
         },
       })
     },
-  })
+  }))
   try {
     page.runPageContents(dev, mupdf.Matrix.identity)
   } finally {
@@ -174,7 +282,7 @@ function toRGB(color: number[]): RGB {
   return [0, 0, 0]
 }
 
-function makeLine(chars: PChar[], styles: CharStyle[]): PLine {
+export function makeLine(chars: PChar[], styles: CharStyle[]): PLine {
   // 去掉行首行尾空白（行尾空格会让行宽偏大，影响对齐判断）
   let a = 0
   let b = chars.length
@@ -193,7 +301,9 @@ function makeLine(chars: PChar[], styles: CharStyle[]): PLine {
   }
   const size = [...sizeCount.entries()].sort((a, b) => b[1] - a[1])[0][0]
   // 行基线取出现最多的基线
-  return { chars, bbox, baseline: median(chars.map((c) => c.oy)), size }
+  const line: PLine = { chars, bbox, baseline: median(chars.map((c) => c.oy)), size }
+  if (chars.some((c) => styles[c.style]?.font.endsWith("PDFToolGlyphLess"))) line.ocr = true
+  return line
 }
 
 function median(a: number[]) {
@@ -206,16 +316,28 @@ const isAsciiWord = (c: string | undefined) => !!c && /[A-Za-z0-9]/.test(c)
 /** 把行合并为段落 */
 export function groupParagraphs(pt: PageText, pageBounds: Rect4): PageParagraphs {
   const { lines, styles } = pt
-  const groups: PLine[][] = []
-  for (const line of lines) {
-    const g = groups[groups.length - 1]
-    if (g && continues(g, line)) g.push(line)
-    else groups.push([line])
-  }
   // 页面正文范围（用于判断单行段落的对齐方式）
   const textLeft = Math.min(...lines.map((l) => l.bbox[0]), pageBounds[2])
   const textRight = Math.max(...lines.map((l) => l.bbox[2]), pageBounds[0])
-  const paragraphs = groups.map((g, id) => buildParagraph(id, g, pt, textLeft, textRight))
+  // 左右都有框线的行在表格单元格里，不和外面的行连成一段（如小标题下面紧跟着表头）
+  const inCell = (l: PLine) => {
+    const lim = horizontalLimits(l, pt.vectors, textLeft, textRight)
+    return lim.boundedL && lim.boundedR
+  }
+  const groups: PLine[][] = []
+  const cells: boolean[] = []
+  let prevCell = false
+  for (const line of lines) {
+    const g = groups[groups.length - 1]
+    const cell = inCell(line)
+    if (g && cell === prevCell && continues(g, line)) g.push(line)
+    else {
+      groups.push([line])
+      cells.push(cell)
+    }
+    prevCell = cell
+  }
+  const paragraphs = groups.map((g, id) => buildParagraph(id, g, pt, textLeft, textRight, cells[id]))
   return { styles, paragraphs, obstacles: [...pt.vectors, ...pt.images] }
 }
 
@@ -227,7 +349,8 @@ function continues(g: PLine[], line: PLine): boolean {
   if (gap <= size * 0.5 || gap > size * 2.4) return false
   if (g.length >= 2) {
     const pitch = g[1].baseline - g[0].baseline
-    if (Math.abs(gap - pitch) > size * 0.25) return false
+    // OCR 识别出的行位置有几磅的误差（短行、带标点的行尤其明显）
+    if (Math.abs(gap - pitch) > size * (prev.ocr || line.ocr ? 0.4 : 0.25)) return false
   }
   const left = g.length >= 2 ? Math.min(...g.slice(1).map((l) => l.bbox[0])) : prev.bbox[0]
   // 续行应从段落左边界开始（第一行可以有缩进）
@@ -241,10 +364,41 @@ function continues(g: PLine[], line: PLine): boolean {
   if (prev.bbox[2] < right - size * 1.5) return false
   // 下一行必须从上一行范围内开始（排除相邻栏）
   if (line.bbox[0] > prev.bbox[2] - size) return false
+  // 大字（标题、红头）字距差得多的不是一段（联合发文的红头：每行一个单位名称，字数不同、各自撑满同样的宽度）。
+  // 正文不看：两端对齐时后面跟着放不下的网址、长英文词，这一行的字距会被拉得很大
+  if (size >= 20) {
+    const pa = cjkPitch(prev)
+    const pb = cjkPitch(line)
+    if (pa && pb && Math.abs(pa - pb) > Math.min(pa, pb) * 0.08) return false
+  }
+  // 项目符号、编号开头的行是新的一条
+  // （上一行以"DB31/"这样的编号、英文断开时，下一行开头的"933、"是接着上一行的，不是编号）
+  const text = line.chars.map((c) => c.c).join("")
+  if (LIST_MARK.test(text)) {
+    const end = prev.chars.map((c) => c.c).join("").trimEnd().slice(-1)
+    if (!(/^\s*\d/.test(text) && /[/\-–_A-Za-z0-9(（]/.test(end))) return false
+  }
   return true
 }
 
-function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: number, textRight: number): Paragraph {
+/** 一行里相邻两个汉字的间距（中位数）；汉字太少时为 0 */
+function cjkPitch(l: PLine): number {
+  const d: number[] = []
+  const cs = l.chars.filter((c) => !/\s/.test(c.c)) // "上 海 市"这样中间夹空格的也算
+  for (let i = 0; i + 1 < cs.length; i++) {
+    const a = cs[i]
+    const b = cs[i + 1]
+    if (/[\u3400-\u9fff]/.test(a.c) && /[\u3400-\u9fff]/.test(b.c)) d.push(b.ox - a.ox)
+  }
+  if (d.length < 4) return 0
+  d.sort((x, y) => x - y)
+  return d[d.length >> 1]
+}
+
+/** 列表项开头：项目符号，或"1." "2、" "(3)" "（四）" "五、" "第三条"这样的编号（"2.5 亿"这种不算） */
+export const LIST_MARK = /^\s*(?:[•●○■□◆◇▪▫►▶➢✓✔※❖]|第[一二三四五六七八九十百零〇\d]{1,4}[条章节](?!件)|\d{1,3}[.、)）](?!\d)|[(（]\d{1,3}[)）]|[(（][一二三四五六七八九十]{1,3}[)）]|[一二三四五六七八九十]{1,3}、)/
+
+function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: number, textRight: number, inCell = false): Paragraph {
   const bbox: Rect4 = [Infinity, Infinity, -Infinity, -Infinity]
   for (const l of lines) {
     bbox[0] = Math.min(bbox[0], l.bbox[0])
@@ -281,6 +435,8 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
     left = Math.min(...lines.slice(1).map((l) => l.bbox[0]))
     right = Math.max(...lines.map((l) => l.bbox[2]))
     firstIndent = Math.max(0, lines[0].bbox[0] - left)
+    // 多行的表格单元格（每行左右都有框线）
+    cell = inCell
     const body = lines.slice(0, -1)
     const centers = lines.map((l) => (l.bbox[0] + l.bbox[2]) / 2)
     if (body.every((l) => Math.abs(l.bbox[2] - right) < size * 0.3)) align = "justify"
@@ -288,6 +444,8 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
   } else {
     const l = lines[0]
     const mid = (l.bbox[0] + l.bbox[2]) / 2
+    // 扫描件识别出的行位置、页面正文范围都有几磅误差
+    const tol = l.ocr ? Math.max(3, size * 0.5) : 3
     // 单行段落：可用宽度扩展到页面正文范围，但遇到竖线（表格框线）或色块边缘就停下
     const lim = horizontalLimits(l, pt.vectors, textLeft, textRight)
     if (lim.boundedL && lim.boundedR) {
@@ -308,12 +466,12 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
         left = l.bbox[0]
         right = lim.right - 1
       }
-    } else if (Math.abs(mid - (textLeft + textRight) / 2) < 3 && l.bbox[0] - textLeft > size * 2) {
+    } else if (Math.abs(mid - (textLeft + textRight) / 2) < tol && l.bbox[0] - textLeft > size * 2) {
       align = "center"
       const half = Math.min(mid - lim.left, lim.right - mid)
       left = mid - half
       right = mid + half
-    } else if (Math.abs(l.bbox[2] - textRight) < 3 && l.bbox[0] - textLeft > size * 4) {
+    } else if (Math.abs(l.bbox[2] - textRight) < tol && l.bbox[0] - textLeft > size * 4) {
       align = "right"
       left = lim.left
       right = l.bbox[2]

@@ -40,3 +40,13 @@ func revealInFolder(path string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `explorer.exe /select,"` + path + `"`}
 	return cmd.Start()
 }
+
+// openWithDefault 用文件类型关联的默认程序打开文件。
+func openWithDefault(path string) error {
+	verb, _ := windows.UTF16PtrFromString("open")
+	file, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, verb, file, nil, nil, windows.SW_SHOWNORMAL)
+}

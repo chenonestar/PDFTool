@@ -10,6 +10,7 @@ import (
 
 	"pdftool/internal/backend"
 	"pdftool/internal/ocr"
+	"pdftool/internal/office"
 )
 
 func main() {
@@ -18,6 +19,7 @@ func main() {
 	data := flag.String("data", "build/devdata", "数据目录")
 	fonts := flag.String("fonts", "", "字体目录，逗号分隔；默认用系统字体目录")
 	ocrDir := flag.String("ocr", "build/ocr", "OCR 运行库与模型目录（scripts/fetch-ocr.sh build/ocr linux）")
+	soffice := flag.String("soffice", "", "LibreOffice 的 soffice 路径（Office 转 PDF；为空时自动查找）")
 	flag.Parse()
 
 	store, err := backend.NewStore(*data)
@@ -28,7 +30,7 @@ func main() {
 	if *fonts != "" {
 		dirs = strings.Split(*fonts, ",")
 	}
-	api := &backend.Server{Store: store, Fonts: &backend.FontIndex{Dirs: dirs}, StartupFiles: flag.Args(), Version: "dev", OCR: &ocr.Engine{Dir: *ocrDir}}
+	api := &backend.Server{Store: store, Fonts: &backend.FontIndex{Dirs: dirs}, StartupFiles: flag.Args(), Version: "dev", OCR: &ocr.Engine{Dir: *ocrDir}, Office: &office.Converter{Soffice: *soffice}}
 	files := http.FileServer(http.Dir(*dist))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {

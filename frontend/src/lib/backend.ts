@@ -10,10 +10,12 @@ interface WailsApp {
   OpenImageDialog(): Promise<string>
   SaveImageDialog(name: string): Promise<string>
   OpenImagesDialog(title: string): Promise<string[] | null>
+  OpenOfficeDialog(title: string): Promise<string[] | null>
   PickPDFDialog(title: string): Promise<string>
   SavePDFDialog(title: string, name: string): Promise<string>
   PickFolderDialog(title: string): Promise<string>
   RevealInFolder(path: string): Promise<void>
+  OpenWithDefault(path: string): Promise<void>
   OpenJSONDialog(title: string): Promise<string>
   SaveJSONDialog(title: string, name: string): Promise<string>
 }
@@ -21,6 +23,7 @@ interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void
   OnFileDrop(cb: (x: number, y: number, paths: string[]) => void, useDropTarget: boolean): void
   OnFileDropOff(): void
+  ClipboardGetText?(): Promise<string>
 }
 const wails = (): WailsApp | undefined => (window as unknown as { go?: { main?: { App?: WailsApp } } }).go?.main?.App
 const runtime = (): WailsRuntime | undefined => (window as unknown as { runtime?: WailsRuntime }).runtime
@@ -121,9 +124,9 @@ export function onEvent(name: string, cb: (...data: unknown[]) => void): () => v
 export function onFileDrop(cb: (paths: string[]) => void): () => void {
   const rt = runtime()
   if (!rt?.OnFileDrop) return () => {}
+  // 交给回调的是全部路径：打开文档时只要 PDF，工具箱还接收图片，由回调自己挑
   rt.OnFileDrop((_x, _y, paths) => {
-    const pdfs = (paths ?? []).filter((p) => /\.pdf$/i.test(p))
-    if (pdfs.length) cb(pdfs)
+    if (paths?.length) cb(paths)
   }, false)
   return () => rt.OnFileDropOff()
 }
@@ -139,6 +142,13 @@ export async function copyText(text: string) {
     document.execCommand("copy")
     ta.remove()
   }
+}
+
+/** 读剪贴板文字：Windows 版走 Wails 运行时（不用浏览器的剪贴板权限），浏览器里用 navigator.clipboard */
+export async function readClipboard(): Promise<string> {
+  const rt = runtime()
+  if (rt?.ClipboardGetText) return (await rt.ClipboardGetText()) ?? ""
+  return navigator.clipboard.readText()
 }
 
 /** 选择一张图片文件（替换图片用） */
@@ -182,6 +192,59 @@ export async function writeNewFile(path: string, bytes: Uint8Array): Promise<str
   const r = await fetch("/api/write?path=" + encodeURIComponent(path), { method: "POST", body: bytes as BodyInit })
   if (!r.ok) throw new Error(`写入失败：${await r.text()}`)
   return (await r.json()).path
+}
+
+/** 新建一个文件夹（不和已有的重名，同名时自动加编号），返回实际的路径 */
+export async function newFolder(path: string): Promise<string> {
+  const r = await fetch("/api/newdir?path=" + encodeURIComponent(path), { method: "POST" })
+  if (!r.ok) throw new Error(`无法新建文件夹：${await r.text()}`)
+  return (await r.json()).path
+}
+
+/** 选择多个 Office 文件（Office 转 PDF） */
+export async function pickOffice(title = "选择 Office 文件"): Promise<string[]> {
+  const w = wails()
+  if (w) return (await w.OpenOfficeDialog(title)) ?? []
+  const p = prompt(`${title}：输入完整路径，多个用 | 分隔（开发模式）`)
+  return p ? p.split("|").map((x) => x.trim()).filter(Boolean) : []
+}
+
+/** Office 转 PDF 能接收的文件 */
+export const OFFICE_EXT = /\.(docx?|docm|dotx?|rtf|odt|wps|wpt|xlsx?|xlsm|xlsb|csv|ods|et|ett|pptx?|pptm|ppsx?|odp|dps|dpt)$/i
+
+export type OfficeKind = "word" | "excel" | "ppt"
+export interface OfficeEngine {
+  id: string
+  name: string
+  kinds: OfficeKind[]
+  paths: Partial<Record<OfficeKind, string>>
+  /** 能把 PDF 转成 Word（Microsoft Word 2013 及以上） */
+  pdf2word?: boolean
+}
+/** 电脑上可以用来转换 Office 文件的程序（Microsoft Office、WPS、LibreOffice），以及支持的扩展名 */
+export async function officeEngines(): Promise<{ engines: OfficeEngine[]; exts: string[] }> {
+  const r = await fetch("/api/office")
+  if (!r.ok) throw new Error(await r.text())
+  return r.json()
+}
+/** 把一个 Office 文件转成 PDF，保存到 dir（为空时和原文件放在一起），返回生成的文件和实际用的程序 */
+export async function officeConvert(src: string, dir: string, engine: string): Promise<{ path: string; engine: string }> {
+  const q = new URLSearchParams({ src, dir, engine })
+  const r = await fetch("/api/office/convert?" + q, { method: "POST" })
+  if (!r.ok) throw new Error((await r.text()).trim())
+  return r.json()
+}
+
+/** 用 Microsoft Word 把 PDF（内容）转成 Word 文档，保存为 dst（同名时自动编号），返回实际的文件名 */
+export async function wordConvert(pdf: Uint8Array, dst: string): Promise<string> {
+  const r = await fetch("/api/office/pdf2word?" + new URLSearchParams({ dst }), { method: "POST", body: pdf as BodyInit })
+  if (!r.ok) throw new Error((await r.text()).trim())
+  return (await r.json()).path
+}
+
+/** 用系统默认的程序打开文件或文件夹 */
+export async function openWithDefault(path: string) {
+  await wails()?.OpenWithDefault(path)
 }
 
 /** 选择一个 JSON 文件（导入表单数据） */

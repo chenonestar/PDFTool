@@ -74,7 +74,13 @@ console.log("== 用快捷键编辑第二段（Ctrl+Enter）")
 await page.locator('[data-page="0"] .para[aria-label*="特别提醒"]').click()
 await ta.waitFor()
 await ta.press("End")
-await page.keyboard.type("（已阅）") // 在段末接着打字，原有的粗体、红字样式保留
+// 在段末用右键菜单粘贴（和打字一样，原有的粗体、红字样式保留）
+await page.evaluate(() => navigator.clipboard.writeText("（已阅）"))
+await ta.click({ button: "right", position: { x: 5, y: 5 } })
+await page.keyboard.press("End") // 右键会把光标移到点的位置，移回段末
+await page.getByTestId("em-paste").click()
+await page.waitForFunction(() => document.querySelector('[data-testid="para-editor"]').innerText.includes("（已阅）"))
+check(true, "编辑框右键粘贴")
 await act(() => ta.press("Control+Enter"), /已修改/)
 check(true, "Ctrl+Enter 应用")
 
@@ -177,6 +183,37 @@ check((await page.locator(".sel").count()) > 0, "拖动选取文字")
 await act(() => page.keyboard.press("Control+c"), /已复制/)
 const clip = await page.evaluate(() => navigator.clipboard.readText())
 check(clip.length > 5, `复制到剪贴板：${clip.slice(0, 20)}…`)
+{
+  // 右键菜单：页面上选中了文字时「复制」
+  await page.evaluate(() => navigator.clipboard.writeText(""))
+  await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.15, { button: "right" })
+  await page.getByTestId("em-copy-page").waitFor()
+  check((await page.getByTestId("em-cut").count()) === 0, "页面上右键：只有「复制」")
+  await act(() => page.getByTestId("em-copy-page").click(), /已复制/)
+  check((await page.evaluate(() => navigator.clipboard.readText())) === clip && (await page.locator(".sel").count()) > 0, "右键复制：和 Ctrl+C 复制的一样，选区还在")
+  // 输入框：全选、复制、剪切、粘贴
+  await page.keyboard.press("Control+f")
+  const si = page.getByTestId("search-input")
+  await si.fill("关于开展")
+  await si.click({ button: "right" })
+  check(await page.getByTestId("em-copy").isDisabled(), "输入框右键：没选中文字时「剪切」「复制」不能点")
+  await page.getByTestId("em-all").click()
+  await si.click({ button: "right" })
+  await page.getByTestId("em-copy").click()
+  check((await page.evaluate(() => navigator.clipboard.readText())) === "关于开展", "全选后复制")
+  await si.click({ button: "right" })
+  await page.getByTestId("em-cut").click()
+  check((await si.inputValue()) === "" && (await page.evaluate(() => navigator.clipboard.readText())) === "关于开展", "剪切：输入框清空，内容进剪贴板")
+  await page.evaluate(() => navigator.clipboard.writeText("文档"))
+  await si.click({ button: "right" })
+  await page.getByTestId("em-paste").click()
+  await page.waitForFunction(() => document.querySelector('[data-testid="search-input"]').value === "文档")
+  check(true, "粘贴到输入框")
+  await si.click({ button: "right" })
+  await page.keyboard.press("Escape")
+  check((await page.getByTestId("edit-menu").count()) === 0 && (await si.isVisible()), "Esc 只关菜单，不关搜索栏")
+  await si.press("Escape")
+}
 
 console.log("== 多标签与关闭提醒")
 await page.goto(`${BASE}/?open=${encodeURIComponent(work)}&open=${encodeURIComponent(path.join(ROOT, "testdata/samples/02-表格.pdf"))}`)
@@ -1780,6 +1817,245 @@ console.log("== 文字识别（OCR）")
     }
   }
 }
+console.log("== 格式转换：PDF 转图片、PDF 转文字、图片转 PDF")
+{
+  const S = (n) => path.join(ROOT, "testdata/samples", n)
+  const CV = path.join(OUT, "convert")
+  fs.rmSync(CV, { recursive: true, force: true })
+  fs.mkdirSync(CV, { recursive: true })
+  const mupdf = await import("mupdf")
+  await page.goto(BASE)
+  await page.getByTestId("empty-toolbox").click()
+  await page.getByTestId("toolbox").waitFor()
+  const rows = page.getByTestId("tb-row")
+  // 点「开始」并等这一次的结果（上一次的结果先做标记，免得误认）
+  const run = async () => {
+    await page.evaluate(() => document.querySelectorAll('[data-testid="tb-result"],[data-testid="tb-error"]').forEach((e) => (e.dataset.stale = "1")))
+    await page.getByTestId("tb-run").click()
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="tb-result"]:not([data-stale]),[data-testid="tb-error"]:not([data-stale])') &&
+        !document.querySelector('[data-testid="tb-run"]').disabled,
+      null,
+      { timeout: 60000 },
+    )
+  }
+  page.on("dialog", (d) => d.accept(CV))
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [S("03-双栏.pdf"), S("08-横向纵向混排.pdf")])
+  await rows.nth(1).waitFor()
+
+  // PDF 转图片：每个文件一个文件夹，文件名「第N页.png」
+  await page.getByTestId("tb-toimage").click()
+  await page.getByTestId("tb-conv-dir").click()
+  await page.getByTestId("tb-dpi").selectOption("72")
+  await run()
+  const d1 = path.join(CV, "08-横向纵向混排_图片")
+  const imgs = fs.existsSync(d1) ? fs.readdirSync(d1).sort() : []
+  check(imgs.join("|") === "第1页.png|第2页.png" && fs.existsSync(path.join(CV, "03-双栏_图片", "第1页.png")), `PDF 转图片：每个文件一个文件夹（${imgs.join("、")}）`)
+  if (imgs.length) {
+    const im = new mupdf.Image(fs.readFileSync(path.join(d1, "第1页.png")))
+    const b = new mupdf.PDFDocument(fs.readFileSync(S("08-横向纵向混排.pdf"))).loadPage(0).getBounds()
+    check(Math.abs(im.getWidth() - (b[2] - b[0])) < 1 && Math.abs(im.getHeight() - (b[3] - b[1])) < 1, `72 DPI：${im.getWidth()}×${im.getHeight()}，和页面大小一样`)
+  }
+  check((await page.getByTestId("tb-result").count()) === 2 && (await page.getByTestId("tb-result").first().innerText()).includes("（文件夹）"), "结果列出两个文件夹")
+  // 再转一次：文件夹自动编号
+  await page.getByTestId("tb-fmt-jpg").check()
+  await page.getByTestId("tb-conv-range-on").check()
+  await page.getByTestId("tb-conv-range").fill("2")
+  await rows.nth(0).getByTestId("tb-remove").click()
+  await run()
+  const d2 = path.join(CV, "08-横向纵向混排_图片 (2)")
+  check(fs.existsSync(d2) && fs.readdirSync(d2).join() === "第2页.jpg" && fs.readFileSync(path.join(d2, "第2页.jpg"))[0] === 0xff, "JPG、只转第 2 页、新文件夹自动编号「(2)」")
+  // 不建文件夹：「原文件名_第N页」放在一起
+  await page.getByTestId("tb-own-folder").uncheck()
+  await run()
+  check(fs.existsSync(path.join(CV, "08-横向纵向混排_第2页.jpg")), "不建文件夹时文件名「原文件名_第2页.jpg」")
+  await page.getByTestId("tb-conv-range").fill("5")
+  await run()
+  check((await page.getByTestId("tb-error").innerText()).includes("范围"), "页码超出：" + (await page.getByTestId("tb-error").innerText()))
+  await page.screenshot({ path: path.join(OUT, "45-PDF转图片.png") })
+
+  // PDF 转文字：一个 TXT，加页码；扫描件提示先做 OCR
+  await page.getByTestId("tb-totext").click()
+  await page.getByTestId("tb-conv-range").fill("1-2")
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [S("02-表格.pdf"), S("04-扫描件.pdf")])
+  await rows.nth(2).waitFor()
+  await page.getByTestId("tb-conv-range-on").evaluate((e) => e.closest("div").querySelector('input[value="all"]').click())
+  await run()
+  const prog = await page.getByTestId("tb-progress").innerText()
+  check(/导出 3 个文件/.test(prog) && /2 页没有文字.*OCR/.test(prog), "PDF 转文字：" + prog)
+  const t = fs.existsSync(path.join(CV, "02-表格.txt")) ? fs.readFileSync(path.join(CV, "02-表格.txt")) : Buffer.alloc(0)
+  check(t[0] === 0xef && t.toString().includes("序号\t项目名称\t数量") && t.toString().includes("\r\n"), "TXT：UTF-8 BOM、表格用 Tab、Windows 换行")
+  await page.getByTestId("tb-txt-perpage").check()
+  await run()
+  const td = path.join(CV, "08-横向纵向混排_文字")
+  check(fs.existsSync(td) && fs.readdirSync(td).sort().join() === "第1页.txt,第2页.txt", "每页一个 TXT，放进「原文件名_文字」文件夹")
+  await page.screenshot({ path: path.join(OUT, "46-PDF转文字.png") })
+
+  // 图片转 PDF：拖入的全是图片时自动切换；排序、拖动、删除
+  const ID = path.join(CV, "图片")
+  fs.mkdirSync(ID)
+  const mk = (w, h) => {
+    const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], false)
+    pix.clear(200)
+    return pix
+  }
+  fs.writeFileSync(path.join(ID, "图10.png"), mk(300, 200).asPNG())
+  fs.writeFileSync(path.join(ID, "图2.jpg"), mk(200, 300).asJPEG(80))
+  fs.writeFileSync(path.join(ID, "说明.txt"), "x")
+  const webp = await page.evaluate(() => {
+    const c = document.createElement("canvas")
+    c.width = 120
+    c.height = 80
+    c.getContext("2d").fillRect(0, 0, 60, 40)
+    return c.toDataURL("image/webp").split(",")[1]
+  })
+  fs.writeFileSync(path.join(ID, "图1.webp"), Buffer.from(webp, "base64"))
+  await page.getByTestId("tb-merge").click()
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), ["图10.png", "图2.jpg", "图1.webp"].map((n) => path.join(ID, n)))
+  const cells = page.getByTestId("tb-image")
+  await cells.nth(2).waitFor()
+  const cnames = async () => (await cells.locator(".cname").allInnerTexts()).map((t) => t.replace(/^\d+\s*/, ""))
+  check((await page.getByTestId("tb-img-name").count()) === 1 && (await cnames()).join("|") === "图10.png|图2.jpg|图1.webp", "拖入的全是图片：自动切到「图片转 PDF」")
+  check(await cells.nth(2).locator("img").evaluate((i) => i.complete && i.naturalWidth > 0), "WebP 也有缩略图")
+  await page.getByTestId("tb-img-sort").click()
+  check((await cnames()).join("|") === "图1.webp|图2.jpg|图10.png", "按文件名排序（数字按大小）")
+  const cw = (await cells.nth(2).boundingBox()).width
+  await cells.nth(0).dragTo(cells.nth(2), { targetPosition: { x: cw - 8, y: 40 } })
+  check((await cnames()).join("|") === "图2.jpg|图10.png|图1.webp", "拖动调整顺序：" + (await cnames()).join("、"))
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [path.join(ID, "说明.txt"), S("01-通知-混合字体.pdf")])
+  await page.waitForTimeout(300)
+  check((await cells.count()) === 3 && (await page.getByTestId("tb-img-name").count()) === 1, "拖入文本文件忽略；PDF 不进图片列表")
+  check((await page.getByTestId("tb-img-name").inputValue()) === "图2_等3张.pdf", "默认文件名「图2_等3张.pdf」")
+  await page.getByTestId("tb-img-size").selectOption("image")
+  await run()
+  const outPdf = path.join(ID, "图2_等3张.pdf")
+  if (fs.existsSync(outPdf)) {
+    const d = new mupdf.PDFDocument(fs.readFileSync(outPdf))
+    const sz = [0, 1, 2].map((i) => d.loadPage(i).getBounds().slice(2).map(Math.round).join("×"))
+    check(d.countPages() === 3 && sz.join(",") === "150×225,225×150,90×60", "保存在第一张图片的文件夹，页面和图片一样大：" + sz.join("、"))
+  } else check(false, "没有生成 " + outPdf + " " + (await page.getByTestId("tb-progress").innerText()))
+  await cells.nth(1).getByTestId("tb-img-remove").click()
+  await page.getByTestId("tb-img-size").selectOption("a4")
+  await page.getByTestId("tb-img-margin").selectOption("10")
+  await run()
+  {
+    const d = new mupdf.PDFDocument(fs.readFileSync(path.join(ID, "图2_等2张.pdf")))
+    check(d.countPages() === 2 && Math.round(d.loadPage(1).getBounds()[2]) === 842, "移除一张后：2 页 A4，横图用横向")
+  }
+  await page.screenshot({ path: path.join(OUT, "47-图片转PDF.png") })
+  await page.getByTestId("tb-img-clear").click()
+  check((await cells.count()) === 0, "清空图片列表")
+  page.removeAllListeners("dialog")
+}
+
+console.log("== PDF 转 Word")
+{
+  const S = (n) => path.join(ROOT, "testdata/samples", n)
+  const WD = path.join(OUT, "word")
+  fs.rmSync(WD, { recursive: true, force: true })
+  fs.mkdirSync(WD, { recursive: true })
+  const { execFileSync } = await import("node:child_process")
+  const docXml = (f) => execFileSync("unzip", ["-p", f, "word/document.xml"], { maxBuffer: 64 << 20 }).toString()
+  await page.goto(BASE)
+  await page.getByTestId("empty-toolbox").click()
+  await page.getByTestId("toolbox").waitFor()
+  page.on("dialog", (d) => d.accept(WD))
+  await page.getByTestId("tb-toword").click()
+  check((await page.locator("h2").first().innerText()) === "PDF 转 Word", "工具箱里有「PDF 转 Word」")
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [S("03-双栏.pdf"), S("02-表格.pdf"), S("10-红章.pdf"), S("04-扫描件.pdf")])
+  await page.getByTestId("tb-row").nth(3).waitFor()
+  // 这里没有 Microsoft Word：只能用内置方式
+  await page.getByTestId("tb-word-nomsword").waitFor()
+  check((await page.getByTestId("tb-word-ms").isDisabled()) && (await page.getByTestId("tb-word-builtin").isChecked()), "没有 Microsoft Word 时只能用内置方式")
+  await page.getByTestId("tb-conv-dir").click()
+  await page.getByTestId("tb-run").click()
+  await page.waitForFunction(() => /完成|出错/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? "") || document.querySelector('[data-testid="tb-error"]'), null, { timeout: 60000 })
+  const prog = await page.getByTestId("tb-progress").innerText()
+  check(/生成 4 个 Word 文件/.test(prog) && /2 页是扫描件.*OCR/.test(prog), "PDF 转 Word：" + prog)
+  const names = fs.readdirSync(WD).sort()
+  check(names.join("|") === "02-表格.docx|03-双栏.docx|04-扫描件.docx|10-红章.docx", "生成「原文件名.docx」：" + names.join("、"))
+  if (names.length === 4) {
+    const two = docXml(path.join(WD, "03-双栏.docx"))
+    check(two.includes("双栏排版示例") && two.includes('w:num="2"') && two.includes('w:type="column"'), "双栏：Word 分栏，左栏写完换栏")
+    const tbl = docXml(path.join(WD, "02-表格.docx"))
+    check(tbl.includes("<w:tbl>") && tbl.includes("笔记本电脑") && (tbl.match(/<w:tr>/g) ?? []).length === 5, "表格转成 Word 表格（5 行）")
+    const red = docXml(path.join(WD, "10-红章.docx"))
+    check((red.match(/<wp:anchor /g) ?? []).length === 4 && red.includes("2026年12月4日"), "红章：4 个印章浮在原来的位置，下面的日期还是文字")
+    check((docXml(path.join(WD, "04-扫描件.docx")).match(/<wp:inline /g) ?? []).length === 2, "扫描件：每页一张图片")
+  }
+  const res = page.getByTestId("tb-result")
+  check((await res.count()) === 4 && (await res.nth(1).innerText()).includes("1 页 · 3 段文字、1 个表格"), "结果列表：" + (await res.nth(1).innerText()).replace(/\s+/g, " "))
+  // 再转一次：只转第 1 页，同名文件自动编号
+  await page.getByTestId("tb-conv-range-on").check()
+  await page.getByTestId("tb-conv-range").fill("1")
+  for (let i = 0; i < 3; i++) await page.getByTestId("tb-row").nth(0).getByTestId("tb-remove").click()
+  await page.getByTestId("tb-run").click()
+  await page.waitForFunction(() => /生成 1 个/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? ""), null, { timeout: 60000 })
+  check(fs.existsSync(path.join(WD, "04-扫描件 (2).docx")) && (docXml(path.join(WD, "04-扫描件 (2).docx")).match(/<wp:inline /g) ?? []).length === 1, "只转第 1 页；同名文件自动编号「(2)」")
+  await page.screenshot({ path: path.join(OUT, "49-PDF转Word.png") })
+  page.removeAllListeners("dialog")
+}
+
+console.log("== Office 转 PDF")
+{
+  const OF = path.join(OUT, "office")
+  fs.rmSync(OF, { recursive: true, force: true })
+  fs.mkdirSync(OF, { recursive: true })
+  const SRC = path.join(ROOT, "testdata/manual/07-Office")
+  for (const n of ["通知.docx", "采购清单.xlsx", "工作汇报.pptx"]) fs.copyFileSync(path.join(SRC, n), path.join(OF, n))
+  fs.writeFileSync(path.join(OF, "坏.xlsx"), "PK\x03\x04garbage")
+  const mupdf = await import("mupdf")
+  const engines = (await (await fetch(`${BASE}/api/office`)).json()).engines
+  await page.goto(BASE)
+  // 工具箱没开时拖入的全是 Office 文件：自动打开「Office 转 PDF」
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), ["通知.docx", "采购清单.xlsx", "工作汇报.pptx", "坏.xlsx"].map((n) => path.join(OF, n)))
+  const rows = page.getByTestId("tb-office-row")
+  await rows.nth(3).waitFor()
+  check((await page.getByTestId("toolbox").isVisible()) && (await page.locator("h2").first().innerText()) === "Office 转 PDF", "拖入 Office 文件：自动打开工具箱的「Office 转 PDF」")
+  const kinds = await rows.locator(".badge").allInnerTexts()
+  check(kinds.join("|") === "Word|Excel|PowerPoint|Excel", "按扩展名识别 Word、Excel、PowerPoint：" + kinds.join("、"))
+  await page.evaluate((p) => window.__fileDrop(10, 10, p), [path.join(OF, "通知.docx")])
+  await page.waitForTimeout(200)
+  check((await rows.count()) === 4, "同一个文件不重复加入：" + (await rows.locator("b").allInnerTexts()).join("、"))
+  if (!engines.length) {
+    await page.getByTestId("tb-office-none").waitFor()
+    check(await page.getByTestId("tb-run").isDisabled(), "没装 Office / WPS / LibreOffice：提示安装，不能转换（本机没有 LibreOffice，跳过转换测试）")
+  } else {
+    const opts = await page.getByTestId("tb-office-engine").locator("option").allInnerTexts()
+    check(opts[0].startsWith("自动") && opts.some((o) => o.startsWith("LibreOffice")), "检测到转换程序：" + opts.join("、"))
+    page.on("dialog", (d) => d.accept(path.join(OF, "out")))
+    fs.mkdirSync(path.join(OF, "out"))
+    await page.getByTestId("tb-office-dir").click()
+    page.removeAllListeners("dialog")
+    await page.getByTestId("tb-run").click()
+    await page.waitForFunction(() => /完成/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? ""), null, { timeout: 180000 })
+    const prog = await page.getByTestId("tb-progress").innerText()
+    check(/生成 3 个 PDF，1 个失败/.test(prog), "转换：" + prog)
+    const err = await page.getByTestId("tb-office-err").innerText()
+    check(err.includes("文件打不开"), "坏文件显示原因：" + err)
+    const pages = (n) => new mupdf.PDFDocument(fs.readFileSync(path.join(OF, "out", n))).countPages()
+    const got = ["通知.pdf", "采购清单.pdf", "工作汇报.pdf"].map((n) => (fs.existsSync(path.join(OF, "out", n)) ? pages(n) : 0))
+    check(got[0] === 2 && got[1] === 2 && got[2] === 3, `Word 2 页、Excel 2 个工作表 2 页、PPT 3 页：${got.join("、")}`)
+    check(!fs.existsSync(path.join(OF, "out", "坏.pdf")), "失败的文件不留下空的 PDF")
+    {
+      const doc = new mupdf.PDFDocument(fs.readFileSync(path.join(OF, "out", "通知.pdf")))
+      const t = doc.loadPage(0).toStructuredText("").asText().replace(/\s+/g, "")
+      check(t.includes("关于开展文档处理效率提升工作的通知") && t.includes("笔记本电脑"), "转换后的文字可以搜索（中文不缺字）")
+    }
+    const res = await page.getByTestId("tb-result").locator("b").allInnerTexts()
+    check(res.join("|") === "通知.pdf|采购清单.pdf|工作汇报.pdf" && (await page.getByTestId("tb-result").first().innerText()).includes("2 页"), "结果列出生成的 PDF 和页数")
+    // 再点一次：只转换失败的那个
+    await page.getByTestId("tb-run").click()
+    await page.waitForFunction(() => /完成/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? "") && !document.querySelector('[data-testid="tb-run"]').disabled, null, { timeout: 60000 })
+    check(/生成 0 个 PDF，1 个失败/.test(await page.getByTestId("tb-progress").innerText()) && !fs.existsSync(path.join(OF, "out", "通知 (2).pdf")) && (await page.getByTestId("tb-result").count()) === 3, "再点「开始转换」只转换失败的文件，之前的结果还在")
+    await page.screenshot({ path: path.join(OUT, "48-Office转PDF.png") })
+    await page.getByTestId("tb-result").first().getByTestId("tb-open").click()
+    await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+    check((await page.getByTestId("tab").count()) >= 1, "打开转换结果")
+  }
+}
+
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

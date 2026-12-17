@@ -26,6 +26,8 @@ export interface CharStyle {
   serif: boolean
   /** 轻微加粗：文字描边线宽 / 字号（比伪粗体细，转成可编辑文字时用来贴近扫描件的笔画粗细） */
   stroke?: number
+  /** 横向缩放（PDF 的 Tz，比如联合发文红头的长体字）；没有时为 1 */
+  hscale?: number
 }
 
 export interface PChar {
@@ -41,6 +43,8 @@ export interface PLine {
   bbox: Rect4
   baseline: number
   size: number
+  /** OCR 文字层的行（位置是估计的，有几磅误差） */
+  ocr?: boolean
 }
 
 export type Align = "left" | "justify" | "center" | "right"

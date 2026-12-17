@@ -26,8 +26,10 @@ import {
 import { boxSpecOf, prepareBox, translateBox, writeBox, type TextBoxSpec } from "./textbox.ts"
 import { addPicture, loadImage, PLACE_LABELS, stampSpecOf, writeStamp, type PlaceKind, type Placement, type StampSpec } from "./placed.ts"
 import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
+import { DEFAULT_IMAGE_PAGE, exifOrientation, imagePage, readImage } from "./convert.ts"
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
+import { trackPages } from "./doclife.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, LIGHT_STROKE, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
@@ -70,6 +72,7 @@ interface RunStyle {
   color: [number, number, number]
   synthBold: boolean
   stroke: number // 轻微加粗的描边线宽 / 字号（伪粗体时不用）
+  hscale: number // 横向缩放（1 = 不缩放）
 }
 
 /** 新旧文本做前后缀比对，把原样式映射到新文本上：没改动的字保留原样式，新插入的字沿用前一个字的样式 */
@@ -119,7 +122,18 @@ export class EditorDoc {
 
   constructor(bytes: Uint8Array, fonts: FontResolver) {
     this.fonts = fonts
-    this.doc = new mupdf.PDFDocument(bytes)
+    this.doc = trackPages(new mupdf.PDFDocument(bytes))
+  }
+
+  /** 关闭文档：释放页面、缓存的文字和文档本身（WASM 内存不会因为 JS 垃圾回收不及时而越积越多） */
+  dispose() {
+    for (const r of this.fontRefs.values()) r.destroy()
+    this.fontRefs.clear()
+    for (const st of this.textCache.values()) st.destroy()
+    this.textCache.clear()
+    this.paraCache.clear()
+    this.imageCache.clear()
+    this.doc.destroy()
   }
 
   needsPassword() {
@@ -279,6 +293,7 @@ export class EditorDoc {
     const runIndex = new Map<string, number>()
     let missing = ""
     const layoutChars: LayoutChar[] = []
+    const layoutSrc: number[] = [] // 每个排版字对应 rich 里的第几个字
     for (let i = 0; i < rich.length; i++) {
       const ch = chars[i]
       const base = rich[i].s !== undefined && rich[i].s! >= 0 ? styles[rich[i].s!] : defaultStyle
@@ -313,14 +328,16 @@ export class EditorDoc {
         }
       }
       const stroke = synthBold || st.bold ? 0 : (st.stroke ?? 0)
-      const key = `${face.id}|${st.size}|${st.color.join(",")}|${synthBold}|${stroke}`
+      const hscale = st.hscale ?? 1
+      const key = `${face.id}|${st.size}|${st.color.join(",")}|${synthBold}|${stroke}|${hscale}`
       let ri = runIndex.get(key)
       if (ri === undefined) {
         ri = runStyles.length
-        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold, stroke })
+        runStyles.push({ face, font, size: st.size, baseSize: st.size, color: st.color, synthBold, stroke, hscale })
         runIndex.set(key, ri)
       }
       layoutChars.push({ ch, style: ri })
+      layoutSrc.push(i)
     }
 
     // 原文中英文之间有额外间距时，重排后在交界处补上同样的间隔（占位符只占宽度、不输出字符）
@@ -330,7 +347,10 @@ export class EditorDoc {
       for (let i = layoutChars.length - 1; i > 0; i--) {
         const a = layoutChars[i - 1].ch
         const b = layoutChars[i].ch
-        if ((cjk(a) && latin(b)) || (latin(a) && cjk(b))) layoutChars.splice(i, 0, { ch: SPACER, style: layoutChars[i - 1].style })
+        if ((cjk(a) && latin(b)) || (latin(a) && cjk(b))) {
+          layoutChars.splice(i, 0, { ch: SPACER, style: layoutChars[i - 1].style })
+          layoutSrc.splice(i, 0, -1)
+        }
       }
     }
 
@@ -338,11 +358,28 @@ export class EditorDoc {
     const measure = (ch: string, ri: number) => {
       const rs = runStyles[ri]
       if (ch === SPACER) return para.autospace * (rs.size / rs.baseSize)
-      return rs.font.advanceGlyph(rs.font.encodeCharacter(ch.codePointAt(0)!)) * rs.size
+      return rs.font.advanceGlyph(rs.font.encodeCharacter(ch.codePointAt(0)!)) * rs.size * rs.hscale
     }
     const width = para.right - para.left
     const indent = para.align === "left" || para.align === "justify" ? para.firstIndent : 0
-    let lines = layoutParagraph(layoutChars, measure, width, indent)
+    const kern = kernsPunct(para)
+    const { breaks: keep, lines: keptLines } = isNew ? { breaks: new Set<LayoutChar>(), lines: [] } : keptBreaks(para, rich, layoutChars, layoutSrc)
+    // 替代字体比原字体宽多少：拿没改动的行，比较用现在的字体排出来的宽度和原来的宽度
+    let fit = 1
+    for (const [a, b, j] of keptLines) {
+      const l = para.lines[j]
+      // 两端对齐时被拉宽的行算出来偏小，不影响取最大值
+      const nat = layoutChars.slice(a, b + 1).reduce((t, c) => t + measure(c.ch, c.style), 0)
+      const orig = l.bbox[2] - l.bbox[0]
+      if (orig > 0) fit = Math.max(fit, nat / orig)
+    }
+    fit = Math.min(fit, 1.1)
+    // 没改动的行按原来的宽度排（保留原来的字距、撑满的照样撑满）
+    const keptWidth = new Map(keptLines.map(([, , j]) => [j, { w: para.lines[j].bbox[2] - para.lines[j].bbox[0], n: para.lines[j].chars.filter((c) => !/\s/.test(c.c)).length }]))
+    // 最后一行也原样保留（只是改了前面、或者原样写回）
+    const lastKept = keptLines[keptLines.length - 1]
+    const tail = !!lastKept && lastKept[2] === para.lines.length - 1 && layoutChars.slice(lastKept[1] + 1).every((c) => /\s/.test(c.ch))
+    let lines = layoutParagraph(layoutChars, measure, width, indent, kern, para.align === "justify", keep, fit, tail)
 
     // 表格单元格：一行放不下时缩小字号，保持单行，不写到下一格
     let shrink = 1
@@ -350,7 +387,16 @@ export class EditorDoc {
       const natural = layoutChars.reduce((w, c) => w + measure(c.ch, c.style), 0)
       shrink = Math.max(0.4, Math.min(1, ((width - indent) / natural) * 0.995))
       for (const rs of runStyles) rs.size *= shrink
-      lines = layoutParagraph(layoutChars, measure, width, indent)
+      lines = layoutParagraph(layoutChars, measure, width, indent, kern, para.align === "justify", keep, fit, tail)
+    } else if (para.cell && lines.length > para.lines.length) {
+      // 多行的格子：缩小字号，保持原来的行数（不再沿用原断行，让字重新分配到各行）
+      const base = runStyles.map((r) => r.size)
+      for (let k = 98; k >= 40; k -= 2) {
+        shrink = k / 100
+        runStyles.forEach((r, i) => (r.size = base[i] * shrink))
+        lines = layoutParagraph(layoutChars, measure, width, indent, kern, para.align === "justify", new Set(), fit)
+        if (lines.length <= para.lines.length) break
+      }
     }
 
     // 段落高度变了：下方内容跟着上移 / 下移（表格单元格除外）
@@ -368,7 +414,7 @@ export class EditorDoc {
       const baseSizes = runStyles.map((r) => r.size)
       const relayout = (sc: number) => {
         runStyles.forEach((r, i) => (r.size = baseSizes[i] * sc))
-        lines = layoutParagraph(layoutChars, measure, width, indent)
+        lines = layoutParagraph(layoutChars, measure, width, indent, kern, para.align === "justify", keep, fit, tail)
         baselines = lineBaselines(para, lines.length, sc)
       }
       let compressScale: number | null = null
@@ -405,7 +451,13 @@ export class EditorDoc {
       const move = plan && !plan.blocked && plan.members.length ? plan : null
       const form = move ? this.captureRegion(pageIndex, move.region) : null
       if (!isNew) this.redactParagraph(pageIndex, para, move?.region)
-      if (!empty) this.writeLines(pageIndex, para, lines, runStyles, baselines)
+      if (!empty) {
+        lines.forEach((l, li) => {
+          const k = keptWidth.get(li)
+          if (k && l.chars.filter((c) => c.ch !== SPACER && !/\s/.test(c.ch)).length === k.n) l.target = k.w
+        })
+        this.writeLines(pageIndex, para, lines, runStyles, baselines)
+      }
       if (move && form) this.drawShifted(pageIndex, form, move.region, move.delta)
       this.doc.endOperation()
     } catch (e) {
@@ -468,7 +520,8 @@ export class EditorDoc {
     // 整段删除时下方内容上移到本段原来的位置；否则按新的段落底部计算
     const delta = newBottom === null ? (members.length ? -(members[0].bbox[1] - para.bbox[1]) : 0) : newBottom - para.bbox[3]
     // 本段（以及要跟着下移的内容）最多还能往下长多少
-    const room = limit - 1 - bottom
+    // （下方内容已经贴着页面底部时为 0：不能再长，但原样大小总是放得下）
+    const room = Math.max(0, limit - 1 - bottom)
     if (Math.abs(delta) < 0.5 || !members.length) return { members: [], region: [0, 0, 0, 0], delta, room }
 
     const x0 = Math.min(colL, ...members.map((m) => m.bbox[0])) - 2
@@ -640,10 +693,16 @@ export class EditorDoc {
       if (!line.chars.length) return
       const baseline = baselines[li]
       let x0: number
-      if (para.align === "center") x0 = (para.left + para.right) / 2 - line.width / 2
-      else if (para.align === "right") x0 = para.right - line.width
+      // 没改动的行：按原来的宽度（字距相差太多时不管，按正常排）
+      const n = line.chars.length
+      const tsp = line.target !== undefined && n > 1 ? (line.target - line.width) / (n - 1) : NaN
+      const useTarget = Number.isFinite(tsp) && Math.abs(tsp) < para.size * 0.6
+      // 收紧了字距的行，实际宽度就是可用宽度
+      const lw = useTarget ? line.target! : line.squeezed ? para.right - para.left - line.indent : line.width
+      if (para.align === "center") x0 = (para.left + para.right) / 2 - lw / 2
+      else if (para.align === "right") x0 = para.right - lw
       else x0 = para.left + line.indent
-      const spacing = para.align === "justify" ? justifySpacing(line, para.right - para.left) : 0
+      const spacing = useTarget ? tsp : para.align === "justify" || line.squeezed ? justifySpacing(line, para.right - para.left) : 0
       // 按样式分组输出
       let k = 0
       while (k < line.chars.length) {
@@ -653,8 +712,16 @@ export class EditorDoc {
         }
         const ri = line.chars[k].style
         let e = k
-        while (e < line.chars.length && line.chars[e].style === ri && line.chars[e].ch !== SPACER) e++
         const rs = runStyles[ri]
+        const adv = (c: { ch: string }) => rs.font.advanceGlyph(rs.font.encodeCharacter(c.ch.codePointAt(0)!)) * rs.size * rs.hscale
+        // 挤压过的标点处另起一段（位置和字体本身的字宽对不上）
+        while (
+          e < line.chars.length &&
+          line.chars[e].style === ri &&
+          line.chars[e].ch !== SPACER &&
+          (e === k || Math.abs(line.chars[e].x - line.chars[e - 1].x - adv(line.chars[e - 1])) < 0.01)
+        )
+          e++
         const x = x0 + line.chars[k].x + k * spacing
         const m = mupdf.Matrix.concat([1, 0, 0, -1, x, baseline], inv)
         const gids = line.chars.slice(k, e).map((c) => rs.font.encodeCharacter(c.ch.codePointAt(0)!))
@@ -668,7 +735,9 @@ export class EditorDoc {
         out.push(`/${nameFor(rs)} ${f(rs.size)} Tf`)
         out.push(`${f(r)} ${f(g)} ${f(b)} rg`)
         out.push(lw > 0 ? "2 Tr" : "0 Tr")
-        out.push(`${f(spacing)} Tc`)
+        // 横向缩放也作用在字距上，字距要除回去
+        out.push(`${f(rs.hscale * 100)} Tz`)
+        out.push(`${f(spacing / rs.hscale)} Tc`)
         out.push(`${m.map(f).join(" ")} Tm`)
         out.push(`<${hex}> Tj`)
         out.push("ET")
@@ -1259,7 +1328,7 @@ export class EditorDoc {
   insertPDF(at: number, bytes: Uint8Array, password = "", pages: number[] = []): number {
     let src: mupdf.PDFDocument
     try {
-      src = new mupdf.PDFDocument(bytes)
+      src = trackPages(new mupdf.PDFDocument(bytes))
     } catch {
       throw new Error("无法读取这个 PDF 文件")
     }
@@ -1281,33 +1350,13 @@ export class EditorDoc {
 
   /**
    * 把图片插入为新页面：每张图一页，A4 大小（方向随图片），图片居中、按比例缩到页面内，
-   * 不会放大到超过原始尺寸（按图片自带的分辨率，没有时按 96 dpi）。
+   * 不会放大到超过原始尺寸（按图片自带的分辨率，没有时按 96 dpi）；手机照片按 EXIF 方向摆正。
    */
   insertImages(at: number, files: Uint8Array[]) {
-    const imgs = files.map((b, k) => {
-      try {
-        return new mupdf.Image(b)
-      } catch {
-        throw new Error(`第 ${k + 1} 张图片无法读取（支持 PNG、JPEG 等常见格式）`)
-      }
-    })
+    const imgs = files.map((b, k) => ({ img: readImage(b, `第 ${k + 1} 张图片`), o: exifOrientation(b) }))
     at = Math.max(0, Math.min(this.pageCount, at))
     this.pageOp("插入图片页", () => {
-      imgs.forEach((img, k) => {
-        const iw = img.getWidth()
-        const ih = img.getHeight()
-        const dpi = (v: number) => (v > 1 ? v : 96)
-        const nw = (iw * 72) / dpi(img.getXResolution())
-        const nh = (ih * 72) / dpi(img.getYResolution())
-        const [pw, ph] = nw > nh ? [842, 595] : [595, 842]
-        const s = Math.min(1, pw / nw, ph / nh)
-        const w = nw * s
-        const h = nh * s
-        const f = (v: number) => (Math.round(v * 1000) / 1000).toString()
-        const ref = this.doc.addImage(img)
-        const obj = this.doc.addPage([0, 0, pw, ph], 0, { XObject: { Im0: ref } }, `q ${f(w)} 0 0 ${f(h)} ${f((pw - w) / 2)} ${f((ph - h) / 2)} cm /Im0 Do Q`)
-        this.doc.insertPage(at + k, obj)
-      })
+      imgs.forEach(({ img, o }, k) => this.doc.insertPage(at + k, imagePage(this.doc, img, o, DEFAULT_IMAGE_PAGE)))
     })
   }
 
@@ -1434,10 +1483,38 @@ export class EditorDoc {
 
   /** 在一页中搜索，返回每处结果的矩形（一处可能跨行，有多个矩形） */
   search(i: number, needle: string): Rect4[][] {
-    if (!needle) return []
-    return this.stext(i)
-      .search(needle, "")
-      .map((hit) => hit.map((q) => quadRect(q)))
+    // 不管空白：原文"2026 年度"（中英文之间的空格、排版留的空隙）搜"2026年度"也能找到，跨行的词也能找到；不分大小写
+    const want = [...needle.replace(/\s+/g, "").toLowerCase()]
+    if (!want.length) return []
+    const chars: { c: string; r: Rect4; line: number }[] = []
+    let line = 0
+    this.stext(i).walk({
+      endLine: () => void line++,
+      onChar: (c, _o, _f, _s, q) => {
+        if (!/\s/.test(c)) chars.push({ c: c.toLowerCase(), r: quadRect(q), line })
+      },
+    })
+    const out: Rect4[][] = []
+    for (let k = 0; k + want.length <= chars.length; k++) {
+      if (want.some((c, j) => chars[k + j].c !== c)) continue
+      // 同一行上的字合成一个矩形
+      const rects: Rect4[] = []
+      let cur: Rect4 | null = null
+      let curLine = -1
+      for (let j = k; j < k + want.length; j++) {
+        const { r, line } = chars[j]
+        if (cur && line === curLine) cur = [Math.min(cur[0], r[0]), Math.min(cur[1], r[1]), Math.max(cur[2], r[2]), Math.max(cur[3], r[3])]
+        else {
+          if (cur) rects.push(cur)
+          cur = [...r] as Rect4
+          curLine = line
+        }
+      }
+      if (cur) rects.push(cur)
+      out.push(rects)
+      k += want.length - 1
+    }
+    return out
   }
 
   /**
@@ -1473,8 +1550,12 @@ export class EditorDoc {
       const c = chars[best]
       return pt[0] > (c.bbox[0] + c.bbox[2]) / 2 ? best + 1 : best
     }
-    let s = nearest(a)
-    let e = nearest(b)
+    // 点在所有文字的上方 / 下方时，算作页首 / 页尾（框选整页时，右下角离最后一栏的末尾不一定最近）
+    const top = Math.min(...chars.map((c) => c.bbox[1]))
+    const bottom = Math.max(...chars.map((c) => c.bbox[3]))
+    const at = (pt: [number, number]) => (pt[1] < top ? 0 : pt[1] > bottom ? chars.length : nearest(pt))
+    let s = at(a)
+    let e = at(b)
     if (s > e) [s, e] = [e, s]
     if (s === e) return { rects: [], text: "" }
     const sel = chars.slice(s, e)
@@ -1888,7 +1969,7 @@ export class EditorDoc {
   /** 保存：在副本上做字体子集化和垃圾回收，不影响当前文档和撤销记录 */
   save(): Uint8Array {
     const tmp = this.doc.saveToBuffer("") // 临时副本不压缩，更快
-    const copy = new mupdf.PDFDocument(tmp)
+    const copy = trackPages(new mupdf.PDFDocument(tmp))
     if (copy.needsPassword()) copy.authenticatePassword(this.password)
     copy.subsetFonts()
     const out = copy.saveToBuffer("garbage,compress").asUint8Array().slice()
@@ -1896,9 +1977,10 @@ export class EditorDoc {
     tmp.destroy()
     // 保存会让 MuPDF 的撤销记录失效（撤销保存前的修改不再起作用），所以用保存结果重新载入，
     // 撤销记录从这里重新开始；之后的修改照常可以撤销
-    const fresh = new mupdf.PDFDocument(out)
+    const fresh = trackPages(new mupdf.PDFDocument(out))
     if (fresh.needsPassword()) fresh.authenticatePassword(this.password)
     fresh.enableJournal()
+    for (const r of this.fontRefs.values()) r.destroy()
     this.doc.destroy()
     this.doc = fresh
     this.savedPosition = this.doc.getJournal().position
@@ -1971,6 +2053,61 @@ function emptyReport(): EditReport {
 }
 
 /** 文档的书签，展开成带层级的列表（不含对象编号） */
+/**
+ * 原文有没有做标点挤压：看连着的两个标点（如"），"）之间的距离。没有这样的标点时按挤压处理（中文排版的常见做法）
+ */
+/**
+ * 改动前面那些没变的行，沿用原来的断行位置（原样写回时和原文一模一样，改一处只影响后面的行）。
+ * 返回要在它前面换行的排版字
+ */
+function keptBreaks(para: Paragraph, rich: RichChar[], layoutChars: LayoutChar[], layoutSrc: number[]): { breaks: Set<LayoutChar>; lines: [number, number, number][] } {
+  const breaks = new Set<LayoutChar>()
+  const lines: [number, number, number][] = [] // 没改动的行：[第一个排版字, 最后一个排版字, 原来第几行]
+  // 原文、新文字去掉空白后的字（带样式）；从头比较，找到第一个不同的地方
+  const old: { c: string; s: number }[] = []
+  const oldCps = [...para.text]
+  oldCps.forEach((c, k) => /\s/.test(c) || old.push({ c, s: para.textStyles[k] }))
+  const nw: number[] = [] // 新文字里非空白字在 rich 中的位置
+  rich.forEach((r, k) => /\s/.test(r.c) || nw.push(k))
+  let same = 0
+  while (same < old.length && same < nw.length) {
+    const r = rich[nw[same]]
+    if (r.c !== old[same].c || (r.s ?? -1) !== old[same].s || r.ov) break
+    same++
+  }
+  const layoutOf = new Map<number, number>()
+  layoutSrc.forEach((src, k) => src >= 0 && layoutOf.set(src, k))
+  // 每行结束时累计的字数（不算空白）
+  let cum = 0
+  for (let j = 0; j < para.lines.length; j++) {
+    const prev = cum
+    cum += para.lines[j].chars.filter((c) => !/\s/.test(c.c)).length
+    if (cum > same || cum > nw.length) break
+    const a = layoutOf.get(nw[prev])
+    const b = layoutOf.get(nw[cum - 1])
+    if (cum > prev && a !== undefined && b !== undefined) lines.push([a, b, j])
+    if (j + 1 < para.lines.length && cum < nw.length) {
+      const k = layoutOf.get(nw[cum])
+      if (k !== undefined) breaks.add(layoutChars[k])
+    }
+  }
+  return { breaks, lines }
+}
+
+function kernsPunct(para: Paragraph): boolean {
+  let pairs = 0
+  let tight = 0
+  for (const l of para.lines)
+    for (let i = 0; i + 1 < l.chars.length; i++) {
+      const a = l.chars[i]
+      const b = l.chars[i + 1]
+      if (!"，。、）】》」』〕〉”’".includes(a.c) || !"，。、）】》」』〕〉”’（【《「『〔〈“‘；：？！".includes(b.c)) continue
+      pairs++
+      if (b.ox - a.ox < para.size * 0.75) tight++
+    }
+  return pairs === 0 || tight * 2 >= pairs
+}
+
 export function flatOutline(doc: mupdf.PDFDocument): Omit<OutlineEntry, "ref">[] {
   const out: Omit<OutlineEntry, "ref">[] = []
   type Item = NonNullable<ReturnType<mupdf.PDFDocument["loadOutline"]>>[number]
@@ -2088,7 +2225,7 @@ export async function stampPreview(
   image?: Uint8Array,
   k = 0,
 ): Promise<Uint8Array> {
-  const out = new mupdf.PDFDocument()
+  const out = trackPages(new mupdf.PDFDocument())
   try {
     out.graftPage(0, doc, pageIndex)
     if (kind === "watermark") {
