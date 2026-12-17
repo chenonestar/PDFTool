@@ -128,9 +128,9 @@
 <header>
   <h1><span>PDFTool</span> 需求文档</h1>
   <div class="meta">
-    <div>版本：<b>v1.2</b></div>
-    <div>日期：<b>2026-12-12</b></div>
-    <div>状态：<b>阶段 7（格式转换）开发中</b></div>
+    <div>版本：<b>v1.3</b></div>
+    <div>日期：<b>2026-12-17</b></div>
+    <div>状态：<b>阶段 8（收尾与 1.0 发布）开发中</b></div>
     <div>使用范围：<b>个人自用</b></div>
   </div>
 </header>
@@ -470,7 +470,15 @@
   <div class="body">
     <h4>格式转换</h4>
     <p>4.7 节全部功能。</p>
-    <p>进度：分 3 步：① PDF 转图片（PNG / JPG，72–600 DPI，全部或指定页码，包括批注和表单内容；每个文件的图片放进「原文件名_图片」文件夹）、PDF 转文字（按阅读顺序，多栏先左后右，段内合成一行或保留换行，表格同一行的单元格用 Tab 隔开；合成一个 TXT 或每页一个；UTF-8 带 BOM，Windows 换行；扫描件提示先做 OCR）、图片转 PDF（JPG、PNG、BMP、GIF、TIFF、WebP，可拖动排序、按文件名排序；A4 等纸张或和图片一样大，方向跟图片、页边距、小图片是否放大；按照片的 EXIF 方向摆正；JPG 原样放入不重新压缩）——已完成；② Office 转 PDF（Word、Excel、PowerPoint 及 WPS 格式；调用本机 Microsoft Office 或 WPS（COM 自动化，后台运行不开窗口、禁止宏、有密码的文件直接报错不卡住），也支持 LibreOffice；自动按 Office → WPS → LibreOffice 顺序选择，失败时换下一个；都没装时提示安装）——已完成；③ PDF 转 Word（工具箱「PDF 转 Word」，全部或指定页码，生成「原文件名.docx」；内置转换不需要 Office，装了 Microsoft Word 2013 及以上时也可以用 Word 转换，做法见 4.7 节）——已完成。另外加了右键菜单（输入框里剪切 / 复制 / 粘贴 / 全选，页面上选中文字后复制）。</p>
+    <p>进度：已完成并通过 Windows 实测（版本 0.7.1），分 3 步：① PDF 转图片（PNG / JPG，72–600 DPI，全部或指定页码，包括批注和表单内容；每个文件的图片放进「原文件名_图片」文件夹）、PDF 转文字（按阅读顺序，多栏先左后右，段内合成一行或保留换行，表格同一行的单元格用 Tab 隔开；合成一个 TXT 或每页一个；UTF-8 带 BOM，Windows 换行；扫描件提示先做 OCR）、图片转 PDF（JPG、PNG、BMP、GIF、TIFF、WebP，可拖动排序、按文件名排序；A4 等纸张或和图片一样大，方向跟图片、页边距、小图片是否放大；按照片的 EXIF 方向摆正；JPG 原样放入不重新压缩）——已完成；② Office 转 PDF（Word、Excel、PowerPoint 及 WPS 格式；调用本机 Microsoft Office 或 WPS（COM 自动化，后台运行不开窗口、禁止宏、有密码的文件直接报错不卡住），也支持 LibreOffice；自动按 Office → WPS → LibreOffice 顺序选择，失败时换下一个；都没装时提示安装）——已完成；③ PDF 转 Word（工具箱「PDF 转 Word」，全部或指定页码，生成「原文件名.docx」；内置转换不需要 Office，装了 Microsoft Word 2013 及以上时也可以用 Word 转换，做法见 4.7 节）——已完成。另外加了右键菜单（输入框里剪切 / 复制 / 粘贴 / 全选，页面上选中文字后复制）。之后用 38 份真实公文做了全功能压力测试，修复了编辑换行、全选、段落识别、工具箱加密、内存增长等问题；用 Word 转换时，Word 的提示框提到所有窗口最上层，由用户自己确认（不改注册表），转换过程记在 data/office.log。</p>
+  </div>
+</div>
+<div class="phase">
+  <div class="no">阶段 8</div>
+  <div class="body">
+    <h4>收尾与 1.0 发布</h4>
+    <p>按第 5 节非功能需求逐项验收，修掉发现的问题，发布 1.0.0。</p>
+    <p>计划分 3 步：① 性能与大文件（生成 100MB、2000 页级别的样本，测打开、首屏、滚动、缩略图、搜索、编辑、保存的速度和内存，修瓶颈；Windows 上实测冷启动时间）；② 稳健性与便携性复查（损坏、截断、0 字节、不是 PDF、特殊加密的文件不崩溃、有提示；长任务可取消；运行前后检查 AppData 和注册表没有新内容；备份按保留天数清理）；③ 全功能回归、使用说明、版本 1.0.0、发布包整理。</p>
   </div>
 </div>
 
@@ -585,10 +593,16 @@
       <li>阶段 7 第 3 步：PDF 转 Word（4.7 节、7 节）</li>
     </ul>
   </td></tr>
+  <tr><td class="nowrap">v1.3</td><td class="nowrap">2026-12-17</td><td>
+    <ul>
+      <li>阶段 7 实测通过（版本 0.7.1）</li>
+      <li>新增阶段 8：收尾与 1.0 发布（7 节）</li>
+    </ul>
+  </td></tr>
 </table>
 
 <footer>
-  PDFTool 需求文档 v1.2 · 2026-12-12
+  PDFTool 需求文档 v1.3 · 2026-12-17
 </footer>
 
 </div>
