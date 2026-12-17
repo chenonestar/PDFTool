@@ -70,7 +70,9 @@ export function compressImages(doc: mupdf.PDFDocument, opts: CompressOptions): C
       report.skipped++
       continue
     }
-    const raw = ref.readRawStream().asUint8Array().length
+    const rawBuf = ref.readRawStream()
+    const raw = rawBuf.asUint8Array().length
+    rawBuf.destroy()
     const scale = Math.min(1, limit / Math.max(w, h))
     // 不用缩小、原来又不是 JPEG 的图（截图、线条图）不改成 JPEG，免得字边发虚
     if (scale >= 1 && !filters.includes("DCTDecode")) continue

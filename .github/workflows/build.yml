@@ -73,3 +73,19 @@ jobs:
           name: PDFTool-test-samples
           path: testdata/manual/
           retention-days: 30
+
+  # 大文件测试样本（100MB、3000 页）：只在手动运行工作流时生成，平时推送不生成
+  large-samples:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y fonts-arphic-uming
+      - run: pip install python-docx reportlab pypdf pillow
+      - run: python3 testdata/gen_large.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDFTool-large-samples
+          path: testdata/large/
+          retention-days: 14
+          compression-level: 0

@@ -89,7 +89,7 @@ const methods = {
         style: p.textStyles[0] ?? 0,
         textStyles: p.textStyles,
         lines: p.lines.length,
-        cell: p.cell,
+        cell: p.cell && !p.frame,
       })),
     }
   },
@@ -336,6 +336,11 @@ const methods = {
   },
   search(id: number, page: number, needle: string) {
     return get(id).search(page, needle)
+  },
+  /** 一次搜索多页（大文件逐页来回传消息太慢），返回和 pages 对应的结果 */
+  searchPages(id: number, pages: number[], needle: string) {
+    const d = get(id)
+    return pages.map((i) => d.search(i, needle))
   },
   select(id: number, page: number, a: [number, number], b: [number, number]) {
     return get(id).select(page, a, b)

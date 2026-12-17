@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
@@ -49,4 +50,13 @@ func openWithDefault(path string) error {
 		return err
 	}
 	return windows.ShellExecute(0, verb, file, nil, nil, windows.SW_SHOWNORMAL)
+}
+
+// processStart 返回进程的创建时间（算启动用时；取不到时用现在）。
+func processStart() time.Time {
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(windows.CurrentProcess(), &creation, &exit, &kernel, &user); err != nil {
+		return time.Now()
+	}
+	return time.Unix(0, creation.Nanoseconds())
 }

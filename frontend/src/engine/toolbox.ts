@@ -1,7 +1,7 @@
 // 工具箱的批量处理：合并、拆分等。输入文件在 Worker 里保持打开（加密文件只需输入一次密码），
 // 处理结果以新 PDF 的字节返回，由界面写到磁盘。
 import * as mupdf from "mupdf"
-import { trackPages } from "./doclife.ts"
+import { saveBytes, trackPages } from "./doclife.ts"
 import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
 import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } from "./compress.ts"
 import type { FontResolver } from "./fonts.ts"
@@ -136,7 +136,7 @@ export function merge(list: { fid: number; name: string }[], fileBookmarks: bool
       outline.push(...pagesWithOutline(out, src, pages, at, fileBookmarks ? 1 : 0))
     }
     if (outline.length) writeOutline(out, outline)
-    return { bytes: out.saveToBuffer(SAVE).asUint8Array().slice(), pages: out.countPages() }
+    return { bytes: saveBytes(out, SAVE), pages: out.countPages() }
   } finally {
     out.destroy()
   }
@@ -189,7 +189,7 @@ export function split(fid: number, plan: SplitPlan): { label: string; pages: num
     try {
       const outline = pagesWithOutline(out, src, part.pages, 0)
       if (outline.length) writeOutline(out, outline)
-      return { label: part.label, pages: part.pages.length, bytes: out.saveToBuffer(SAVE).asUint8Array().slice() }
+      return { label: part.label, pages: part.pages.length, bytes: saveBytes(out, SAVE) }
     } finally {
       out.destroy()
     }
@@ -228,7 +228,7 @@ export async function stamp(
     if (assets) stampWatermark(copy, list, spec as WatermarkSpec, assets)
     else stampHeaderFooter(copy, list, spec as HeaderFooterSpec, shaper!)
     copy.subsetFonts()
-    return { bytes: copy.saveToBuffer(SAVE).asUint8Array().slice(), pages: list.length, encrypted }
+    return { bytes: saveBytes(copy, SAVE), pages: list.length, encrypted }
   } finally {
     copy.destroy()
     buf.destroy()
@@ -253,7 +253,7 @@ export function compress(fid: number, opts: CompressOptions): { bytes: Uint8Arra
     const r = compressImages(copy, opts)
     dropThumbnails(copy)
     copy.subsetFonts()
-    const bytes = copy.saveToBuffer(COMPRESS_SAVE).asUint8Array().slice()
+    const bytes = saveBytes(copy, COMPRESS_SAVE)
     return { bytes, before: sizes.get(fid) ?? 0, after: bytes.length, ...r }
   } finally {
     copy.destroy()
@@ -315,7 +315,7 @@ export function unprotect(fid: number): { bytes: Uint8Array } {
 function saveCopy(f: ToolFile, opts: string): Uint8Array {
   const copy = workingCopy(f)
   try {
-    return copy.saveToBuffer(opts).asUint8Array().slice()
+    return saveBytes(copy, opts)
   } finally {
     copy.destroy()
   }
@@ -352,7 +352,7 @@ export function ocrFinish(fid: number): { bytes: Uint8Array; pages: number; char
   const copy = workingCopy(f)
   try {
     const chars = applyOcr(copy, job)
-    return { bytes: copy.saveToBuffer(SAVE).asUint8Array().slice(), pages: job.length, chars }
+    return { bytes: saveBytes(copy, SAVE), pages: job.length, chars }
   } finally {
     copy.destroy()
   }
@@ -418,7 +418,7 @@ export function extractPages(fid: number, pages: number[]): Uint8Array {
   try {
     const outline = pagesWithOutline(out, src, pages, 0)
     if (outline.length) writeOutline(out, outline)
-    return out.saveToBuffer(SAVE).asUint8Array().slice()
+    return saveBytes(out, SAVE)
   } finally {
     out.destroy()
   }

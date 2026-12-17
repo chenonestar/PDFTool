@@ -49,6 +49,9 @@
     <table>
       <tbody>
         <tr><th>作者</th><td data-testid="about-author">cyx_98</td></tr>
+        {#if info?.startupMs}
+          <tr><th>启动用时</th><td data-testid="about-startup">{(info.startupMs / 1000).toFixed(2)} 秒（从启动程序到窗口显示出来）</td></tr>
+        {/if}
         {#if commit || info?.buildTime}
           <tr><th>构建</th><td>{[commit, info?.buildTime].filter(Boolean).join(" · ")}</td></tr>
         {/if}

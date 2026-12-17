@@ -24,3 +24,16 @@ export function trackPages<T extends mupdf.PDFDocument>(doc: T): T {
   }
   return doc
 }
+
+/**
+ * 保存成字节：复制一份到 JS，再马上释放 MuPDF 里的缓冲区
+ * （不释放的话要等垃圾回收，大文件每保存一次就多占一份文件大小的 WASM 内存）。
+ */
+export function saveBytes(doc: mupdf.PDFDocument, options: string): Uint8Array {
+  const buf = doc.saveToBuffer(options)
+  try {
+    return buf.asUint8Array().slice()
+  } finally {
+    buf.destroy()
+  }
+}

@@ -28,7 +28,21 @@
   onMount(() => {
     const io = new IntersectionObserver((es) => (visible = es[0].isIntersecting), { root, rootMargin: "300px 0px" })
     io.observe(el)
-    return () => io.disconnect()
+    // 离得远了就释放图像（几千页的文件缩略图一路翻下去也有几百 MB）
+    const far = new IntersectionObserver(
+      (es) => {
+        if (es[0].isIntersecting || !key || !canvas) return
+        key = ""
+        canvas.width = 0
+        canvas.height = 0
+      },
+      { root, rootMargin: "4000px 0px" },
+    )
+    far.observe(el)
+    return () => {
+      io.disconnect()
+      far.disconnect()
+    }
   })
 
   $effect(() => {

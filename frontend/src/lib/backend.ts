@@ -323,6 +323,12 @@ export interface AboutInfo {
   platform: string
   dataDir: string
   wails: string
+  startupMs: number
+}
+
+/** 界面第一次显示出来时调用一次，后端记下启动用时（“关于”里显示） */
+export function reportReady() {
+  fetch("/api/ready", { method: "POST" }).catch(() => {})
 }
 
 export async function aboutInfo(): Promise<AboutInfo | null> {

@@ -207,10 +207,11 @@ type About struct {
 	Platform  string `json:"platform"`
 	DataDir   string `json:"dataDir"`
 	Wails     string `json:"wails"`
+	StartupMs int64  `json:"startupMs"` // 本次启动用时（毫秒），0 表示不知道
 }
 
 func (s *Server) about() About {
-	a := About{Version: s.Version, Go: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH, DataDir: s.Store.DataDir}
+	a := About{Version: s.Version, Go: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH, DataDir: s.Store.DataDir, StartupMs: s.readyMs.Load()}
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, kv := range bi.Settings {
 			switch kv.Key {

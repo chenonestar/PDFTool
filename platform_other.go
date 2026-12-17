@@ -7,7 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 )
+
+var initTime = time.Now()
+
+// processStart 返回程序开始运行的时间（近似进程启动时间）。
+func processStart() time.Time { return initTime }
 
 // 非 Windows 平台只用于开发编译检查，不作为发布目标。
 func findWebView2(string) (string, bool) { return "", true }

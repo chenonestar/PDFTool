@@ -63,6 +63,7 @@ export interface Paragraph {
   pitch: number // 行距（基线间距）
   size: number // 主要字号
   cell: boolean // 是否位于表格单元格内（左右都有框线）
+  frame?: boolean // cell 为 true 但其实是整页边框、大文本框（上下框线隔得很远）：编辑时按普通段落处理
   autospace: number // 原文中文与英文 / 数字之间额外的间距（磅），没有则为 0
 }
 

@@ -66,8 +66,25 @@
   onMount(() => {
     const io = new IntersectionObserver((es) => (visible = es[0].isIntersecting), { root, rootMargin: "600px 0px" })
     io.observe(el)
-    return () => io.disconnect()
+    // 离开可见区域较远时释放页面图像：一页图像有几 MB 到几十 MB，大文件一路翻下去会占满内存
+    const far = new IntersectionObserver((es) => !es[0].isIntersecting && release(), { root, rootMargin: "3000px 0px" })
+    far.observe(el)
+    return () => {
+      io.disconnect()
+      far.disconnect()
+    }
   })
+
+  function release() {
+    if (!renderedKey || !canvas) return
+    renderedKey = ""
+    canvas.width = 0
+    canvas.height = 0
+    delete canvas.dataset.rendered
+    parasKey = ""
+    paras = []
+    styles = []
+  }
 
   // 可见时按需渲染；缩放或内容变化后重新渲染
   $effect(() => {

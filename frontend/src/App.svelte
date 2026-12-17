@@ -28,7 +28,7 @@
     setDirty,
     setTitle,
     startupFiles,
-    type Settings, pickJSON, pickJSONSavePath } from "./lib/backend"
+    type Settings, pickJSON, pickJSONSavePath, reportReady } from "./lib/backend"
   import { createEngine } from "./lib/engine"
   import { browserPrint, parseRange } from "./lib/print"
   import SearchBar from "./lib/SearchBar.svelte"
@@ -258,8 +258,8 @@
       t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
       t.path = path
       t.name = baseName(path)
-      recent = await addRecent(path)
       say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB；保存前的修改不能再撤销）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
+      addRecent(path).then((l) => (recent = l))
       return true
     } catch (e) {
       say("", (e as Error).message)
@@ -1170,11 +1170,24 @@
     const n = t.bounds.length
     const order = Array.from({ length: n }, (_, k) => (t.page + k) % n)
     const found: { page: number; rects: import("./lib/types").Rect4[] }[] = []
-    for (let k = 0; k < n; k++) {
+    const started = performance.now()
+    // 每次让 Worker 搜一批页，批的大小按用时调整（每批约 100 毫秒），结果陆续显示
+    let batch = 8
+    for (let k = 0; k < n; ) {
       if (token !== searchToken || t.search?.query !== q) return
-      const hits = await engine.search(t.docId, order[k], q)
-      for (const rects of hits) found.push({ page: order[k], rects })
-      if (hits.length || k === n - 1 || k % 20 === 0) {
+      const pages = order.slice(k, k + batch)
+      const t0 = performance.now()
+      const res = await engine.searchPages(t.docId, pages, q)
+      const ms = performance.now() - t0
+      batch = Math.max(1, Math.min(200, Math.round((batch * 100) / Math.max(ms, 1))))
+      let hit = false
+      res.forEach((hits, j) => {
+        for (const rects of hits) found.push({ page: pages[j], rects })
+        if (hits.length) hit = true
+      })
+      k += pages.length
+      if (token !== searchToken || t.search?.query !== q) return
+      if (hit) {
         // 结果按页码排序显示
         const sorted = [...found].sort((a, b) => a.page - b.page || a.rects[0][1] - b.rects[0][1] || a.rects[0][0] - b.rects[0][0])
         // 按"页码 + 位置"对应当前结果（放进 $state 后对象会被代理，不能按对象查找）
@@ -1191,7 +1204,8 @@
     }
     if (t.search && t.search.query === q) {
       t.search.running = false
-      say(t.search.hits.length ? `找到 ${t.search.hits.length} 处「${q}」` : `没有找到「${q}」`)
+      const secs = ((performance.now() - started) / 1000).toFixed(1)
+      say(t.search.hits.length ? `找到 ${t.search.hits.length} 处「${q}」（${n} 页，${secs} 秒）` : `没有找到「${q}」（${n} 页，${secs} 秒）`)
     }
   }
   function stepSearch(dir: 1 | -1) {
@@ -1638,6 +1652,8 @@
   }
 
   onMount(() => {
+    // 窗口第一次画出来后报告一次启动用时
+    requestAnimationFrame(() => setTimeout(reportReady))
     getSettings()
       .then((s) => {
         settings = s

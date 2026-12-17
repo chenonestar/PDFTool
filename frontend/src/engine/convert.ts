@@ -1,5 +1,6 @@
 // 格式转换：PDF → 图片、PDF → 纯文本、图片 → PDF。纯函数，工具箱和编辑器共用。
 import * as mupdf from "mupdf"
+import { saveBytes } from "./doclife.ts"
 import { extractLines, groupParagraphs, readingOrder } from "./paragraphs.ts"
 
 // ---------- 图片 → PDF ----------
@@ -175,7 +176,7 @@ export function imagesToPdf(files: { bytes: Uint8Array; name: string }[], o: Ima
       doc.insertPage(-1, imagePage(doc, img, exifOrientation(file.bytes), o))
       img.destroy()
     })
-    return doc.saveToBuffer("compress,garbage").asUint8Array().slice()
+    return saveBytes(doc, "compress,garbage")
   } finally {
     doc.destroy()
   }

@@ -20,7 +20,7 @@ import (
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
-const Version = "0.7.1"
+const Version = "0.8.0"
 
 //go:embed all:frontend/dist
 var assets embed.FS
@@ -62,6 +62,7 @@ func main() {
 		StartupFiles: pdfArgs(os.Args[1:]),
 		Version:      Version,
 		OCR:          &ocr.Engine{Dir: ocrDir},
+		Started:      processStart(),
 	}
 	app := NewApp()
 

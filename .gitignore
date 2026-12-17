@@ -10,3 +10,5 @@ testdata/out
 frontend/src/wailsjs
 frontend/package.json.md5
 build/ocr
+testdata/large
+__pycache__

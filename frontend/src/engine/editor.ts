@@ -29,7 +29,7 @@ import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { DEFAULT_IMAGE_PAGE, exifOrientation, imagePage, readImage } from "./convert.ts"
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
-import { trackPages } from "./doclife.ts"
+import { saveBytes, trackPages } from "./doclife.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, LIGHT_STROKE, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
@@ -157,7 +157,10 @@ export class EditorDoc {
   }
 
   pageBounds(i: number): Rect4 {
-    const b = this.doc.loadPage(i).getBounds()
+    // 用完马上释放页面对象（几千页的文件逐页取大小，不释放的话要等垃圾回收）
+    const page = this.doc.loadPage(i)
+    const b = page.getBounds()
+    page.destroy()
     return [b[0], b[1], b[2], b[3]]
   }
 
@@ -166,6 +169,7 @@ export class EditorDoc {
     const page = this.doc.loadPage(i)
     const m = rotate ? mupdf.Matrix.concat(mupdf.Matrix.scale(scale, scale), mupdf.Matrix.rotate(rotate)) : mupdf.Matrix.scale(scale, scale)
     const pix = page.toPixmap(m, mupdf.ColorSpace.DeviceRGB, false, true)
+    page.destroy()
     const w = pix.getWidth()
     const h = pix.getHeight()
     const n = pix.getNumberOfComponents()
@@ -382,13 +386,14 @@ export class EditorDoc {
     let lines = layoutParagraph(layoutChars, measure, width, indent, kern, para.align === "justify", keep, fit, tail)
 
     // 表格单元格：一行放不下时缩小字号，保持单行，不写到下一格
+    const cell = para.cell && !para.frame
     let shrink = 1
-    if (para.cell && para.lines.length === 1 && lines.length > 1 && !chars.includes("\n")) {
+    if (cell && para.lines.length === 1 && lines.length > 1 && !chars.includes("\n")) {
       const natural = layoutChars.reduce((w, c) => w + measure(c.ch, c.style), 0)
       shrink = Math.max(0.4, Math.min(1, ((width - indent) / natural) * 0.995))
       for (const rs of runStyles) rs.size *= shrink
       lines = layoutParagraph(layoutChars, measure, width, indent, kern, para.align === "justify", keep, fit, tail)
-    } else if (para.cell && lines.length > para.lines.length) {
+    } else if (cell && lines.length > para.lines.length) {
       // 多行的格子：缩小字号，保持原来的行数（不再沿用原断行，让字重新分配到各行）
       const base = runStyles.map((r) => r.size)
       for (let k = 98; k >= 40; k -= 2) {
@@ -406,7 +411,7 @@ export class EditorDoc {
     const bottomOf = (bl: number[], sc: number) => bl[bl.length - 1] + descent * sc
     let scale = 1
     let baselines = lineBaselines(para, lines.length, 1)
-    let plan = para.cell || isNew ? null : this.planShift(pageIndex, para, empty ? null : bottomOf(baselines, 1))
+    let plan = cell || isNew ? null : this.planShift(pageIndex, para, empty ? null : bottomOf(baselines, 1))
     const fits = (pl: ShiftPlan | null) => !pl || pl.delta <= pl.room + 0.5
 
     if (!fits(plan)) {
@@ -1232,7 +1237,9 @@ export class EditorDoc {
   private stext(i: number): mupdf.StructuredText {
     let st = this.textCache.get(i)
     if (!st) {
-      st = this.doc.loadPage(i).toStructuredText(STEXT_OPTIONS)
+      const page = this.doc.loadPage(i)
+      st = page.toStructuredText(STEXT_OPTIONS)
+      page.destroy()
       this.textCache.set(i, st)
       // 只缓存少量页面，避免大文件占用太多内存
       if (this.textCache.size > 30) {
@@ -1441,7 +1448,7 @@ export class EditorDoc {
     try {
       const map = out.newGraftMap()
       for (const i of list) map.graftPage(-1, this.doc, i)
-      return out.saveToBuffer("garbage,compress").asUint8Array().slice()
+      return saveBytes(out, "garbage,compress")
     } finally {
       out.destroy()
     }
@@ -1972,7 +1979,7 @@ export class EditorDoc {
     const copy = trackPages(new mupdf.PDFDocument(tmp))
     if (copy.needsPassword()) copy.authenticatePassword(this.password)
     copy.subsetFonts()
-    const out = copy.saveToBuffer("garbage,compress").asUint8Array().slice()
+    const out = saveBytes(copy, "garbage,compress")
     copy.destroy()
     tmp.destroy()
     // 保存会让 MuPDF 的撤销记录失效（撤销保存前的修改不再起作用），所以用保存结果重新载入，

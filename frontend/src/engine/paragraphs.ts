@@ -338,6 +338,9 @@ export function groupParagraphs(pt: PageText, pageBounds: Rect4): PageParagraphs
     prevCell = cell
   }
   const paragraphs = groups.map((g, id) => buildParagraph(id, g, pt, textLeft, textRight, cells[id]))
+  // 上下框线隔得很远的“格子”其实是整页正文外面画的边框、大的文本框：编辑时按普通段落处理
+  const pageH = pageBounds[3] - pageBounds[1]
+  for (const p of paragraphs) if (p.cell && boxHeight(p.lines[0], pt.vectors) >= pageH * 0.4) p.frame = true
   return { styles, paragraphs, obstacles: [...pt.vectors, ...pt.images] }
 }
 
@@ -481,6 +484,27 @@ function buildParagraph(id: number, lines: PLine[], pt: PageText, textLeft: numb
     }
   }
   return { id, lines, bbox, text, textStyles, align, left, right, firstIndent, pitch, size, cell, autospace: measureAutospace(lines, size) }
+}
+
+/** 行上下最近的横线（或框的上下边）之间的高度；上面或下面没有时为无穷大 */
+function boxHeight(l: PLine, vectors: Rect4[]): number {
+  let top = -Infinity
+  let bottom = Infinity
+  const w = l.bbox[2] - l.bbox[0]
+  for (const v of vectors) {
+    let ys: number[]
+    if (v[3] - v[1] < 3) {
+      // 横线：和这一行横向重叠大半
+      if (Math.min(v[2], l.bbox[2]) - Math.max(v[0], l.bbox[0]) < w * 0.6) continue
+      ys = [(v[1] + v[3]) / 2]
+    } else if (v[0] <= l.bbox[0] + 1 && v[2] >= l.bbox[2] - 1) ys = [v[1], v[3]] // 把这一行框在里面的框
+    else continue
+    for (const y of ys) {
+      if (y <= l.bbox[1] + 1 && y > top) top = y
+      if (y >= l.bbox[3] - 1 && y < bottom) bottom = y
+    }
+  }
+  return bottom - top
 }
 
 function horizontalLimits(l: PLine, vectors: Rect4[], textLeft: number, textRight: number) {
