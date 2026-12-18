@@ -1641,5 +1641,46 @@ console.log("== 表单：重置、导入导出、固化")
   } else console.log("  （没有 LibreOffice，跳过往返检查）")
 }
 
+console.log("== 数字签名：增量保存保留签名")
+{
+  const file = fs.readFileSync(path.join(S, "../manual/08-数字签名.pdf"))
+  const orig = new Uint8Array(file)
+  // 原文件的字节原样在开头 = 签名覆盖的内容没动，签名保持有效
+  const keeps = (out: Uint8Array) => out.length >= orig.length && orig.every((b, i) => out[i] === b)
+  const open = () => {
+    const d = new EditorDoc(new Uint8Array(file), fonts)
+    d.ready()
+    return d
+  }
+  const d = open()
+  check(d.signatureCount() === 1 && d.rewriteReason() === "", "认出 1 个数字签名，可以增量保存")
+  check(d.formCounts().length === 0, "签名域不算表单")
+  const p = d.paragraphs(0).paragraphs.find((x) => x.text.length > 10)!
+  await d.editParagraph(0, p.id, p.text + "（已修改）")
+  const out = d.save("incremental")
+  check(keeps(out), "改段落后增量保存：原文件内容原样保留")
+  check(out.length - orig.length < 60 * 1024, `新嵌入的字体只写子集（增加 ${((out.length - orig.length) / 1024).toFixed(0)} KB）`)
+  const back = new mupdf.PDFDocument(out)
+  check(back.loadPage(0).toStructuredText("").asText().includes("（已修改）"), "增量保存的结果里有改动后的文字")
+  check(d.signatureCount() === 1 && !d.dirty, "保存后签名还在，状态为已保存")
+  // 再改一次、再保存：在上次保存的结果后面继续追加
+  const q = d.paragraphs(0).paragraphs.find((x) => x.text.length > 10)!
+  await d.editParagraph(0, q.id, q.text + "再改")
+  const out2 = d.save("incremental")
+  check(out.every((b, i) => out2[i] === b) && new mupdf.PDFDocument(out2).loadPage(0).toStructuredText("").asText().includes("再改"), "第二次增量保存接在第一次后面")
+  // 涂黑：必须重写整个文件，撤销涂黑后又可以保留
+  const r = open()
+  r.redact([{ page: 0, rects: [[60, 60, 300, 120]] }])
+  check(r.rewriteReason().includes("涂黑"), "涂黑后保不住签名，给出原因")
+  r.undo()
+  check(r.rewriteReason() === "", "撤销涂黑后又可以保留签名")
+  const f = open()
+  check(!keeps(f.save("full")), "重新整理文件：整个文件重写")
+  // 没有数字签名的文件（包括只有图片、没有签名值的红章）：照常整个重写
+  const plain = new EditorDoc(fs.readFileSync(S + "10-红章.pdf"), fonts)
+  plain.ready()
+  check(plain.signatureCount() === 0 && plain.rewriteReason() === "", "只有红章图片、没有签名值的不算数字签名")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

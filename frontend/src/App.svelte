@@ -85,6 +85,15 @@
   let pwValue = $state("")
   let fitAsk: { rich: RichChar[]; lines: number; oldLines: number; extraLines: number; compressScale: number | null } | null = $state(null)
   let closeAsk: { tabs: Tab[]; quit: boolean } | null = $state(null)
+  /** 带数字签名的文件保存前的选择：reason 非空表示保不住签名（只能继续或取消），否则是「另存为」选保存方式 */
+  let saveSigAsk: { name: string; count: number; reason: string; resolve: (v: "incremental" | "full" | null) => void } | null = $state(null)
+  function askSaveSignature(name: string, count: number, reason: string): Promise<"incremental" | "full" | null> {
+    return new Promise((resolve) => (saveSigAsk = { name, count, reason, resolve }))
+  }
+  function resolveSaveSig(v: "incremental" | "full" | null) {
+    saveSigAsk?.resolve(v)
+    saveSigAsk = null
+  }
   let settingsOpen = $state(false)
   // 工具箱：打开过一次后一直挂载（隐藏时文件列表和选项都保留）
   let toolboxOpen = $state(false)
@@ -166,6 +175,7 @@
       }
     }
     const info = await engine.info(id)
+    const sig = await engine.signatureInfo(id)
     const t: Tab = {
       key: nextKey++,
       docId: id,
@@ -183,10 +193,12 @@
       outline: null,
       search: null,
       marks: info.bounds.map(() => []),
+      signatures: sig.signatures,
     }
     tabs.push(t)
     activate(t.key)
-    say(`已打开「${name}」，共 ${info.pages} 页（${Math.round(performance.now() - t0)} ms）`)
+    const sigNote = sig.signatures ? `；文件里有 ${sig.signatures} 个数字签名，${sig.rewrite ? "但这个文件有损坏，保存时只能整个重写，签名会失效" : "保存时会保留（修改追加在文件末尾）"}` : ""
+    say(`已打开「${name}」，共 ${info.pages} 页（${Math.round(performance.now() - t0)} ms）${sigNote}`)
     return true
   }
 
@@ -244,6 +256,16 @@
   // ---------- 保存 ----------
 
   async function saveTab(t: Tab, as = false): Promise<boolean> {
+    // 带数字签名的文件：默认增量保存（签名保持有效）；保不住签名时先问；另存为时可以选择重新整理文件
+    let mode: "full" | "incremental" = "full"
+    if (t.signatures) {
+      const sig = await engine.signatureInfo(t.docId)
+      if (sig.signatures) {
+        const pick = sig.rewrite || as ? await askSaveSignature(t.name, sig.signatures, sig.rewrite) : "incremental"
+        if (!pick) return false
+        mode = pick
+      }
+    }
     let path = t.path
     if (as || !path) {
       const p = await pickSavePath(t.name)
@@ -253,12 +275,14 @@
     busy = true
     try {
       const t0 = performance.now()
-      const r = await engine.save(t.docId)
+      const r = await engine.save(t.docId, mode)
       const res = await saveFile(path, r.bytes)
       t.hist = { canUndo: r.canUndo, canRedo: r.canRedo, dirty: r.dirty }
       t.path = path
       t.name = baseName(path)
-      say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB；保存前的修改不能再撤销）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
+      const sigNote = !t.signatures ? "" : mode === "incremental" ? "数字签名已保留；" : "数字签名已失效；"
+      if (mode === "full") t.signatures = 0
+      say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB；${sigNote}保存前的修改不能再撤销）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
       addRecent(path).then((l) => (recent = l))
       return true
     } catch (e) {
@@ -2190,6 +2214,36 @@
   </div>
 {/if}
 
+{#if saveSigAsk}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="savesig-title" data-testid="savesig-dialog">
+      {#if saveSigAsk.reason}
+        <h3 id="savesig-title">保存后数字签名会失效</h3>
+        <p>「{saveSigAsk.name}」里有 {saveSigAsk.count} 个数字签名。{saveSigAsk.reason}。重写后签名会失效（验签时会显示文件被改动过）。</p>
+        <p>如果要保留签名，可以先撤销这些操作再保存。</p>
+        <div class="row">
+          <!-- svelte-ignore a11y_autofocus -->
+          <button class="ghost" autofocus onclick={() => resolveSaveSig(null)} data-testid="savesig-cancel">取消</button>
+          <button class="primary danger-bg" onclick={() => resolveSaveSig("full")} data-testid="savesig-full">继续保存</button>
+        </div>
+      {:else}
+        <h3 id="savesig-title">怎样保存带数字签名的文件？</h3>
+        <p>「{saveSigAsk.name}」里有 {saveSigAsk.count} 个数字签名。</p>
+        <ul class="sigopts">
+          <li><b>保留签名</b>：原文件内容原样保留，修改追加在文件末尾，签名仍然有效（签名软件会提示“签名后有修改”）。</li>
+          <li><b>重新整理文件</b>：整个文件重写，文件更小，但签名会失效。</li>
+        </ul>
+        <div class="row">
+          <button class="ghost" onclick={() => resolveSaveSig(null)} data-testid="savesig-cancel">取消</button>
+          <button class="ghost" onclick={() => resolveSaveSig("full")} data-testid="savesig-full">重新整理文件</button>
+          <!-- svelte-ignore a11y_autofocus -->
+          <button class="primary" autofocus onclick={() => resolveSaveSig("incremental")} data-testid="savesig-keep">保留签名</button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
 {#if stampAsk && tab}
   <div class="modal-bg">
     <div class="modal stampdlg" data-testid="stamp-dialog">
@@ -2848,6 +2902,13 @@
     gap: 6px;
   }
   .opts label.off {
+    color: var(--muted);
+  }
+  .sigopts {
+    margin: 0 0 12px;
+    padding-left: 20px;
+    font-size: 13px;
+    line-height: 1.7;
     color: var(--muted);
   }
   .modal h3 {

@@ -30,6 +30,7 @@ import { DEFAULT_IMAGE_PAGE, exifOrientation, imagePage, readImage } from "./con
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
 import { saveBytes, trackPages } from "./doclife.ts"
+import { countSignatures, saveIncremental } from "./signatures.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, LIGHT_STROKE, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
@@ -118,12 +119,19 @@ export class EditorDoc {
   private paraCache = new Map<number, { edit?: PageParagraphs; all?: PageParagraphs }>()
   private fontRefs = new Map<string, mupdf.PDFObject>()
   private savedPosition = 0
+  /** 打开（或上次保存）时的对象个数：增量保存只把这之后新加的对象换成子集化后的版本 */
+  private baseObjects = 0
+  /** 打开时就不能增量保存（文件损坏后修复过等）：保存会重写整个文件 */
+  private repaired = false
+  /** 打开（或上次保存）时的文件内容，增量保存从它开始追加；没有数字签名的文件不留（省内存） */
+  private baseBytes: Uint8Array | null
 
   private fonts: FontResolver
 
   constructor(bytes: Uint8Array, fonts: FontResolver) {
     this.fonts = fonts
     this.doc = trackPages(new mupdf.PDFDocument(bytes))
+    this.baseBytes = bytes
   }
 
   /** 关闭文档：释放页面、缓存的文字和文档本身（WASM 内存不会因为 JS 垃圾回收不及时而越积越多） */
@@ -149,8 +157,30 @@ export class EditorDoc {
 
   /** 认证（如需要）后调用 */
   ready() {
+    this.repaired = !this.doc.canBeSavedIncrementally()
     this.doc.enableJournal()
     this.savedPosition = this.doc.getJournal().position
+    this.baseObjects = this.doc.countObjects()
+    if (!this.signatureCount()) this.baseBytes = null
+  }
+
+  /** 已签名的数字签名个数 */
+  signatureCount(): number {
+    return countSignatures(this.doc)
+  }
+
+  /**
+   * 增量保存保不住签名（或不该增量保存）的原因，空串表示可以增量保存。
+   * 涂黑：增量保存时被涂掉的内容还留在文件的旧版本里，能被恢复，所以必须重写整个文件。
+   * （段落编辑内部也用了 MuPDF 的涂黑，canBeSavedIncrementally 会变成 false，但那种情况增量保存没问题，
+   * 所以这里看撤销记录里有没有用户的「涂黑」操作。）
+   */
+  rewriteReason(): string {
+    if (!this.baseBytes) return "" // 没有数字签名，不需要增量保存
+    if (this.repaired) return "这个文件有损坏，打开时修复过，只能整个文件重写"
+    const j = this.doc.getJournal()
+    if (j.steps.slice(0, j.position).includes("涂黑")) return "你涂黑过内容，要整个文件重写，被涂掉的内容才会真正删除（只把修改追加在末尾的话，旧内容还留在文件里，能被恢复）"
+    return ""
   }
 
   get pageCount() {
@@ -1979,24 +2009,41 @@ export class EditorDoc {
     return this.doc.getJournal().position !== this.savedPosition
   }
 
-  /** 保存：在副本上做字体子集化和垃圾回收，不影响当前文档和撤销记录 */
-  save(): Uint8Array {
-    const tmp = this.doc.saveToBuffer("") // 临时副本不压缩，更快
-    const copy = trackPages(new mupdf.PDFDocument(tmp))
-    if (copy.needsPassword()) copy.authenticatePassword(this.password)
-    copy.subsetFonts()
-    const out = saveBytes(copy, "garbage,compress")
-    copy.destroy()
-    tmp.destroy()
+  /**
+   * 保存。
+   * full：在副本上做字体子集化和垃圾回收，重写整个文件（文件最小，数字签名会失效）。
+   * incremental：增量保存，原文件的字节一个不动，修改追加在文件末尾，数字签名保持有效；
+   * 新嵌入的字体先在副本上子集化，再拷回来（否则会嵌入整个中文字体，文件大十几 MB）。
+   */
+  save(mode: "full" | "incremental" = "full"): Uint8Array {
+    let out: Uint8Array
+    if (mode === "incremental" && this.baseBytes && !this.repaired) {
+      out = saveIncremental(this.doc, this.baseBytes, this.password, this.baseObjects)
+    } else {
+      const tmp = this.doc.saveToBuffer("") // 临时副本不压缩，更快
+      const copy = trackPages(new mupdf.PDFDocument(tmp))
+      try {
+        if (copy.needsPassword()) copy.authenticatePassword(this.password)
+        copy.subsetFonts()
+        out = saveBytes(copy, "garbage,compress")
+      } finally {
+        copy.destroy()
+        tmp.destroy()
+      }
+    }
     // 保存会让 MuPDF 的撤销记录失效（撤销保存前的修改不再起作用），所以用保存结果重新载入，
     // 撤销记录从这里重新开始；之后的修改照常可以撤销
     const fresh = trackPages(new mupdf.PDFDocument(out))
     if (fresh.needsPassword()) fresh.authenticatePassword(this.password)
+    this.repaired = !fresh.canBeSavedIncrementally()
     fresh.enableJournal()
     for (const r of this.fontRefs.values()) r.destroy()
     this.doc.destroy()
     this.doc = fresh
     this.savedPosition = this.doc.getJournal().position
+    this.baseObjects = this.doc.countObjects()
+    // 留一份副本：out 会被转交给界面线程（转交后这边就不能再用了）
+    this.baseBytes = this.signatureCount() ? out.slice() : null
     this.paraCache.clear()
     this.imageCache.clear()
     this.dropText()

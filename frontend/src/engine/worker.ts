@@ -117,9 +117,14 @@ const methods = {
     if (d.canRedo()) d.redo()
     return state(d)
   },
-  save(id: number) {
+  /** 数字签名个数，以及增量保存保不住签名的原因（空串表示可以保留） */
+  signatureInfo(id: number) {
     const d = get(id)
-    const bytes = d.save()
+    return { signatures: d.signatureCount(), rewrite: d.rewriteReason() }
+  },
+  save(id: number, mode: "full" | "incremental" = "full") {
+    const d = get(id)
+    const bytes = d.save(mode)
     return { bytes, ...state(d) }
   },
   images(id: number, page: number) {

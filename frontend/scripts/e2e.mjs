@@ -1646,6 +1646,58 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
     check(doc.loadPage(0).getWidgets().length === 0 && doc.loadPage(0).toStructuredText("").asText().includes("王五"), "保存后：没有表单，填的字在页面里")
   }
 }
+console.log("== 带数字签名的文件")
+{
+  const mupdf = await import("mupdf")
+  const orig = fs.readFileSync(path.join(ROOT, "testdata/manual/08-数字签名.pdf"))
+  const src = path.join(OUT, `数字签名-${Date.now()}.pdf`)
+  fs.writeFileSync(src, orig)
+  const keeps = (f) => {
+    const b = fs.readFileSync(f)
+    return b.length >= orig.length && orig.every((x, i) => b[i] === x)
+  }
+  await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  check(/1 个数字签名，保存时会保留/.test(await status()), "打开时提示有数字签名：" + (await status()))
+  check((await page.getByTestId("form-bar").count()) === 0, "签名域不显示表单栏")
+  // 涂黑（保不住签名的操作）
+  await page.getByTestId("tool-redact").click()
+  await page.getByTestId("redact-word").fill("办公室")
+  await act(() => page.getByTestId("redact-mark").click(), /已标记/)
+  await page.getByTestId("redact-apply").click()
+  await page.getByTestId("redact-dialog").waitFor()
+  await act(() => page.getByTestId("redact-confirm").click(), /已涂黑 \d+ 处/)
+  await page.getByTestId("tool-select").click()
+  // 涂黑后保存：先问，取消就不保存
+  await page.keyboard.press("Control+s")
+  await page.getByTestId("savesig-dialog").waitFor()
+  check((await page.getByTestId("savesig-dialog").innerText()).includes("涂黑"), "涂黑后保存：提示签名会失效并说明原因")
+  await page.getByTestId("savesig-cancel").click()
+  check((await page.getByTestId("savesig-dialog").count()) === 0 && fs.readFileSync(src).equals(orig), "取消：文件没动")
+  // 撤销涂黑后保存：不问，签名保留
+  await act(() => page.keyboard.press("Control+z"), /撤销/)
+  await act(() => page.keyboard.press("Control+s"), /已保存.*数字签名已保留/)
+  check((await page.getByTestId("savesig-dialog").count()) === 0 && keeps(src), "直接保存：不弹窗，原文件内容原样保留（签名有效）")
+  // 另存为：可以选保留签名或重新整理
+  const as1 = path.join(OUT, "数字签名-保留.pdf")
+  const as2 = path.join(OUT, "数字签名-重新整理.pdf")
+  fs.rmSync(as1, { force: true })
+  fs.rmSync(as2, { force: true })
+  page.once("dialog", (d) => d.accept(as1))
+  await page.keyboard.press("Control+Shift+s")
+  await page.getByTestId("savesig-dialog").waitFor()
+  await act(() => page.getByTestId("savesig-keep").click(), /已保存.*数字签名已保留/)
+  check(fs.readFileSync(as1).subarray(0, orig.length).equals(orig), "另存为选「保留签名」：签名覆盖的内容没动")
+  page.once("dialog", (d) => d.accept(as2))
+  await page.keyboard.press("Control+Shift+s")
+  await page.getByTestId("savesig-dialog").waitFor()
+  await page.screenshot({ path: path.join(OUT, "50-另存为带签名文件.png") })
+  await act(() => page.getByTestId("savesig-full").click(), /已保存.*数字签名已失效/)
+  check(!fs.readFileSync(as2).subarray(0, orig.length).equals(orig) && new mupdf.PDFDocument(fs.readFileSync(as2)).countPages() === 1, "另存为选「重新整理文件」：整个文件重写")
+  // 重新整理后就当没有签名了，再保存不再问
+  await act(() => page.keyboard.press("Control+s"), /已保存/)
+  check(!(await status()).includes("数字签名已"), "重新整理后再保存：不再提数字签名")
+}
 console.log("== 文字识别（OCR）")
 {
   const mupdf = await import("mupdf")
