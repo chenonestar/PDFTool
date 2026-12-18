@@ -5,11 +5,14 @@ import (
 	"sync"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"pdftool/internal/backend"
 )
 
 // App 提供原生对话框、窗口控制等少量控制类绑定。文件字节流不走这里。
 type App struct {
-	ctx context.Context
+	ctx      context.Context
+	timeline *backend.Timeline
 
 	mu       sync.Mutex
 	dirty    bool // 前端报告：是否有未保存的文档
@@ -20,6 +23,7 @@ func NewApp() *App { return &App{} }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.timeline.Mark("创建窗口")
 	fitWindow(ctx)
 	// 拖进窗口的文件由前端用 Wails 的 OnFileDrop 直接取得路径（见 frontend/src/lib/backend.ts）
 }

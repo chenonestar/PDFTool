@@ -199,19 +199,23 @@ func (s *Server) libraryFile(w http.ResponseWriter, r *http.Request) {
 
 // About 是“关于”里显示的程序信息。
 type About struct {
-	Version   string `json:"version"`
-	Commit    string `json:"commit"`
-	BuildTime string `json:"buildTime"`
-	Modified  bool   `json:"modified"`
-	Go        string `json:"go"`
-	Platform  string `json:"platform"`
-	DataDir   string `json:"dataDir"`
-	Wails     string `json:"wails"`
-	StartupMs int64  `json:"startupMs"` // 本次启动用时（毫秒），0 表示不知道
+	Version   string        `json:"version"`
+	Commit    string        `json:"commit"`
+	BuildTime string        `json:"buildTime"`
+	Modified  bool          `json:"modified"`
+	Go        string        `json:"go"`
+	Platform  string        `json:"platform"`
+	DataDir   string        `json:"dataDir"`
+	Wails     string        `json:"wails"`
+	StartupMs int64         `json:"startupMs"` // 本次启动用时（毫秒），0 表示不知道
+	Startup   []StartupMark `json:"startup"`   // 启动各阶段结束的时间点
 }
 
 func (s *Server) about() About {
-	a := About{Version: s.Version, Go: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH, DataDir: s.Store.DataDir, StartupMs: s.readyMs.Load()}
+	a := About{Version: s.Version, Go: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH, DataDir: s.Store.DataDir, Startup: s.Startup.Marks()}
+	if n := len(a.Startup); n > 0 {
+		a.StartupMs = a.Startup[n-1].At
+	}
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, kv := range bi.Settings {
 			switch kv.Key {

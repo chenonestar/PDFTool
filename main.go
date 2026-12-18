@@ -20,12 +20,15 @@ import (
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
-const Version = "0.8.0"
+const Version = "0.8.1"
 
 //go:embed all:frontend/dist
 var assets embed.FS
 
 func main() {
+	// 启动各阶段的用时（“关于”里显示，并记到 data/startup.log），用来分析启动慢在哪里
+	timeline := backend.NewTimeline(processStart())
+	timeline.Mark("程序载入")
 	exeDir := programDir()
 
 	// 便携性：所有数据都在程序目录下的 data/，不可写时提示并退出，不回退到 AppData。
@@ -42,6 +45,7 @@ func main() {
 	office.LogDir = store.DataDir
 	store.BackupDays = store.LoadSettings().BackupDays
 	_, _ = store.CleanBackups()
+	timeline.Mark("读取设置")
 
 	// WebView2 查找顺序：系统 → 程序目录下的 webview2/ → 提示退出。
 	browserPath, ok := findWebView2(exeDir)
@@ -51,10 +55,12 @@ func main() {
 			"2. 把 WebView2 固定版本（Fixed Version）运行时解压到程序目录下的 webview2 文件夹。")
 		return
 	}
+	timeline.Mark("查找 WebView2")
 
 	// 先载入 OCR 自带的 VC++ 运行库，免得之后被系统组件抢先载入旧版（见 ocr.Preload）
 	ocrDir := filepath.Join(exeDir, "ocr")
 	ocr.Preload(ocrDir)
+	timeline.Mark("载入 OCR 运行库")
 
 	api := &backend.Server{
 		Store:        store,
@@ -62,9 +68,10 @@ func main() {
 		StartupFiles: pdfArgs(os.Args[1:]),
 		Version:      Version,
 		OCR:          &ocr.Engine{Dir: ocrDir},
-		Started:      processStart(),
+		Startup:      timeline,
 	}
 	app := NewApp()
+	app.timeline = timeline
 
 	err = wails.Run(&options.App{
 		Title:     "PDFTool",
@@ -86,6 +93,7 @@ func main() {
 		},
 		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 1},
 		OnStartup:        app.startup,
+		OnDomReady:       func(context.Context) { timeline.Mark("载入网页") },
 		OnBeforeClose:    app.beforeClose,
 		OnShutdown:       func(context.Context) { office.Shutdown() },
 		DragAndDrop:      &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: true},

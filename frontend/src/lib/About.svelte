@@ -15,6 +15,8 @@
       .catch(() => {})
   })
   const webview = navigator.userAgent.match(/Edg\/([\d.]+)/)?.[1] ?? navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1] ?? ""
+  // 各阶段用时：相邻两个时间点之差
+  const phases = $derived((info?.startup ?? []).map((m, i, a) => `${m.name} ${((m.at - (i ? a[i - 1].at : 0)) / 1000).toFixed(2)}`))
   const commit = $derived(info?.commit ? info.commit.slice(0, 7) + (info.modified ? "（含未提交的修改）" : "") : "")
   const COMPONENTS = $derived([
     { name: "MuPDF（mupdf.js）", ver: __DEPS__.mupdf, license: "AGPL-3.0", by: "Artifex Software", note: "PDF 渲染、解析与编辑引擎" },
@@ -50,7 +52,13 @@
       <tbody>
         <tr><th>作者</th><td data-testid="about-author">cyx_98</td></tr>
         {#if info?.startupMs}
-          <tr><th>启动用时</th><td data-testid="about-startup">{(info.startupMs / 1000).toFixed(2)} 秒（从启动程序到窗口显示出来）</td></tr>
+          <tr>
+            <th>启动用时</th>
+            <td data-testid="about-startup">
+              {(info.startupMs / 1000).toFixed(2)} 秒（从启动程序到窗口显示出来）
+              {#if phases.length}<div class="muted">{phases.join("，")}；每次启动的用时记在数据目录的 startup.log</div>{/if}
+            </td>
+          </tr>
         {/if}
         {#if commit || info?.buildTime}
           <tr><th>构建</th><td>{[commit, info?.buildTime].filter(Boolean).join(" · ")}</td></tr>

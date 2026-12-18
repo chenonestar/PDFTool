@@ -1006,6 +1006,10 @@ console.log("== 表单：填写")
   const n = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
   n.ready()
   check(n.formCounts().length === 0, "没有表单的文件")
+  // 电子签章（签名域）也是表单域，但没有可填的内容，不算表单
+  const sig = new EditorDoc(fs.readFileSync(S + "10-红章.pdf"), fonts)
+  sig.ready()
+  check(sig.formCounts().length === 0, "只有电子签章（签名域）的文件不算有表单")
 }
 
 console.log("== 表单：创建、修改、删除")

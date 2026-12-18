@@ -48,6 +48,7 @@ import {
   setFieldValue,
   toggleField,
   widgetList,
+  isFillable,
   widgetTexts,
   FIELD_LABELS,
   type FieldProps,
@@ -1725,7 +1726,12 @@ export class EditorDoc {
     const af = this.doc.getTrailer().get("Root").get("AcroForm")
     if (!af.isDictionary() || !af.get("Fields").isArray() || af.get("Fields").length === 0) return []
     const out: number[] = []
-    for (let i = 0; i < this.pageCount; i++) out.push(widgetList(this.doc.loadPage(i)).length)
+    // 只数能填写的：电子签章（签名域）、按钮也是表单域，但没有可填的内容，不提示「表单」
+    for (let i = 0; i < this.pageCount; i++) {
+      const page = this.doc.loadPage(i)
+      out.push(widgetList(page).filter(isFillable).length)
+      page.destroy()
+    }
     return out.some((n) => n) ? out : []
   }
 

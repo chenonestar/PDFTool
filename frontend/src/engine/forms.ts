@@ -55,6 +55,12 @@ export function widgetList(page: mupdf.PDFPage): mupdf.PDFWidget[] {
   return page.getWidgets().filter((w) => !(w.getFlags() & (FLAG_HIDDEN | FLAG_NOVIEW)))
 }
 
+/** 能填写的表单域（电子签章的签名域、按钮不算） */
+export function isFillable(w: mupdf.PDFWidget): boolean {
+  const k = kindOf(w)
+  return k !== "signature" && k !== "button"
+}
+
 export function findWidget(page: mupdf.PDFPage, id: number): mupdf.PDFWidget {
   const w = page.getWidgets().find((x) => x.getObject().asIndirect() === id)
   if (!w) throw new Error("找不到这个表单域，可能已被删除")

@@ -6,8 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"pdftool/internal/ocr"
 	"pdftool/internal/office"
@@ -22,9 +20,7 @@ type Server struct {
 	Version      string      // 程序版本（“关于”里显示）
 	OCR          *ocr.Engine // 可为 nil
 	Office       *office.Converter
-	Started      time.Time // 进程启动时间（用来算启动用时）
-
-	readyMs atomic.Int64 // 从进程启动到界面第一次显示出来的毫秒数
+	Startup      *Timeline // 启动各阶段的用时（可为 nil）
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -61,9 +57,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/about":
 		writeJSON(w, s.about())
 	case "/api/ready":
-		// 界面第一次显示出来时前端调用一次，记下启动用时
-		if r.Method == http.MethodPost && !s.Started.IsZero() {
-			s.readyMs.CompareAndSwap(0, time.Since(s.Started).Milliseconds())
+		// 界面第一次显示出来时前端调用一次，记下启动用时，并追加到 data/startup.log
+		if r.Method == http.MethodPost && s.Startup.Ready() {
+			appendStartupLog(s.Store.DataDir, s.Startup.Start, s.Startup.Marks())
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case "/api/startup":
