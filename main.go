@@ -20,7 +20,7 @@ import (
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
-const Version = "0.8.4"
+const Version = "0.8.5"
 
 //go:embed all:frontend/dist
 var assets embed.FS
@@ -30,10 +30,14 @@ func main() {
 	timeline := backend.NewTimeline(processStart())
 	timeline.Mark("程序载入")
 	exeDir := programDir()
+	// WebView2 准备得久时（刚开机后第一次启动等），先显示“正在启动”
+	wait := newSplash(timeline.Start)
+	defer wait.Close()
 
 	// 便携性：所有数据都在程序目录下的 data/，不可写时提示并退出，不回退到 AppData。
 	store, err := backend.NewStore(filepath.Join(exeDir, "data"))
 	if err != nil {
+		wait.Close()
 		fatal("PDFTool 无法启动", "程序目录不可写，无法创建 data 文件夹。\n\n"+
 			"请把 PDFTool 整个文件夹移动到可写的位置（例如 D:\\Tools\\PDFTool），不要放在 Program Files 下。\n\n详细信息："+err.Error())
 		return
@@ -52,6 +56,7 @@ func main() {
 	// WebView2 查找顺序：系统 → 程序目录下的 webview2/ → 提示退出。
 	browserPath, ok := findWebView2(exeDir)
 	if !ok {
+		wait.Close()
 		fatal("PDFTool 无法启动", "没有找到 Microsoft Edge WebView2 运行时。\n\n可以任选一种方式解决：\n"+
 			"1. 安装 WebView2 Runtime（微软官网可下载）；\n"+
 			"2. 把 WebView2 固定版本（Fixed Version）运行时解压到程序目录下的 webview2 文件夹。")
@@ -95,7 +100,7 @@ func main() {
 		},
 		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 1},
 		OnStartup:        app.startup,
-		OnDomReady:       func(context.Context) { timeline.Mark("载入网页") },
+		OnDomReady:       func(context.Context) { timeline.Mark("载入网页"); wait.Close() },
 		OnBeforeClose:    app.beforeClose,
 		OnShutdown:       func(context.Context) { office.Shutdown() },
 		DragAndDrop:      &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: true},
@@ -106,6 +111,7 @@ func main() {
 		},
 	})
 	if err != nil {
+		wait.Close()
 		fatal("PDFTool 出错", err.Error())
 	}
 }
