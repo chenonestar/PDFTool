@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: ["**"]
+    paths-ignore: [scripts/startup-bench.ps1, .github/workflows/startup-bench.yml]
   workflow_dispatch:
 
 jobs:

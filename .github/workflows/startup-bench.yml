@@ -1,0 +1,26 @@
+# 启动测速：改了测速脚本时运行。用最近一次成功构建的程序，不重新编译
+name: startup-bench
+
+on:
+  push:
+    paths: [scripts/startup-bench.ps1, .github/workflows/startup-bench.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?status=success&branch=$GITHUB_REF_NAME&per_page=1" -q '.workflow_runs[0].id')
+          echo "用第 $id 次构建"
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -n PDFTool-windows-amd64 -D build/bin
+      - shell: powershell
+        timeout-minutes: 15
+        run: .\scripts\startup-bench.ps1
