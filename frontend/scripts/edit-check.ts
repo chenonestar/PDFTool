@@ -1682,5 +1682,186 @@ console.log("== 数字签名：增量保存保留签名")
   check(plain.signatureCount() === 0 && plain.rewriteReason() === "", "只有红章图片、没有签名值的不算数字签名")
 }
 
+console.log("== 链接：读取、改文字时跟着走")
+{
+  const file = path.join(S, "../manual/08-链接.pdf")
+  const load = (f = file) => {
+    const d = new EditorDoc(new Uint8Array(fs.readFileSync(f)), fonts)
+    d.ready()
+    return d
+  }
+  /** 链接框里盖住的文字（按字的中心算） */
+  const under = (d: EditorDoc, i: number, r: number[]) =>
+    d.paragraphs(i).paragraphs.flatMap((p) => p.lines.flatMap((l) => l.chars)).filter((c) => {
+      const x = (c.bbox[0] + c.bbox[2]) / 2
+      const y = (c.bbox[1] + c.bbox[3]) / 2
+      return x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+    }).map((c) => c.c).join("").replace(/\s/g, "")
+  const d = load()
+  const web = () => d.links(0).filter((l) => l.uri.includes("gov.cn"))
+  const toc = () => d.links(0).filter((l) => l.page >= 0).sort((a, b) => a.page - b.page)
+  const tocText = () => toc().map((l) => under(d, 0, l.rect).slice(0, 3)).join("|")
+  check(toc().map((l) => l.page).join() === "1,2,3,4" && tocText() === "第一章|第二章|第三章|第四章", "目录 4 条，指向第 2～5 页")
+  check(toc().every((l) => l.y !== null) && toc()[3].y! > toc()[0].y! + 100, "目标在页面上的高度")
+  check(web().length === 1 && under(d, 0, web()[0].rect) === "中国政府网" && web()[0].uri === "https://www.gov.cn/", "网址链接")
+  const para = () => d.paragraphs(0).paragraphs.find((p) => p.text.includes("网站每个工作日"))!
+  const edit = async (f: (t: string) => string) => d.editParagraph(0, para().id, f(para().text))
+  const at = web()[0].rect.join()
+  await edit((t) => t.replace("工作日更新", "工作日都更新"))
+  check(web()[0].rect.every((v, i) => Math.abs(v - Number(at.split(",")[i])) < 1), "改后面的字：链接不动")
+  await edit((t) => "需要的话，" + t)
+  check(web().length === 1 && under(d, 0, web()[0].rect) === "中国政府网", "前面加字：链接跟着字走")
+  check(d.links(0).length === 6 && tocText() === "第一章|第二章|第三章|第四章", "其他链接不受影响")
+  // 逐个加字，直到链接折成两行
+  let n = 0
+  while (web().length === 1 && n++ < 30) await edit((t) => "字" + t)
+  check(web().length === 2 && web().map((l) => under(d, 0, l.rect)).join("") === "中国政府网", `链接折成两行：每行一个（${web().map((l) => under(d, 0, l.rect)).join("/")}）`)
+  await edit((t) => t.replace("中国政府网", "国务院网站"))
+  check(web().map((l) => under(d, 0, l.rect)).join("") === "国务院网站", "换掉链接的字：新的字还是链接")
+  const saved = new mupdf.PDFDocument(d.save())
+  check(saved.loadPage(0).getLinks().length === d.links(0).length, "保存后链接还在")
+  await edit((t) => t.replace("国务院网站", ""))
+  check(web().length === 0 && d.links(0).length === 5, "链接的字删掉：链接也删掉")
+  d.undo()
+  check(web().map((l) => under(d, 0, l.rect)).join("") === "国务院网站", "撤销：链接回来")
+  // 上面的段落变高，下面的链接跟着下移
+  const e = load()
+  const before = e.links(0).find((l) => l.uri.includes("gov.cn"))!.rect[1]
+  const last = e.paragraphs(0).paragraphs.find((p) => p.text.startsWith("第四章"))!
+  await e.editParagraph(0, last.id, last.text + "\n第五章")
+  const after = e.links(0).find((l) => l.uri.includes("gov.cn"))!
+  check(after.rect[1] > before + 8 && under(e, 0, after.rect) === "中国政府网", `下方内容下移 ${(after.rect[1] - before).toFixed(1)}，链接一起移动`)
+  // 涂黑的地方链接要一起删掉
+  const r = load()
+  r.redact([{ page: 0, rects: [r.links(0).find((l) => l.uri.includes("gov.cn"))!.rect] }])
+  check(!r.links(0).some((l) => l.uri.includes("gov.cn")) && r.links(0).length === 5, "涂黑：链接（网址）一起删掉")
+  check(!Buffer.from(r.save()).includes("www.gov.cn"), "保存后文件里没有这个网址")
+
+  // 无障碍标签里的文字副本也要删掉
+  const tag = load()
+  const alt = (x: mupdf.PDFDocument, page: number) => {
+    const id = x.findPage(page).asIndirect()
+    const out: string[] = []
+    for (let i = 1; i < x.countObjects(); i++) {
+      const o = x.newIndirect(i).resolve()
+      if (o.isDictionary() && o.get("Pg").isIndirect() && o.get("Pg").asIndirect() === id && o.get("ActualText").isString()) out.push(o.get("ActualText").asString())
+    }
+    return out
+  }
+  tag.doc.beginOperation("准备")
+  for (const page of [1, 2]) {
+    const id = tag.doc.findPage(page).asIndirect()
+    for (let i = 1; i < tag.doc.countObjects(); i++) {
+      const o = tag.doc.newIndirect(i)
+      if (o.isDictionary() && o.get("Pg").isIndirect() && o.get("Pg").asIndirect() === id && !o.get("S").isNull()) o.put("ActualText", tag.doc.newString("机密内容"))
+    }
+  }
+  tag.doc.endOperation()
+  check(alt(tag.doc, 1).length > 0 && alt(tag.doc, 2).length > 0, "准备：两页的标签里都有文字副本")
+  tag.redact([{ page: 1, rects: [[60, 60, 300, 120]] }])
+  const tagOut = new mupdf.PDFDocument(tag.save())
+  check(alt(tagOut, 1).length === 0 && alt(tagOut, 2).length > 0, "涂黑：这一页无障碍标签里的文字副本也删掉，别的页不动")
+
+  console.log("== 复制页面：链接、批注、表单都带上")
+  const formFile = path.join(S, "../manual/05-表单.pdf")
+  const sealFile = path.join(S, "../manual/07-红章.pdf")
+  const bytes = (f: string) => new Uint8Array(fs.readFileSync(f))
+  const pix = (doc: mupdf.PDFDocument, i: number) => doc.loadPage(i).toPixmap([1, 0, 0, 1, 0, 0], mupdf.ColorSpace.DeviceRGB, false, true).getPixels().slice()
+  const looksSame = (a: Uint8ClampedArray, b: Uint8ClampedArray) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) < 40)
+  const note = load(S + "01-通知-混合字体.pdf")
+  const np = note.doc.loadPage(0)
+  const hl = np.createAnnotation("Highlight")
+  hl.setQuadPoints([[100, 100, 300, 100, 100, 120, 300, 120]])
+  hl.setContents("这里要改")
+  hl.update()
+  const files = [bytes(file), bytes(formFile), bytes(formFile), bytes(sealFile), note.save()]
+  const fids = files.map((b) => toolbox.openFile(b).fid)
+  const merged = new EditorDoc(toolbox.merge(fids.map((fid, i) => ({ fid, name: `${i}.pdf` })), true).bytes, fonts)
+  merged.ready()
+  check(merged.links(0).filter((l) => l.page >= 0).map((l) => l.page).sort().join() === "1,2,3,4", "合并：目录链接仍指向各章")
+  const f1 = merged.fields(5)
+  const f2 = merged.fields(6)
+  check(f1.length === 6 && f2.length === 6, "合并：两份表单都还能填")
+  check(!f1.some((x) => f2.some((y) => y.name === x.name)), `合并：同名的域已改名，互不影响（${f2.map((f) => f.name).slice(0, 2).join("、")}…）`)
+  const text = f1.find((f) => f.kind === "text")!
+  await merged.setFieldValue(5, text.id, "李雷")
+  check(merged.fields(5).find((f) => f.id === text.id)!.value === "李雷" && !merged.fields(6).some((f) => f.value === "李雷"), "合并后填写第一份，第二份不变")
+  const mdoc = new mupdf.PDFDocument(merged.save())
+  files.forEach((b, i) => {
+    if (i === 1) return // 刚填过
+    const src = new mupdf.PDFDocument(b)
+    const page = [0, 0, 6, 7, 8][i]
+    check(looksSame(pix(src, 0), pix(mdoc, page)), `合并后第 ${page + 1} 页（含${["链接", "", "表单", "红章", "高亮"][i]}）看起来和原来一样`)
+  })
+  check(mdoc.loadPage(8).getAnnotations()[0]?.getContents() === "这里要改", "高亮的备注还在")
+  fids.forEach((f) => toolbox.closeFile(f))
+  // 拆分：指向别的部分的链接去掉，网址保留
+  const one = toolbox.openFile(bytes(file)).fid
+  const parts = toolbox.split(one, { mode: "ranges", groups: [[0, 2], [1]] }).map((x) => new EditorDoc(x.bytes, fonts))
+  parts.forEach((x) => x.ready())
+  check(parts[0].links(0).filter((l) => l.page >= 0).map((l) => l.page).join() === "1" && parts[0].links(0).some((l) => l.uri.includes("gov.cn")), "拆分：指向没拆出来的页的链接去掉，其余保留")
+  toolbox.closeFile(one)
+  // 插入、提取
+  const ins = load(S + "02-表格.pdf")
+  const base = ins.pageCount
+  ins.insertPDF(base, bytes(formFile))
+  check(ins.fields(base).length === 6, "插入页面：表单带过来")
+  ins.undo()
+  check(ins.pageCount === base && ins.formCounts().length === 0, "撤销插入：表单也撤掉")
+  ins.redo()
+  const ex = new EditorDoc(ins.extractPages([base]), fonts)
+  ex.ready()
+  check(ex.fields(0).length === 6 && ex.fields(0).map((f) => f.name).join() === ins.fields(base).map((f) => f.name).join(), "提取页面：表单带上，名称不变")
+  // 移动页面：文档目录里的内容一样不少
+  const rootKeys = (x: mupdf.PDFDocument) => {
+    const k: string[] = []
+    x.getTrailer().get("Root").forEach((_v, n) => k.push(String(n)))
+    return k.sort().join()
+  }
+  const mv = load()
+  mv.insertPDF(5, bytes(formFile))
+  const keys0 = rootKeys(mv.doc)
+  mv.movePages([0], 3)
+  const mv2 = new EditorDoc(mv.save(), fonts)
+  mv2.ready()
+  check(keys0.includes("AcroForm") && keys0.includes("StructTreeRoot") && rootKeys(mv2.doc) === keys0, "移动页面：表单总表、结构标签等都还在")
+  check(mv2.links(2).filter((l) => l.page >= 0).map((l) => l.page).sort().join() === "0,1,3,4", "移动页面：目录链接跟着页面走")
+  const mf = mv2.fields(5).find((f) => f.kind === "text")!
+  await mv2.setFieldValue(5, mf.id, "移动后填写")
+  check(mv2.fields(5).find((f) => f.id === mf.id)!.value === "移动后填写", "移动页面后表单还能填")
+  // 删除页面：内容真正从文件里去掉
+  await mv2.setFieldValue(5, mf.id, "SECRET-VALUE")
+  const count = (x: mupdf.PDFDocument) => {
+    let left = 0
+    let secret = 0
+    for (let i = 1; i < x.countObjects(); i++) {
+      const o = x.newIndirect(i).resolve()
+      if (!o.isDictionary()) continue
+      if (o.get("Type").isName() && o.get("Type").asName() === "Page" && !o.get("Contents").isNull()) left++
+      if (o.get("V").isString() && o.get("V").asString() === "SECRET-VALUE") secret++
+    }
+    return [left, secret]
+  }
+  const rm = new EditorDoc(mv2.save(), fonts)
+  rm.ready()
+  check(count(rm.doc).join() === "6,1", "删除前：6 页内容、1 个填好的域")
+  rm.deletePages([1, 5])
+  const gone = new mupdf.PDFDocument(rm.save())
+  check(count(gone).join() === "4,0", `删除第 2、6 页并保存：页面内容和填写的值都不留在文件里（${count(gone)}）`)
+  check(gone.getTrailer().get("Root").get("AcroForm").get("Fields").length === 0, "删除页面：上面的域从表单总表里去掉")
+  const un = new EditorDoc(mv2.save(), fonts)
+  un.ready()
+  const p5 = pix(un.doc, 5)
+  const p1 = pix(un.doc, 1)
+  un.deletePages([1, 5])
+  un.undo()
+  check(un.pageCount === 6 && un.fields(5).length === 6 && looksSame(p5, pix(un.doc, 5)) && looksSame(p1, pix(un.doc, 1)), "撤销删除页面：内容和表单都回来")
+  // 签过名的域：签名必然失效，只留看得见的章
+  const sg = new mupdf.PDFDocument(bytes(path.join(S, "../manual/08-数字签名.pdf")))
+  const sd = load(S + "02-表格.pdf")
+  sd.insertPDF(0, bytes(path.join(S, "../manual/08-数字签名.pdf")))
+  check(sd.signatureCount() === 0 && looksSame(pix(sg, 0), pix(sd.doc, 0)), "插入签过名的页：章看得见，不再带失效的签名")
+}
+
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

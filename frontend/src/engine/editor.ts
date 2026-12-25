@@ -31,6 +31,9 @@ import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
 import { saveBytes, trackPages } from "./doclife.ts"
 import { countSignatures, saveIncremental } from "./signatures.ts"
+import { clearDict, followText, holdLinks, linkObjects, overlap, pageLinks, transformRect, type LinkView, type PlacedGlyph } from "./links.ts"
+import { dropAltText, removePages, reorderPages } from "./pagetree.ts"
+import { copyPages } from "./pagecopy.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
 import { extractLines, groupParagraphs, LIGHT_STROKE, readingOrder, STEXT_OPTIONS } from "./paragraphs.ts"
 import {
@@ -179,7 +182,9 @@ export class EditorDoc {
     if (!this.baseBytes) return "" // 没有数字签名，不需要增量保存
     if (this.repaired) return "这个文件有损坏，打开时修复过，只能整个文件重写"
     const j = this.doc.getJournal()
-    if (j.steps.slice(0, j.position).includes("涂黑")) return "你涂黑过内容，要整个文件重写，被涂掉的内容才会真正删除（只把修改追加在末尾的话，旧内容还留在文件里，能被恢复）"
+    const steps = j.steps.slice(0, j.position)
+    if (steps.includes("删除页面")) return "你删除过页面，要整个文件重写，被删的页才会真正去掉（只把修改追加在末尾的话，旧内容还留在文件里，能被恢复）"
+    if (steps.includes("涂黑")) return "你涂黑过内容，要整个文件重写，被涂掉的内容才会真正删除（只把修改追加在末尾的话，旧内容还留在文件里，能被恢复）"
     return ""
   }
 
@@ -486,14 +491,23 @@ export class EditorDoc {
     try {
       const move = plan && !plan.blocked && plan.members.length ? plan : null
       const form = move ? this.captureRegion(pageIndex, move.region) : null
-      if (!isNew) this.redactParagraph(pageIndex, para, move?.region)
-      if (!empty) {
+      const write = (): PlacedGlyph[] => {
+        if (empty) return []
         lines.forEach((l, li) => {
           const k = keptWidth.get(li)
           if (k && l.chars.filter((c) => c.ch !== SPACER && !/\s/.test(c.ch)).length === k.n) l.target = k.w
         })
-        this.writeLines(pageIndex, para, lines, runStyles, baselines)
+        return this.writeLines(pageIndex, para, lines, runStyles, baselines)
       }
+      if (isNew) write()
+      else
+        holdLinks(this.doc, this.doc.loadPage(pageIndex), (links) => {
+          this.redactParagraph(pageIndex, para, move?.region)
+          const placed = write()
+          // 排版时缺字的已经去掉，所以新文字按实际写上去的字算
+          const next = empty ? [] : layoutChars.filter((c) => c.ch !== SPACER && !/\s/.test(c.ch)).map((c) => c.ch)
+          if (links.length) followText(links, para, next, placed, move ? { region: move.region, delta: move.delta } : null)
+        })
       if (move && form) this.drawShifted(pageIndex, form, move.region, move.delta)
       this.doc.endOperation()
     } catch (e) {
@@ -674,7 +688,7 @@ export class EditorDoc {
     return ref!
   }
 
-  private writeLines(pageIndex: number, para: Paragraph, lines: ReturnType<typeof layoutParagraph>, runStyles: RunStyle[], baselines: number[]) {
+  private writeLines(pageIndex: number, para: Paragraph, lines: ReturnType<typeof layoutParagraph>, runStyles: RunStyle[], baselines: number[]): PlacedGlyph[] {
     const page = this.doc.loadPage(pageIndex)
     const pageObj = page.getObject()
     const res = ownResources(this.doc, pageObj)
@@ -725,6 +739,7 @@ export class EditorDoc {
     const inv = mupdf.Matrix.invert(page.getTransform())
     const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
     const out: string[] = []
+    const placed: PlacedGlyph[] = []
     lines.forEach((line, li) => {
       if (!line.chars.length) return
       const baseline = baselines[li]
@@ -739,6 +754,11 @@ export class EditorDoc {
       else if (para.align === "right") x0 = para.right - lw
       else x0 = para.left + line.indent
       const spacing = useTarget ? tsp : para.align === "justify" || line.squeezed ? justifySpacing(line, para.right - para.left) : 0
+      line.chars.forEach((c, i) => {
+        if (c.ch === SPACER || /\s/.test(c.ch)) return
+        const x = x0 + c.x + i * spacing
+        placed.push({ n: placed.length, line: li, x0: x, x1: x + c.w, baseline, size: runStyles[c.style].size })
+      })
       // 按样式分组输出
       let k = 0
       while (k < line.chars.length) {
@@ -781,8 +801,8 @@ export class EditorDoc {
         k = e
       }
     })
-    if (!out.length) return
-    appendContent(this.doc, pageObj, out.join("\n") + "\n")
+    if (out.length) appendContent(this.doc, pageObj, out.join("\n") + "\n")
+    return placed
   }
 
   canUndo() {
@@ -1119,16 +1139,31 @@ export class EditorDoc {
     }
   }
 
-  /** 删除图片：只删图片的 redaction（文字和线条不动） */
-  private redactImage(pageIndex: number, bbox: Rect4) {
+  /**
+   * 删除图片：只删图片的 redaction（文字和线条不动）。
+   * 加在这张图片上的链接：to 为 null（删除图片）时一起删掉，给出新位置时跟着移动，不给则留在原处；其他链接不受影响。
+   */
+  private redactImage(pageIndex: number, bbox: Rect4, to?: Rect4 | null) {
     const page = this.doc.loadPage(pageIndex)
     // 只覆盖图片中间部分，避免碰到相邻的图片
     const ix = Math.min((bbox[2] - bbox[0]) * 0.2, 6)
     const iy = Math.min((bbox[3] - bbox[1]) * 0.2, 6)
     const r: Rect4 = [bbox[0] + ix, bbox[1] + iy, bbox[2] - ix, bbox[3] - iy]
-    const annot = page.createAnnotation("Redact")
-    annot.setRect(r as unknown as mupdf.Rect)
-    keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE))
+    holdLinks(this.doc, page, (links) => {
+      const annot = page.createAnnotation("Redact")
+      annot.setRect(r as unknown as mupdf.Rect)
+      keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_NONE))
+      if (to === undefined) return
+      const size = (q: Rect4) => (q[2] - q[0]) * (q[3] - q[1])
+      const kx = to ? (to[2] - to[0]) / Math.max(bbox[2] - bbox[0], 1e-6) : 0
+      const ky = to ? (to[3] - to[1]) / Math.max(bbox[3] - bbox[1], 1e-6) : 0
+      for (const l of links) {
+        const both = overlap(l.rect, bbox)
+        // 大致盖住整张图的才算图片的链接（图片是整页背景时，上面那些小链接是文字的）
+        if (both < size(l.rect) * 0.6 || both < size(bbox) * 0.5) continue
+        l.pieces = to ? [[to[0] + (l.rect[0] - bbox[0]) * kx, to[1] + (l.rect[1] - bbox[1]) * ky, to[0] + (l.rect[2] - bbox[0]) * kx, to[1] + (l.rect[3] - bbox[1]) * ky]] : []
+      }
+    })
   }
 
   /**
@@ -1171,7 +1206,7 @@ export class EditorDoc {
   deleteImage(pageIndex: number, id: number) {
     const info = this.imageInfo(pageIndex, id)
     this.imageOp(pageIndex, "删除图片", () => {
-      if (info.kind === "content") this.redactImage(pageIndex, info.bbox)
+      if (info.kind === "content") this.redactImage(pageIndex, info.bbox, null)
       else this.deleteAnnotOf(pageIndex, info)
     })
   }
@@ -1191,7 +1226,7 @@ export class EditorDoc {
         return flattened
       }
       const { ref, ctm } = this.withImage(pageIndex, id, (image, ctm) => ({ ref: this.doc.addImage(image), ctm }))
-      this.redactImage(pageIndex, b)
+      this.redactImage(pageIndex, b, to)
       const sx = (to[2] - to[0]) / Math.max(b[2] - b[0], 1e-6)
       const sy = (to[3] - to[1]) / Math.max(b[3] - b[1], 1e-6)
       const t = mupdf.Matrix.concat(mupdf.Matrix.concat(mupdf.Matrix.translate(-b[0], -b[1]), mupdf.Matrix.scale(sx, sy)), mupdf.Matrix.translate(to[0], to[1]))
@@ -1241,6 +1276,7 @@ export class EditorDoc {
           annot.setRect(r as unknown as mupdf.Rect)
           n++
         }
+        const linksBefore = linkObjects(page)
         // 线条只删完全落在框里的（碰到就删会把整条表格线甚至整个表格框删掉），其余部分被黑框盖住
         // OCR 文字层单独处理：框里的字删掉，其余保留（并保持可删除、可重新识别）
         keepOcrLayer(
@@ -1249,10 +1285,16 @@ export class EditorDoc {
           () => page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE),
           a.rects,
         )
+        // 框里的链接 MuPDF 已从页面上去掉，但文档结构（无障碍标签）可能还引用着它，网址会留在文件里：把内容清空
+        const left = new Set(linkObjects(page).map((l) => l.asIndirect()))
+        for (const l of linksBefore) if (!left.has(l.asIndirect())) clearDict(l)
         this.paraCache.delete(a.page)
         this.imageCache.delete(a.page)
         this.dropText(a.page)
       }
+      // 无障碍标签里的文字副本分不清对应哪几个字，涂过的页整页去掉（不影响显示、复制和搜索）
+      const ids = areas.filter((a) => a.rects.length).map((a) => this.doc.findPage(a.page).asIndirect())
+      if (ids.length) dropAltText(this.doc, new Set(ids), true)
       this.doc.endOperation()
     } catch (e) {
       this.doc.abandonOperation()
@@ -1262,6 +1304,11 @@ export class EditorDoc {
   }
 
   // ---- 阅读功能：书签、搜索、选取文字 ----
+
+  /** 一页上的链接（目录跳转、网址） */
+  links(i: number): LinkView[] {
+    return pageLinks(this.doc, i)
+  }
 
   private textCache = new Map<number, mupdf.StructuredText>()
 
@@ -1319,9 +1366,7 @@ export class EditorDoc {
   deletePages(pages: number[]) {
     const list = this.pageList(pages)
     if (list.length >= this.pageCount) throw new Error("不能删除全部页面，至少要留一页")
-    this.pageOp("删除页面", () => {
-      for (let k = list.length - 1; k >= 0; k--) this.doc.deletePage(list[k])
-    })
+    this.pageOp("删除页面", () => removePages(this.doc, list))
   }
 
   /** 旋转页面（改页面本身的 /Rotate，保存后生效）；delta 为 90 的倍数 */
@@ -1350,7 +1395,7 @@ export class EditorDoc {
     const pos = rest.filter((i) => i < to).length
     const order = [...rest.slice(0, pos), ...list, ...rest.slice(pos)]
     if (order.every((v, i) => v === i)) return -1
-    this.pageOp("移动页面", () => this.doc.rearrangePages(order))
+    this.pageOp("移动页面", () => reorderPages(this.doc, order))
     return pos
   }
 
@@ -1376,10 +1421,7 @@ export class EditorDoc {
       const list = pages.length ? pages.filter((i) => i >= 0 && i < total) : [...Array(total).keys()]
       if (!list.length) throw new Error("没有可插入的页面")
       at = Math.max(0, Math.min(this.pageCount, at))
-      this.pageOp("插入页面", () => {
-        const map = this.doc.newGraftMap() // 多页共用的字体、图片只复制一份
-        list.forEach((p, k) => map.graftPage(at + k, src, p))
-      })
+      this.pageOp("插入页面", () => copyPages(this.doc, src, list, at))
       return list.length
     } finally {
       src.destroy()
@@ -1477,8 +1519,7 @@ export class EditorDoc {
     const list = this.pageList(pages)
     const out = new mupdf.PDFDocument()
     try {
-      const map = out.newGraftMap()
-      for (const i of list) map.graftPage(-1, this.doc, i)
+      copyPages(out, this.doc, list, 0)
       return saveBytes(out, "garbage,compress")
     } finally {
       out.destroy()
@@ -1908,9 +1949,11 @@ export class EditorDoc {
     this.doc.beginOperation("转成可编辑文字")
     try {
       // 1. 框里原有的文字（包括 OCR 文字层里的）删掉，避免搜索时重复
-      const annot = page.createAnnotation("Redact")
-      annot.setRect(rect as unknown as mupdf.Rect)
-      keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE), [rect])
+      holdLinks(this.doc, page, () => {
+        const annot = page.createAnnotation("Redact")
+        annot.setRect(rect as unknown as mupdf.Rect)
+        keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE), [rect])
+      })
       // 2. 盖住图上的字（不改图片本身：改像素要重新编码整张图，文件会大好几倍）。
       //    用页面上一条空白横带（纸张底纹）平铺，比纯色更像原来的纸；每一排随机错开，避免噪点排成竖线
       const pg = this.doc.loadPage(i)
@@ -2304,18 +2347,6 @@ export async function stampPreview(
   } finally {
     out.destroy()
   }
-}
-
-function transformRect(r: Rect4 | number[], m: mupdf.Matrix): Rect4 {
-  const pts = [
-    [r[0], r[1]],
-    [r[2], r[1]],
-    [r[0], r[3]],
-    [r[2], r[3]],
-  ].map(([x, y]) => [x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]])
-  const xs = pts.map((p) => p[0])
-  const ys = pts.map((p) => p[1])
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
 }
 
 /** 页面自己的 Resources（继承来的先复制一份到页面上） */

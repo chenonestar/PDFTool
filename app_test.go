@@ -23,3 +23,22 @@ func TestFitSize(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeURL(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://www.gov.cn/a?b=1#c": true,
+		"HTTP://example.com":         true,
+		"mailto:a@example.com":       true,
+		"file:///C:/Windows/notepad": false,
+		"C:\\Windows\\notepad.exe":   false,
+		"\\\\server\\share\\a.exe":   false,
+		"javascript:alert(1)":        false,
+		"ms-settings:":               false,
+		"http:":                      false,
+		"":                           false,
+	} {
+		if _, err := safeURL(raw); (err == nil) != ok {
+			t.Errorf("safeURL(%q) 出错 = %v，应该通过 = %v", raw, err, ok)
+		}
+	}
+}

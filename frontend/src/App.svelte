@@ -10,6 +10,7 @@
     ocrStatus,
     type OcrStatus,
     onEvent,
+    openURL,
     onFileDrop,
     pickImage,
     pickImages,
@@ -50,6 +51,7 @@
   import StampPreview from "./lib/StampPreview.svelte"
   import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./lib/stamp.svelte"
   import type { EditTarget, FieldAddKind, Fit, FontChoice, FormEditOps, FormOps, ImageOps, NewBlock, PageOps, Rect4, RichChar, Selection, Tab, Tool } from "./lib/types"
+  import type { LinkView } from "./engine/links.ts"
   import Viewer from "./lib/Viewer.svelte"
 
   const engine = createEngine()
@@ -193,6 +195,7 @@
       outline: null,
       search: null,
       marks: info.bounds.map(() => []),
+      back: [],
       signatures: sig.signatures,
     }
     tabs.push(t)
@@ -1181,6 +1184,48 @@
     viewer?.scrollToPage(n)
   }
 
+  // ---------- 链接 ----------
+
+  /** 点了外部链接：先给用户看清网址再打开；url 为空表示这种链接不能打开 */
+  let linkAsk: { text: string; url: string } | null = $state(null)
+
+  function followLink(l: LinkView) {
+    const t = tab
+    if (!t || !viewer) return
+    if (l.page >= 0) {
+      const at = viewer.position()
+      t.back = [...t.back.slice(-49), at]
+      // 目标上方留一点空；页面转过时高度对不上，只跳到页顶
+      const off = l.y === null || t.rotate ? -12 / t.zoom : Math.max(0, l.y - t.bounds[l.page][1] - 8)
+      viewer.scrollToOffset(l.page, off)
+      say(`已跳到第 ${l.page + 1} 页（按 Alt+← 返回第 ${at.page + 1} 页）`)
+      return
+    }
+    if (!l.uri) return say("", "这个链接的目标已不存在")
+    // 不带 http:// 的网址补上；其他类型（本机文件、程序）不打开
+    const url = /^(https?:\/\/|mailto:)/i.test(l.uri) ? l.uri : /^[\w-]+(\.[\w-]+)+([/?#:].*)?$/.test(l.uri) ? "http://" + l.uri : ""
+    linkAsk = { text: url || l.uri, url }
+  }
+
+  async function goBack() {
+    const t = tab
+    const at = t?.back.at(-1)
+    if (!t || !at) return
+    t.back = t.back.slice(0, -1)
+    await viewer?.scrollToOffset(at.page, at.off)
+  }
+
+  async function openLinkAsk() {
+    const url = linkAsk?.url
+    linkAsk = null
+    if (!url) return
+    try {
+      await openURL(url)
+    } catch (e) {
+      say("", "打不开这个网址：" + ((e as Error).message ?? e))
+    }
+  }
+
   // ---------- 搜索 ----------
 
   let searchToken = 0
@@ -1574,6 +1619,14 @@
       return
     }
     if (ocrRun) return
+    if (linkAsk) {
+      if (e.key === "Escape") linkAsk = null
+      return
+    }
+    if (saveSigAsk) {
+      if (e.key === "Escape") resolveSaveSig(null)
+      return
+    }
     const target = e.target as HTMLElement
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
@@ -1595,6 +1648,9 @@
       }
     } else if (typing) {
       return
+    } else if (e.altKey && k === "arrowleft") {
+      e.preventDefault()
+      goBack()
     } else if (mod && k === "z" && !e.shiftKey) {
       history("undo")
     } else if (mod && (k === "y" || (k === "z" && e.shiftKey))) {
@@ -1821,6 +1877,7 @@
         />
         <span>/ {tab.bounds.length}</span>
         <button onclick={() => goPage(tab.page + 1)} disabled={tab.page >= tab.bounds.length - 1} title="下一页">›</button>
+        {#if tab.back.length}<button onclick={goBack} title="返回点链接之前的位置（Alt+←）" data-testid="link-back">↩ 返回</button>{/if}
       </span>
     {/if}
     <span class="sep"></span>
@@ -1918,6 +1975,7 @@
             annotSub={annotForm.sub}
             formOps={formTotal ? formOps : null}
             {formEditOps}
+            onlink={followLink}
           />
         {/key}
         {#if tool === "select" && formTotal}
@@ -2209,6 +2267,36 @@
         <button class="ghost" onclick={() => resolveClose(false)} data-testid="close-discard">不保存</button>
         <!-- svelte-ignore a11y_autofocus -->
         <button class="primary" autofocus onclick={() => resolveClose(true)} data-testid="close-save">{closeAsk.tabs.length > 1 ? "全部保存" : "保存"}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if linkAsk}
+  <div class="modal-bg">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="link-title" data-testid="link-dialog">
+      <h3 id="link-title">{linkAsk.url ? "要打开这个链接吗？" : "这个链接不能打开"}</h3>
+      <p class="linkurl" data-testid="link-url">{linkAsk.text}</p>
+      <p>
+        {linkAsk.url
+          ? "会用系统默认的浏览器或邮件程序打开。请确认网址是你信任的。"
+          : "它指向本机的文件或程序，不是网页。为安全起见，这里不打开。"}
+      </p>
+      <div class="row">
+        <button
+          class="ghost"
+          onclick={async () => {
+            await copyText(linkAsk!.text)
+            linkAsk = null
+            say("已复制链接地址")
+          }}
+          data-testid="link-copy">复制地址</button
+        >
+        <button class="ghost" onclick={() => (linkAsk = null)} data-testid="link-cancel">{linkAsk.url ? "取消" : "关闭"}</button>
+        {#if linkAsk.url}
+          <!-- svelte-ignore a11y_autofocus -->
+          <button class="primary" autofocus onclick={openLinkAsk} data-testid="link-open">打开</button>
+        {/if}
       </div>
     </div>
   </div>
@@ -2903,6 +2991,17 @@
   }
   .opts label.off {
     color: var(--muted);
+  }
+  .modal .linkurl {
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    overflow-wrap: anywhere;
+    max-height: 120px;
+    overflow: auto;
+    user-select: text;
   }
   .sigopts {
     margin: 0 0 12px;

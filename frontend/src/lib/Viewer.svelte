@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { LinkView } from "../engine/links.ts"
   import type { AnnotOps, AnnotSub } from "./annot.svelte"
   import { onMount, tick } from "svelte"
   import type { Engine } from "./engine"
@@ -30,8 +31,9 @@
     annotSub: AnnotSub
     formOps?: FormOps | null
     formEditOps?: FormEditOps | null
+    onlink: (l: LinkView) => void
   }
-  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop, ocrRect = null, onocr, annotOps, annotSub, formOps = null, formEditOps = null }: Props = $props()
+  let { engine, tab, tool, editing, busy, selection, fonts, defaultFace, onpick, onapply, oncancel, onselect, onadd, imageOps, onmark, crop = null, oncrop, ocrRect = null, onocr, annotOps, annotSub, formOps = null, formEditOps = null, onlink }: Props = $props()
 
   let scroller: HTMLDivElement = $state()!
   let wraps: HTMLDivElement[] = $state([])
@@ -127,6 +129,21 @@
     }
   }
 
+  /** 现在看的位置：页和离页顶的距离（磅，不受缩放影响） */
+  export function position(): { page: number; off: number } {
+    const wrap = tab.single ? wraps[0] : wraps[tab.page]
+    return { page: tab.page, off: wrap ? (scroller.scrollTop - wrap.offsetTop) / tab.zoom : 0 }
+  }
+
+  /** 滚到某一页上离页顶 off 磅的位置（链接跳转、返回） */
+  export async function scrollToOffset(i: number, off: number) {
+    i = Math.max(0, Math.min(tab.bounds.length - 1, i))
+    tab.page = i
+    await tick()
+    const wrap = tab.single ? wraps[0] : wraps[i]
+    if (wrap) scroller.scrollTop = wrap.offsetTop + off * tab.zoom
+  }
+
   // 每页的搜索结果
   const hitsByPage = $derived.by(() => {
     const m = new Map<number, Rect4[][]>()
@@ -172,6 +189,7 @@
           {annotSub}
           {formOps}
           {formEditOps}
+          {onlink}
         />
         {#if editing && editing.page === i && tab.rotate === 0}
           <div class="overlay" style="width:{(tab.bounds[i][2] - tab.bounds[i][0]) * tab.zoom}px">

@@ -1646,6 +1646,75 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
     check(doc.loadPage(0).getWidgets().length === 0 && doc.loadPage(0).toStructuredText("").asText().includes("王五"), "保存后：没有表单，填的字在页面里")
   }
 }
+console.log("== 链接")
+{
+  const src = path.join(OUT, `链接-${Date.now()}.pdf`)
+  fs.copyFileSync(path.join(ROOT, "testdata/manual/08-链接.pdf"), src)
+  await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  const link = (title) => page.locator(`[data-page="0"] [data-testid="page-link"][title*="${title}"]`)
+  await link("gov.cn").waitFor()
+  check((await page.locator('[data-page="0"] [data-testid="page-link"]').count()) === 6, "第 1 页有 6 个链接")
+  check((await link("跳到第 5 页").evaluate((e) => getComputedStyle(e).cursor)) === "pointer", "鼠标放在链接上变成手形，提示跳到第几页")
+  check((await page.getByTestId("link-back").count()) === 0, "没跳转过时不显示「返回」")
+  const top = () => page.getByTestId("viewer").evaluate((e) => e.scrollTop)
+  await page.getByTestId("viewer").evaluate((e) => (e.scrollTop = 40))
+  await act(() => link("跳到第 5 页").click(), /已跳到第 5 页/)
+  // 第四章的标题在页面中间：跳过去后标题在窗口顶部附近
+  await page.waitForSelector('[data-page="4"] canvas[data-rendered]')
+  const gap = await page.evaluate(() => {
+    const v = document.querySelector('[data-testid="viewer"]').getBoundingClientRect()
+    return v.top - document.querySelector('[data-page="4"]').getBoundingClientRect().top
+  })
+  check(gap > 200, `跳到标题的位置，不只是页顶（离页顶 ${Math.round(gap)} 像素）`)
+  await page.screenshot({ path: path.join(OUT, "51-链接跳转.png") })
+  await page.keyboard.press("Alt+ArrowLeft")
+  await page.waitForFunction(() => Math.abs(document.querySelector('[data-testid="viewer"]').scrollTop - 40) < 2)
+  check(page.url().includes("open=") && (await page.getByTestId("link-back").count()) === 0, "Alt+← 回到原来的位置")
+  await act(() => link("跳到第 3 页").click(), /已跳到第 3 页/)
+  await page.getByTestId("link-back").click()
+  await page.waitForFunction(() => Math.abs(document.querySelector('[data-testid="viewer"]').scrollTop - 40) < 2)
+  check(true, "「返回」按钮回到原来的位置")
+  // 从链接上开始拖动：选文字，不跳转
+  const lb = await link("跳到第 2 页").boundingBox()
+  await page.mouse.move(lb.x + 5, lb.y + lb.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(lb.x + 120, lb.y + lb.height / 2, { steps: 5 })
+  await page.mouse.up()
+  await page.waitForSelector('[data-page="0"] .sel')
+  check(Math.abs((await top()) - 40) < 2, "在链接上拖动是选取文字，不跳转")
+  await page.keyboard.press("Escape")
+  // 网址：先确认
+  await link("gov.cn").click()
+  await page.getByTestId("link-dialog").waitFor()
+  check((await page.getByTestId("link-url").innerText()) === "https://www.gov.cn/", "点网址：先显示完整网址")
+  await page.screenshot({ path: path.join(OUT, "52-打开网址.png") })
+  await page.keyboard.press("Escape")
+  check((await page.getByTestId("link-dialog").count()) === 0, "Esc 取消")
+  await page.evaluate(() => (window.open = (u) => ((window.__opened = u), null)))
+  await link("gov.cn").click()
+  await page.getByTestId("link-open").click()
+  await page.waitForFunction(() => window.__opened)
+  check((await page.evaluate(() => window.__opened)) === "https://www.gov.cn/", "确认后打开")
+  await link("notepad").click()
+  check((await page.getByTestId("link-open").count()) === 0 && (await page.getByTestId("link-dialog").innerText()).includes("不能打开"), "指向本机程序的链接：不能打开")
+  await act(() => page.getByTestId("link-copy").click(), /已复制链接地址/)
+  // 转过方向的页面上链接也对得上
+  const c = async () => {
+    const l = await link("gov.cn").boundingBox()
+    const g = await page.locator('[data-page="0"]').boundingBox()
+    return [(l.x - g.x) / g.width, (l.y - g.y) / g.height, l.width < l.height]
+  }
+  const c0 = await c()
+  await viewItem("rotate-btn")
+  await page.waitForTimeout(300)
+  const c1 = await c()
+  check(!c0[2] && c1[2] && Math.abs(c1[1] - c0[0]) < 0.02, "旋转视图后链接位置正确")
+  await page.locator(".menu-bg").click({ position: { x: 600, y: 600 } }) // 关掉「视图」菜单
+  await page.getByTestId("tool-edit").click()
+  check((await page.getByTestId("page-link").count()) === 0, "编辑工具下链接不挡文字")
+  await page.getByTestId("tool-select").click()
+}
 console.log("== 带数字签名的文件")
 {
   const mupdf = await import("mupdf")

@@ -85,6 +85,7 @@ export interface Tab {
   outline: OutlineEntry[] | null
   search: SearchState | null
   marks: Rect4[][] // 待涂黑的区域（按页）
+  back: { page: number; off: number }[] // 点链接跳走之前的位置，用来返回
   signatures: number // 数字签名个数（保存时用增量保存保留；重新整理过文件后为 0）
 }
 

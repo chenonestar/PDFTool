@@ -127,6 +127,9 @@ const methods = {
     const bytes = d.save(mode)
     return { bytes, ...state(d) }
   },
+  links(id: number, page: number) {
+    return get(id).links(page)
+  },
   images(id: number, page: number) {
     return get(id).images(page)
   },

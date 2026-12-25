@@ -16,6 +16,7 @@ interface WailsApp {
   PickFolderDialog(title: string): Promise<string>
   RevealInFolder(path: string): Promise<void>
   OpenWithDefault(path: string): Promise<void>
+  OpenURL(url: string): Promise<void>
   OpenJSONDialog(title: string): Promise<string>
   SaveJSONDialog(title: string, name: string): Promise<string>
 }
@@ -245,6 +246,13 @@ export async function wordConvert(pdf: Uint8Array, dst: string): Promise<string>
 /** 用系统默认的程序打开文件或文件夹 */
 export async function openWithDefault(path: string) {
   await wails()?.OpenWithDefault(path)
+}
+
+/** 用系统默认的浏览器（邮件程序）打开网址，只接受 http、https、mailto */
+export async function openURL(url: string) {
+  const w = wails()
+  if (w) await w.OpenURL(url)
+  else window.open(url, "_blank", "noopener")
 }
 
 /** 选择一个 JSON 文件（导入表单数据） */

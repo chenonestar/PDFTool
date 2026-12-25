@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net/url"
 	"sync"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -117,6 +119,33 @@ func (a *App) RevealInFolder(path string) error { return revealInFolder(path) }
 
 // OpenWithDefault 用系统默认的程序打开文件（导出的图片、文本等）。
 func (a *App) OpenWithDefault(path string) error { return openWithDefault(path) }
+
+// OpenURL 用系统默认的浏览器或邮件程序打开 PDF 里的网址。
+// 网址来自 PDF 文件，不可信：只接受网页和邮件地址，避免借链接运行本机程序或打开本机文件。
+func (a *App) OpenURL(raw string) error {
+	u, err := safeURL(raw)
+	if err != nil {
+		return err
+	}
+	return openWithDefault(u)
+}
+
+func safeURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", errors.New("网址格式不正确")
+	}
+	switch u.Scheme { // url.Parse 已转成小写
+	case "http", "https":
+		if u.Host == "" {
+			return "", errors.New("网址格式不正确")
+		}
+	case "mailto":
+	default:
+		return "", errors.New("只能打开网页和邮件链接")
+	}
+	return u.String(), nil
+}
 
 // SaveImageDialog 导出图片的保存位置，返回空字符串表示取消。
 func (a *App) SaveImageDialog(defaultName string) (string, error) {

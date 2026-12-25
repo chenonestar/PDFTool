@@ -330,6 +330,52 @@ def seals():
     subprocess.run(["node", os.path.join(HERE, "gen_seal.mjs"), OUT], check=True)
 
 
+def links(tmp):
+    """目录跳转 + 网址 + 指向本机程序的链接；放在 manual/（入库，手工测试和自动测试都用）"""
+    doc = Document()
+
+    def link(p, text, url=None, anchor=None, size=12):
+        h = OxmlElement("w:hyperlink")
+        if url:
+            rid = doc.part.relate_to(url, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", is_external=True)
+            h.set(qn("r:id"), rid)
+        else:
+            h.set(qn("w:anchor"), anchor)
+        run = p.add_run(text)
+        set_font(run, SONG, size, color=(0x05, 0x63, 0xC1) if url else None)
+        h.append(run._element)
+        p._element.append(h)
+
+    names = ["工作目标", "进度安排", "经费说明", "联系方式"]
+    heading(doc, "目  录")
+    for i, n in enumerate(names):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_after = Pt(12)
+        link(p, "第%s章 %s%s%d" % ("一二三四"[i], n, "." * 45, i + 2), anchor="ch%d" % (i + 1))
+    p = para(doc, "更多信息请访问")
+    link(p, "中国政府网", url="https://www.gov.cn/")
+    set_font(p.add_run("查询，网站每个工作日更新，请以网站公布的内容为准，不要相信其他渠道转发的消息。"), SONG, 12)
+    p = para(doc, "下面这个链接指向本机的程序，点了不应该运行：")
+    link(p, "记事本", url="file:///C:/Windows/System32/notepad.exe")
+    for i, n in enumerate(names):
+        doc.add_page_break()
+        for _ in range(i * 2):  # 标题不都在页顶，用来看跳转的高度对不对
+            para(doc, PARAS[_ % len(PARAS)])
+        p = doc.add_paragraph()
+        for tag in ("w:bookmarkStart", "w:bookmarkEnd"):
+            b = OxmlElement(tag)
+            b.set(qn("w:id"), str(i + 1))
+            if tag == "w:bookmarkStart":
+                b.set(qn("w:name"), "ch%d" % (i + 1))
+            p._element.append(b)
+        set_font(p.add_run("第%s章 %s" % ("一二三四"[i], n)), HEI, 16, bold=True)
+        for t in PARAS:
+            para(doc, t)
+    path = os.path.join(tmp, "links.docx")
+    doc.save(path)
+    to_pdf(path, "../manual/08-链接.pdf")
+
+
 def add_outline(path, pages):
     """给大文件加两级书签：每 100 页一章，每 20 页一节"""
     from pypdf import PdfReader, PdfWriter
@@ -351,7 +397,7 @@ def main():
                  ("03 双栏", lambda: doc_columns(tmp)), ("04 扫描件", lambda: scan(tmp)),
                  ("05 表单", form), ("06 加密", encrypted), ("07 大文件", large),
                  ("08 横向纵向混排", landscape), ("09 图片", images),
-                 ("10 红章", seals)]
+                 ("10 红章", seals), ("链接", lambda: links(tmp))]
         for name, fn in steps:
             fn()
             print("ok", name)

@@ -1,6 +1,7 @@
 // 工具箱的批量处理：合并、拆分等。输入文件在 Worker 里保持打开（加密文件只需输入一次密码），
 // 处理结果以新 PDF 的字节返回，由界面写到磁盘。
 import * as mupdf from "mupdf"
+import { copyPages } from "./pagecopy.ts"
 import { saveBytes, trackPages } from "./doclife.ts"
 import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
 import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } from "./compress.ts"
@@ -108,10 +109,9 @@ export function closeFile(fid: number) {
 
 const SAVE = "garbage,compress"
 
-/** 把 src 的若干页复制到新文档，并带上落在这些页上的书签（页码重新编号，层级整体上提） */
+/** 把 src 的若干页复制到新文档（连同链接、批注、表单域），并带上落在这些页上的书签（页码重新编号，层级整体上提） */
 function pagesWithOutline(out: mupdf.PDFDocument, src: mupdf.PDFDocument, pages: number[], offset: number, depthShift = 0): OutlineWrite[] {
-  const map = out.newGraftMap()
-  pages.forEach((p, k) => map.graftPage(offset + k, src, p))
+  copyPages(out, src, pages, offset)
   const where = new Map(pages.map((p, k) => [p, offset + k]))
   const items = flatOutline(src).filter((o) => where.has(o.page))
   const minDepth = items.length ? Math.min(...items.map((o) => o.depth)) : 0
