@@ -1,6 +1,6 @@
 ﻿# 启动测速：在 Windows 上反复启动 PDFTool，比较冷、热启动和不同 WebView2 参数的用时（读 data/startup.log）。
 # 「冷」= 结束所有 WebView2 进程，并清空系统的磁盘缓存，接近刚开机的状态。需要管理员权限，只在构建机上用。
-param([string]$App = "build\bin", [int]$Rounds = 5)
+param([string]$App = "build\bin", [int]$Rounds = 5, [string]$First = "", [switch]$Trace)
 $ErrorActionPreference = "Continue"
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System; using System.IO; using System.Drawing; using System.Drawing.Imaging; using System.Threading; using System.Runtime.InteropServices;
@@ -21,11 +21,11 @@ public static class Cold {
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-  static Thread th; public static double Shown, Gone; public static bool Focus; public static string Png;
+  static int gen; static Thread th; public static double Shown, Gone; public static bool Focus; public static string Png;
   public static void Watch(DateTime start, bool shot) {
-    Shown = Gone = 0; Png = null; Focus = false;
+    Shown = Gone = 0; Png = null; Focus = false; int me = ++gen;
     th = new Thread(() => {
-      while ((DateTime.Now - start).TotalSeconds < 40) {
+      while (me == gen && (DateTime.Now - start).TotalSeconds < 40) {
         var h = FindWindow("PDFToolSplash", null);
         bool v = h != IntPtr.Zero && IsWindowVisible(h);
         if (v && Shown == 0) Shown = (DateTime.Now - start).TotalSeconds;
@@ -82,6 +82,21 @@ $results = @()
 $wv = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application" -Directory | Where-Object { Test-Path (Join-Path $_.FullName "msedge.dll") } | Sort-Object { [version]$_.Name } | Select-Object -Last 1
 "WebView2 $($wv.Name)，较大的文件："
 Get-ChildItem $wv.FullName -Recurse -File | Sort-Object Length -Descending | Select-Object -First 14 | ForEach-Object { "  {0,6:n1} MB  {1}" -f ($_.Length / 1MB), $_.FullName.Substring($wv.FullName.Length + 1) }
+if ($First -or $Trace) {
+  # 每台新机器只能量一次「这台机器第一次启动」。看浏览器进程在等什么：记下期间启动的服务和进程，-Trace 时让浏览器记录自己的启动过程
+  $svc0 = @(Get-Service | Where-Object Status -eq Running | ForEach-Object Name); $t0 = Get-Date
+  $flags = $First.Trim()
+  $trace = Join-Path $root "trace.json"
+  if ($Trace) { $flags += " --trace-startup=*,disabled-by-default-cpu_profiler --trace-startup-file=$trace --trace-startup-duration=12" }
+  Run "第一次启动 [$First]" $false $flags.Trim() $true -tree
+  "期间启动的服务：" + (@(Get-Service | Where-Object { $_.Status -eq "Running" -and $svc0 -notcontains $_.Name } | ForEach-Object Name) -join "、")
+  "期间启动的进程："
+  Get-CimInstance Win32_Process | Where-Object { $_.CreationDate -gt $t0 -and $_.Name -ne "msedgewebview2.exe" } | Sort-Object CreationDate | ForEach-Object { "    +{0:n2} {1} {2}" -f ($_.CreationDate - $t0).TotalSeconds, $_.Name, $(if ($_.CommandLine) { $_.CommandLine.Substring(0, [math]::Min(110, $_.CommandLine.Length)) }) }
+  Run "第二次启动 [$First]" $false $First $false
+  if ($Trace) { Start-Sleep 12; if (Test-Path $trace) { python scripts\startup-trace.py $trace } else { "没有生成跟踪文件" } }
+  KillAll
+  exit 0
+}
 Run "第一次启动" $false "" $true -shot -tree
 # 第一次启动慢，是因为新文件夹里没有 WebView2 配置，还是这台机器第一次用 WebView2？
 for ($n = 0; $n -lt $Rounds; $n++) {
