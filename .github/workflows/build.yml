@@ -74,10 +74,19 @@ jobs:
           path: testdata/manual/
           retention-days: 30
 
-      # 便携性：在真的 Windows 上运行程序，前后对比 AppData 和注册表（放在上传之后，不合格也能下载）
+  # 便携性：在真的 Windows 上运行程序，前后对比 AppData 和注册表（单独一个任务，环境干净，不影响构建）
+  portable:
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PDFTool-windows-amd64
+          path: build/bin
       - shell: powershell
-        timeout-minutes: 8
-        run: .\scripts\portable-check.ps1 -App build\bin
+        timeout-minutes: 5
+        run: .\scripts\portable-check.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:

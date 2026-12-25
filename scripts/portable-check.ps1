@@ -10,35 +10,66 @@ Copy-Item -Recurse $App $work
 $sample = Join-Path $work "sample.pdf"
 Copy-Item -LiteralPath $Pdf $sample
 
-$dirs = @($env:APPDATA, $env:LOCALAPPDATA, (Join-Path $env:USERPROFILE "AppData\LocalLow"), $env:ProgramData, $env:TEMP, $env:USERPROFILE) | Select-Object -Unique
-function Files {
-  $set = New-Object 'System.Collections.Generic.HashSet[string]'
-  foreach ($d in $dirs) {
-    $depth = if ($d -eq $env:USERPROFILE) { 1 } else { 12 }
-    Get-ChildItem -LiteralPath $d -Recurse -Depth $depth -Force -ErrorAction SilentlyContinue | ForEach-Object { [void]$set.Add($_.FullName) }
+# 快照用编译的 C#：文件和注册表项有几十万个，用 PowerShell 逐个处理太慢
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.IO; using Microsoft.Win32;
+public static class Snap {
+  public static HashSet<string> Files(string[] roots, string shallow) {
+    var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var r in roots) Walk(r, 12, set);
+    Walk(shallow, 0, set);
+    return set;
   }
-  , $set
-}
-function Reg {
-  $set = New-Object 'System.Collections.Generic.HashSet[string]'
-  foreach ($k in "HKCU\Software", "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion", "HKLM\SOFTWARE\Classes\Applications") {
-    foreach ($l in (& reg.exe query $k /s 2>$null)) {
-      if ($l -like "HKEY_*") { $cur = $l; [void]$set.Add($l) }
-      elseif ($l.Trim()) { [void]$set.Add($cur + " :: " + ($l.Trim() -split "\s{4,}")[0]) }
+  static void Walk(string dir, int depth, HashSet<string> set) {
+    FileSystemInfo[] items;
+    try { items = new DirectoryInfo(dir).GetFileSystemInfos(); } catch { return; }
+    foreach (var x in items) {
+      set.Add(x.FullName);
+      // 不跟进链接，否则会绕圈
+      if (depth > 0 && x is DirectoryInfo && (x.Attributes & FileAttributes.ReparsePoint) == 0) Walk(x.FullName, depth - 1, set);
     }
   }
-  , $set
+  public static HashSet<string> Reg() {
+    var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    Key(Registry.CurrentUser, 40, set);
+    foreach (var k in new[] { "SOFTWARE", @"SOFTWARE\Classes", @"SOFTWARE\Classes\Applications", @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run" })
+      try { using (var r = Registry.LocalMachine.OpenSubKey(k)) if (r != null) Key(r, 1, set); } catch { }
+    return set;
+  }
+  static void Key(RegistryKey k, int depth, HashSet<string> set) {
+    set.Add(k.Name);
+    try { foreach (var v in k.GetValueNames()) set.Add(k.Name + " :: " + v); } catch { }
+    if (depth == 0) return;
+    string[] subs;
+    try { subs = k.GetSubKeyNames(); } catch { return; }
+    foreach (var n in subs) try { using (var c = k.OpenSubKey(n)) if (c != null) Key(c, depth - 1, set); } catch { }
+  }
+  public static string[] Added(HashSet<string> a, HashSet<string> b) {
+    var l = new List<string>();
+    foreach (var x in b) if (!a.Contains(x)) l.Add(x);
+    l.Sort(StringComparer.OrdinalIgnoreCase);
+    return l.ToArray();
+  }
 }
-function Added($a, $b) { $b | Where-Object { -not $a.Contains($_) } | Sort-Object }
+'@
+$roots = [string[]]@($env:APPDATA, $env:LOCALAPPDATA, (Join-Path $env:USERPROFILE "AppData\LocalLow"), $env:ProgramData, $env:TEMP)
+function Files { , [Snap]::Files($roots, $env:USERPROFILE) }
+function Reg { , [Snap]::Reg() }
+function Added($a, $b) { [Snap]::Added($a, $b) }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+function Step($t) { Write-Host ("[{0,5:n1} 秒] {1}" -f $sw.Elapsed.TotalSeconds, $t) }
 
 $f0 = Files; $r0 = Reg
+Step "第一次快照：文件 $($f0.Count)，注册表 $($r0.Count)"
 Start-Sleep $Seconds
 $f1 = Files; $r1 = Reg   # 对照：没运行程序时系统自己新增的
+Step "对照快照完成，启动程序"
 
 $p = Start-Process -FilePath (Join-Path $work "PDFTool.exe") -ArgumentList "`"$sample`"" -PassThru -WorkingDirectory $env:SystemDrive\
 $log = Join-Path $work "data\startup.log"
 for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep 1 }
 $started = Test-Path $log
+Step "启动日志出现：$started"
 Start-Sleep $Seconds
 try {
   Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -50,6 +81,7 @@ try {
 [void]$p.CloseMainWindow()
 $closed = $p.WaitForExit(15000)
 if (-not $closed) { & taskkill.exe /PID $p.Id /T /F | Out-Null }
+Step "程序已关闭：$closed"
 Start-Sleep 3
 $f2 = Files; $r2 = Reg
 
