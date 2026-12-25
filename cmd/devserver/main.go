@@ -26,6 +26,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	office.TempDir = store.TempDir()
 	dirs := backend.DefaultFontDirs()
 	if *fonts != "" {
 		dirs = strings.Split(*fonts, ",")

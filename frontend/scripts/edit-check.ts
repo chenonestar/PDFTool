@@ -3,6 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import * as mupdf from "mupdf"
 import { EditorDoc, flatOutline } from "../src/engine/editor.ts"
+import { openError } from "../src/engine/badfile.ts"
 import * as toolbox from "../src/engine/toolbox.ts"
 import { FontResolver, httpFontProvider } from "../src/engine/fonts.ts"
 import { httpOcrBackend } from "../src/engine/ocr.ts"
@@ -333,7 +334,7 @@ console.log("== 工具箱：合并、拆分")
   const c = toolbox.authFile(enc.fid, "1234")!
   check(c.pages >= 1 && b.bookmarks === 6, `输入密码后可用（${c.pages} 页）；600 页文件有 ${b.bookmarks} 个第一级书签`)
   let t = Date.now()
-  const m = toolbox.merge(
+  const m = await toolbox.merge(
     [
       { fid: a.fid, name: "01-通知.pdf" },
       { fid: b.fid, name: "07-大文件.pdf" },
@@ -348,22 +349,22 @@ console.log("== 工具箱：合并、拆分")
   check(top.map((o) => o.title).join("|") === "01-通知|07-大文件|06-加密" && top[1].page === a.pages && top[2].page === a.pages + b.pages, `每个文件一个书签：${top.map((o) => `${o.title}→${o.page + 1}`).join("，")}`)
   const ch2 = mo.find((o) => o.title.startsWith("第 2 章"))
   check(ch2?.depth === 1 && ch2.page === a.pages + 100, `原书签放在文件书签下面，页码顺延（第 2 章 → 第 ${(ch2?.page ?? 0) + 1} 页）`)
-  const m2 = new mupdf.PDFDocument(toolbox.merge([{ fid: a.fid, name: "a" }, { fid: b.fid, name: "b" }], false).bytes)
+  const m2 = new mupdf.PDFDocument((await toolbox.merge([{ fid: a.fid, name: "a" }, { fid: b.fid, name: "b" }], false)).bytes)
   check(flatOutline(m2).filter((o) => o.depth === 0).length === 6, "不加文件书签时保留原书签")
   // 拆分
   t = Date.now()
-  const r = toolbox.split(b.fid, { mode: "ranges", groups: [[0, 1, 2], [9], [99, 100, 101, 102], [590, 599, 650]] })
+  const r = await toolbox.split(b.fid, { mode: "ranges", groups: [[0, 1, 2], [9], [99, 100, 101, 102], [590, 599, 650]] })
   check(r.map((p) => `${p.label}:${p.pages}`).join(",") === "第1-3页:3,第10页:1,第100-103页:4,第591,600页:2", `按页码范围：${r.map((p) => p.label).join("、")}（超出的页忽略）`)
   const p3 = new mupdf.PDFDocument(r[2].bytes)
   const p3o = flatOutline(p3)
   check(p3o.some((o) => o.title.startsWith("第 2 章") && o.page === 1 && o.depth === 0), "拆出的文件带上落在这些页上的书签")
-  const e = toolbox.split(b.fid, { mode: "every", n: 250 })
+  const e = await toolbox.split(b.fid, { mode: "every", n: 250 })
   check(e.map((p) => p.pages).join(",") === "250,250,100" && e[2].label === "第501-600页", `每 250 页：${e.map((p) => p.label).join("、")}`)
-  const bm = toolbox.split(b.fid, { mode: "bookmarks" })
+  const bm = await toolbox.split(b.fid, { mode: "bookmarks" })
   check(bm.length === 6 && bm[0].label.startsWith("第 1 章") && bm.every((p) => p.pages === 100), `按书签：${bm.length} 份，每份 100 页（${Date.now() - t} ms）`)
   let err = ""
   try {
-    toolbox.split(a.fid, { mode: "bookmarks" })
+    await toolbox.split(a.fid, { mode: "bookmarks" })
   } catch (x) {
     err = (x as Error).message
   }
@@ -489,7 +490,7 @@ console.log("== 压缩、加密 / 解密")
   }
   const scan = open(fs.readFileSync(S + "04-扫描件.pdf"))!
   let t = Date.now()
-  const c = toolbox.compress(scan.fid, { dpi: 150, quality: 75 })
+  const c = await toolbox.compress(scan.fid, { dpi: 150, quality: 75 })
   const cd = new mupdf.PDFDocument(c.bytes)
   check(c.after < c.before * 0.7 && cd.countPages() === scan.pages && c.images > 0, `扫描件 150 DPI：${(c.before / 1024).toFixed(0)} KB → ${(c.after / 1024).toFixed(0)} KB，重新编码 ${c.images} 张图（${Date.now() - t} ms）`)
   // 压缩后看起来差不多：渲染成小图比较
@@ -500,14 +501,14 @@ console.log("== 压缩、加密 / 解密")
   for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i])
   check(a.length === b.length && diff / a.length < 6, `压缩后页面看起来基本一样（平均差 ${(diff / a.length).toFixed(1)}）`)
   fs.writeFileSync(OUT + "compressed-scan.pdf", c.bytes)
-  const c2 = toolbox.compress(scan.fid, { dpi: 72, quality: 50 })
+  const c2 = await toolbox.compress(scan.fid, { dpi: 72, quality: 50 })
   check(c2.after < c.after, `72 DPI 更小：${(c2.after / 1024).toFixed(0)} KB`)
   const big = open(fs.readFileSync(S + "07-大文件-600页.pdf"))!
   t = Date.now()
-  const c3 = toolbox.compress(big.fid, { dpi: 0, quality: 75 })
+  const c3 = await toolbox.compress(big.fid, { dpi: 0, quality: 75 })
   check(new mupdf.PDFDocument(c3.bytes).countPages() === 600 && c3.after <= c3.before, `不处理图片（只清理结构）：600 页 ${(c3.before / 1024).toFixed(0)} KB → ${(c3.after / 1024).toFixed(0)} KB（${Date.now() - t} ms）`)
   const enc = open(fs.readFileSync(S + "06-加密-密码1234.pdf"), "1234")!
-  const c4 = new mupdf.PDFDocument(toolbox.compress(enc.fid, { dpi: 150, quality: 75 }).bytes)
+  const c4 = new mupdf.PDFDocument((await toolbox.compress(enc.fid, { dpi: 150, quality: 75 })).bytes)
   check(c4.needsPassword() && c4.authenticatePassword("1234") > 0 && enc.openPassword, "压缩加密文件后保留原来的密码")
 
   // 加密：打开密码 + 权限密码，只允许打印
@@ -1183,16 +1184,16 @@ console.log("== 表单：重置、导入导出、固化")
   // 工具箱：合成一个 TXT（UTF-8 BOM、Windows 换行、页码标记），或每页一个；扫描页没有文字
   const tfid = toolbox.openFile(new Uint8Array(fs.readFileSync(path.join(S, "08-横向纵向混排.pdf")))).fid
   const tn = toolbox.openFile(new Uint8Array(fs.readFileSync(path.join(S, "08-横向纵向混排.pdf")))).pages
-  const one = toolbox.toText(tfid, [0, 1], false, false, true)
+  const one = await toolbox.toText(tfid, [0, 1], false, false, true)
   const bytes = one.parts[0].bytes
   const str = new TextDecoder().decode(bytes.subarray(3))
   check(bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf && str.includes("\r\n") && !/[^\r]\n/.test(str), "TXT：UTF-8 带 BOM，Windows 换行")
   check(one.parts.length === 1 && str.startsWith("—— 第 1 页 ——\r\n") && str.includes("—— 第 2 页 ——"), `合成一个 TXT，每页前有页码（共 ${tn} 页，导出 2 页）`)
-  const per = toolbox.toText(tfid, [0, 1], false, true, true)
+  const per = await toolbox.toText(tfid, [0, 1], false, true, true)
   check(per.parts.length === 2 && per.parts[1].label === "第2页" && !new TextDecoder().decode(per.parts[1].bytes).includes("——"), "每页一个 TXT，不加页码标记")
   toolbox.closeFile(tfid)
   const sfid = toolbox.openFile(new Uint8Array(fs.readFileSync(path.join(S, "04-扫描件.pdf")))).fid
-  check(toolbox.toText(sfid, [0], false, false, false).empty === 1, "扫描件（没识别过）：报告 1 页没有文字")
+  check((await toolbox.toText(sfid, [0], false, false, false)).empty === 1, "扫描件（没识别过）：报告 1 页没有文字")
   toolbox.closeFile(sfid)
   // 图片：A4 在 150 DPI 下 1240×1754，PNG 带分辨率；JPG 更小
   const notice = new mupdf.PDFDocument(fs.readFileSync(path.join(S, "01-通知-混合字体.pdf")))
@@ -1250,7 +1251,7 @@ console.log("== 表单：重置、导入导出、固化")
     { bytes: small, name: "小图.png" },
     { bytes: big, name: "大图.png" },
   ]
-  const pdfA4 = new mupdf.PDFDocument(imagesToPdf(files, DEFAULT_IMAGE_PAGE))
+  const pdfA4 = new mupdf.PDFDocument(await imagesToPdf(files, DEFAULT_IMAGE_PAGE))
   const sizes = [0, 1, 2].map((i) => pdfA4.loadPage(i).getBounds().map((v) => Math.round(v)))
   check(pdfA4.countPages() === 3 && sizes[0][3] === 842 && sizes[1][2] === 842 && sizes[2][2] === 842, "A4、方向跟着图片：竖、横、横 " + JSON.stringify(sizes))
   // 照片：摆正后竖着，左上角的黑块转到右上角
@@ -1267,35 +1268,35 @@ console.log("== 表单：重置、导入导出、固化")
     check(n > 0 && sx / n > w / 2 && sy / n < h / 2, `手机照片按 EXIF 方向摆正（黑块在右上：${Math.round(sx / n)}, ${Math.round(sy / n)} / ${w}×${h}）`)
   }
   // 小图不放大：页面中间 90×67.5 磅
-  const smallImg = (() => {
+  const smallImg = await (async () => {
     let r: number[] = []
-    new mupdf.PDFDocument(imagesToPdf([files[1]], DEFAULT_IMAGE_PAGE)).loadPage(0).run(
+    new mupdf.PDFDocument(await imagesToPdf([files[1]], DEFAULT_IMAGE_PAGE)).loadPage(0).run(
       new mupdf.Device({ fillImage: (_i, ctm) => (r = ctm) }),
       mupdf.Matrix.identity,
     )
     return r
   })()
   check(Math.abs(smallImg[0] - 90) < 0.5 && Math.abs(smallImg[4] - (841.89 - 90) / 2) < 0.5, `小图片不放大，居中（宽 ${smallImg[0]?.toFixed(1)} 磅）`)
-  const enlarged = new mupdf.PDFDocument(imagesToPdf([files[1]], { ...DEFAULT_IMAGE_PAGE, margin: 10, enlarge: true }))
+  const enlarged = new mupdf.PDFDocument(await imagesToPdf([files[1]], { ...DEFAULT_IMAGE_PAGE, margin: 10, enlarge: true }))
   let ew = 0
   enlarged.loadPage(0).run(new mupdf.Device({ fillImage: (_i, ctm) => (ew = ctm[0]) }), mupdf.Matrix.identity)
   // 横向 A4 去掉 10 毫米边距后高 538.6 磅，4:3 的图宽 718.1 磅
   check(Math.abs(ew - ((595.28 - 2 * 28.35) * 4) / 3) < 1, `放大到铺满（10 毫米边距）：宽 ${ew.toFixed(1)} 磅`)
-  const asImage = new mupdf.PDFDocument(imagesToPdf([files[0], files[2]], { ...DEFAULT_IMAGE_PAGE, size: "image" }))
+  const asImage = new mupdf.PDFDocument(await imagesToPdf([files[0], files[2]], { ...DEFAULT_IMAGE_PAGE, size: "image" }))
   const b0 = asImage.loadPage(0).getBounds()
   const b1 = asImage.loadPage(1).getBounds()
   check(Math.round(b0[2]) === 300 && Math.round(b0[3]) === 400 && Math.round(b1[2]) === 2250 && Math.round(b1[3]) === 1500, `和图片一样大（按图片的 DPI）：${Math.round(b0[2])}×${Math.round(b0[3])}、${Math.round(b1[2])}×${Math.round(b1[3])}`)
-  const land = new mupdf.PDFDocument(imagesToPdf([files[0]], { ...DEFAULT_IMAGE_PAGE, size: "letter", orient: "landscape" }))
+  const land = new mupdf.PDFDocument(await imagesToPdf([files[0]], { ...DEFAULT_IMAGE_PAGE, size: "letter", orient: "landscape" }))
   check(Math.round(land.loadPage(0).getBounds()[2]) === 792, "指定横向 Letter")
   {
     // JPG 原样放进去，不重新压缩
-    const one = Buffer.from(imagesToPdf([files[0]], DEFAULT_IMAGE_PAGE))
+    const one = Buffer.from(await imagesToPdf([files[0]], DEFAULT_IMAGE_PAGE))
     const tail = Buffer.from(photo.subarray(photo.length - 600))
     check(one.includes(tail) && one.includes("/DCTDecode"), `JPG 原样放进 PDF，不重新压缩（${photo.length} → PDF ${one.length} 字节）`)
   }
   let bad = ""
   try {
-    imagesToPdf([{ bytes: new Uint8Array([1, 2, 3, 4]), name: "坏.png" }], DEFAULT_IMAGE_PAGE)
+    await imagesToPdf([{ bytes: new Uint8Array([1, 2, 3, 4]), name: "坏.png" }], DEFAULT_IMAGE_PAGE)
   } catch (e) {
     bad = (e as Error).message
   }
@@ -1682,6 +1683,47 @@ console.log("== 数字签名：增量保存保留签名")
   check(plain.signatureCount() === 0 && plain.rewriteReason() === "", "只有红章图片、没有签名值的不算数字签名")
 }
 
+console.log("== 损坏的文件")
+{
+  const D = path.join(S, "../manual/08-损坏文件")
+  const bytes = (n: string) => new Uint8Array(fs.readFileSync(path.join(D, fs.readdirSync(D).find((f) => f.startsWith(n))!)))
+  const failOpen = (n: string) => {
+    const b = bytes(n)
+    try {
+      new EditorDoc(b.slice(), fonts).ready()
+      return "（打开了）"
+    } catch (e) {
+      return openError((e as Error).message, b.subarray(0, 1024), b.length)
+    }
+  }
+  for (const [n, want] of [["01", "0 字节"], ["02", "图片"], ["03", "网页"], ["04", "损坏"], ["08", "证书加密"]]) check(failOpen(n).includes(want), `${n}：${failOpen(n)}`)
+  const open = (n: string) => {
+    const d = new EditorDoc(bytes(n), fonts)
+    return { d, note: d.ready() }
+  }
+  const m = open("06")
+  check(m.d.pageCount === 3 && m.note.includes("找回了 3 页") && pageText(m.d, 2).replace(/\s/g, "").includes("PageThree"), "页面清单丢失：" + m.note)
+  const again = new mupdf.PDFDocument(m.d.save())
+  check(again.countPages() === 3 && !again.wasRepaired(), "修复后保存，得到完好的文件")
+  const t = open("10")
+  const para = t.d.paragraphs(0).paragraphs[0]
+  await t.d.editParagraph(0, para.id, "Save me 改过")
+  check(pageText(new mupdf.PDFDocument(t.d.save()), 0).includes("改过") && t.d.dropped, "有读不出来的对象：改了能存下来")
+  const loop = open("09")
+  let err = ""
+  try {
+    loop.d.redact([{ page: 0, rects: [[10, 10, 60, 60]] }])
+  } catch (e) {
+    err = (e as Error).message
+  }
+  check(err.includes("死循环") && !loop.d.canUndo(), "图形死循环：" + err)
+  loop.d.render(0, 1)
+  check(new mupdf.PDFDocument(loop.d.save()).countPages() === 1, "图形死循环的文件：能看、能另存，不卡死")
+  const f = toolbox.openFile(bytes("10"))
+  check((await toolbox.compress(f.fid, { dpi: 150, quality: 80 })).bytes.length > 0, "工具箱也能处理有损坏的文件")
+  toolbox.closeFile(f.fid)
+}
+
 console.log("== 链接：读取、改文字时跟着走")
 {
   const file = path.join(S, "../manual/08-链接.pdf")
@@ -1776,7 +1818,7 @@ console.log("== 链接：读取、改文字时跟着走")
   hl.update()
   const files = [bytes(file), bytes(formFile), bytes(formFile), bytes(sealFile), note.save()]
   const fids = files.map((b) => toolbox.openFile(b).fid)
-  const merged = new EditorDoc(toolbox.merge(fids.map((fid, i) => ({ fid, name: `${i}.pdf` })), true).bytes, fonts)
+  const merged = new EditorDoc((await toolbox.merge(fids.map((fid, i) => ({ fid, name: `${i}.pdf` })), true)).bytes, fonts)
   merged.ready()
   check(merged.links(0).filter((l) => l.page >= 0).map((l) => l.page).sort().join() === "1,2,3,4", "合并：目录链接仍指向各章")
   const f1 = merged.fields(5)
@@ -1797,7 +1839,7 @@ console.log("== 链接：读取、改文字时跟着走")
   fids.forEach((f) => toolbox.closeFile(f))
   // 拆分：指向别的部分的链接去掉，网址保留
   const one = toolbox.openFile(bytes(file)).fid
-  const parts = toolbox.split(one, { mode: "ranges", groups: [[0, 2], [1]] }).map((x) => new EditorDoc(x.bytes, fonts))
+  const parts = (await toolbox.split(one, { mode: "ranges", groups: [[0, 2], [1]] })).map((x) => new EditorDoc(x.bytes, fonts))
   parts.forEach((x) => x.ready())
   check(parts[0].links(0).filter((l) => l.page >= 0).map((l) => l.page).join() === "1" && parts[0].links(0).some((l) => l.uri.includes("gov.cn")), "拆分：指向没拆出来的页的链接去掉，其余保留")
   toolbox.closeFile(one)

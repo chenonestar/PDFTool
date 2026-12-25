@@ -24,7 +24,7 @@
     inWails,
     type OcrStatus,
   } from "./backend"
-  import type { Engine } from "./engine"
+  import { EngineGone, type Engine } from "./engine"
   import { parseRange } from "./print"
   import { hfForm, hfPages, hfSpec, rememberForms, wmForm, wmImage, wmSpec } from "./stamp.svelte"
   import StampForm from "./StampForm.svelte"
@@ -133,13 +133,15 @@
       if (!officeTool) selectTool("office")
       for (const p of offs) addOffice(p)
     }
+    const bad: string[] = []
     for (const p of paths.filter((x) => /\.pdf$/i.test(x))) {
       try {
         await addBytes(await readFile(p), fileName(p), p)
       } catch (e) {
-        error = (e as Error).message
+        bad.push(`「${fileName(p)}」：${(e as Error).message}`)
       }
     }
+    if (bad.length) error = "没有加入" + bad.join("；")
   }
 
   /** 加入文件（按内容；浏览器拖入拿不到路径时用） */
@@ -309,6 +311,54 @@
       mergeDirTouched = true
     }
   }
+  // ---------- 逐个处理、停止 ----------
+
+  let stopAsk = $state(false)
+  function begin() {
+    busy = true
+    stopAsk = false
+    engine.tbStop(false)
+  }
+  /** 「停止」：做完手上这一步（一页、一张图）就停，已经生成的文件保留 */
+  function stopRun() {
+    stopAsk = true
+    engine.tbStop(true)
+  }
+
+  /** 逐个处理列表里的文件：一个出错不影响后面的（最后一起报告），点「停止」后不再继续 */
+  async function eachFile<T extends { name: string }>(list: T[], fn: (x: T, k: number) => Promise<void>) {
+    const failed: string[] = []
+    for (const [k, x] of list.entries()) {
+      if (stopAsk) return
+      try {
+        await fn(x, k)
+      } catch (e) {
+        if (stopAsk) return
+        if (e instanceof EngineGone) throw new Error(`处理「${x.name}」时引擎出错，已停止`) // 见 crashed()
+        failed.push(list.length > 1 ? `「${x.name}」：${(e as Error).message}` : (e as Error).message)
+      }
+    }
+    if (failed.length) error = failed.length > 1 ? `${failed.length} 个文件没有处理：${failed.join("；")}` : failed[0]
+  }
+  const stopNote = () => (stopAsk ? "已停止。" : "")
+
+  /** 工具箱的引擎崩溃了：列表里的文件都要重新读入，有密码的去掉（要重新输入） */
+  export async function crashed() {
+    const old = rows
+    rows = []
+    const lost: string[] = []
+    for (const r of old) {
+      try {
+        if (!r.path || r.openPassword) throw new Error()
+        const info = await engine.tbOpen(await readFile(r.path))
+        rows.push({ ...r, fid: info.fid, owner: info.owner })
+      } catch {
+        lost.push(r.name)
+      }
+    }
+    if (lost.length) error += `${error ? "；" : ""}「${lost.join("」「")}」已从列表移除，需要的话请重新添加`
+  }
+
   async function chooseSplitDir() {
     const d = await pickFolder("拆分结果保存到")
     if (d) splitDir = d
@@ -322,7 +372,7 @@
     if (!/\.pdf$/i.test(name)) name += ".pdf"
     name = name.replace(/[\\/:*?"<>|]/g, "_")
     if (!mergeDir) return (error = "请选择保存位置")
-    busy = true
+    begin()
     progress = `正在合并 ${rows.length} 个文件…`
     try {
       const t0 = performance.now()
@@ -345,15 +395,15 @@
   async function runSplit() {
     error = ""
     results = []
-    const todo = rows.map((r) => ({ r, plan: planFor(r) }))
+    const todo = rows.map((r) => ({ name: r.name, r, plan: planFor(r) }))
     const bad = todo.find((x) => typeof x.plan === "string")
     if (bad) return (error = `「${bad.r.name}」：${bad.plan}`)
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
-    busy = true
+    begin()
     const t0 = performance.now()
     try {
-      for (const [k, { r, plan }] of todo.entries()) {
+      await eachFile(todo, async ({ r, plan }, k) => {
         progress = rows.length > 1 ? `正在拆分第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在拆分「${r.name}」…`
         const { parts } = await engine.tbSplit(r.fid, plan as Plan)
         const dir = splitDir || dirName(r.path)
@@ -361,8 +411,8 @@
           const path = await writeNewFile(joinPath(dir, `${stem(r.name)}_${safe(p.label)}.pdf`), p.bytes)
           results.push({ path, pages: p.pages })
         }
-      }
-      progress = `拆分完成：生成 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+      })
+      progress = `${stopNote()}拆分完成：生成 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
     } catch (e) {
       error = (e as Error).message
       progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
@@ -403,16 +453,16 @@
     error = ""
     results = []
     const kind = tool as "watermark" | "hf"
-    const todo = rows.map((r) => ({ r, pages: stampPages(r) }))
+    const todo = rows.map((r) => ({ name: r.name, r, pages: stampPages(r) }))
     const bad = todo.find((x) => typeof x.pages === "string")
     if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
-    busy = true
+    begin()
     const t0 = performance.now()
     let encrypted = 0
     try {
-      for (const [k, { r, pages }] of todo.entries()) {
+      await eachFile(todo, async ({ r, pages }, k) => {
         progress = rows.length > 1 ? `正在处理第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在处理「${r.name}」…`
         const list = pages as number[]
         const spec = kind === "hf" ? hfSpec(r.name, list.length) : wmSpec()
@@ -420,10 +470,10 @@
         if (out.encrypted) encrypted++
         const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_${kind === "hf" ? "页码" : "水印"}.pdf`), out.bytes)
         results.push({ path, pages: r.pages })
-      }
+      })
       rememberForms()
       progress =
-        `完成：生成 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` + (encrypted ? `（${encrypted} 个原文件有密码，生成的文件没有密码）` : "")
+        `${stopNote()}完成：生成 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` + (encrypted ? `（${encrypted} 个原文件有密码，生成的文件没有密码）` : "")
     } catch (e) {
       error = (e as Error).message
       progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
@@ -448,27 +498,29 @@
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
     const lv = LEVELS.find((l) => l.id === level)!
-    busy = true
+    begin()
     const t0 = performance.now()
     let before = 0
     let after = 0
     let skipped = 0
     try {
-      for (const [k, r] of rows.entries()) {
+      await eachFile(rows, async (r, k) => {
         progress = rows.length > 1 ? `正在压缩第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在压缩「${r.name}」…`
         const out = await engine.tbCompress(r.fid, { dpi: lv.dpi, quality: lv.quality })
         if (out.after >= out.before * 0.98) {
           skipped++
-          continue // 没变小就不生成
+          return // 没变小就不生成
         }
         before += out.before
         after += out.after
         const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_压缩.pdf`), out.bytes)
         results.push({ path, pages: r.pages, note: `${fmtSize(out.before)} → ${fmtSize(out.after)}，减少 ${Math.round((1 - out.after / out.before) * 100)}%` })
-      }
+      })
       const t = ((performance.now() - t0) / 1000).toFixed(1)
-      progress = results.length
-        ? `完成：${results.length} 个文件共 ${fmtSize(before)} → ${fmtSize(after)}，减少 ${Math.round((1 - after / before) * 100)}%，用时 ${t} 秒` +
+      progress = !results.length && (stopAsk || error)
+        ? `${stopNote()}没有生成文件`
+        : results.length
+        ? `${stopNote()}完成：${results.length} 个文件共 ${fmtSize(before)} → ${fmtSize(after)}，减少 ${Math.round((1 - after / before) * 100)}%，用时 ${t} 秒` +
           (skipped ? `；${skipped} 个文件压缩不了（已经很小），没有生成` : "")
         : `这些文件已经很小，压缩后没有变小，没有生成新文件`
     } catch (e) {
@@ -528,19 +580,19 @@
     }
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
-    busy = true
+    begin()
     let notEncrypted = 0
     let cancelled = 0
     try {
-      for (const [k, r] of rows.entries()) {
+      await eachFile(rows, async (r, k) => {
         progress = rows.length > 1 ? `正在处理第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在处理「${r.name}」…`
         if (encMode === "unprotect" && !r.encrypted) {
           notEncrypted++
-          continue
+          return
         }
         if (!(await ensureOwner(r))) {
           cancelled++
-          continue
+          return
         }
         const out =
           encMode === "protect"
@@ -556,9 +608,9 @@
             : await engine.tbUnprotect(r.fid)
         const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_${encMode === "protect" ? "加密" : "解密"}.pdf`), out.bytes)
         results.push({ path, pages: r.pages, note: encMode === "protect" ? (userPw ? "需要打开密码" : "打开不要密码，有权限限制") : "没有密码和限制" })
-      }
+      })
       const extra = [notEncrypted ? `${notEncrypted} 个文件本来就没有加密` : "", cancelled ? `${cancelled} 个文件没输入权限密码，跳过` : ""].filter(Boolean).join("；")
-      progress = `完成：生成 ${results.length} 个文件` + (extra ? `（${extra}）` : "")
+      progress = `${stopNote()}完成：生成 ${results.length} 个文件` + (extra ? `（${extra}）` : "")
     } catch (e) {
       error = (e as Error).message
       progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
@@ -570,8 +622,7 @@
   // ---------- 文字识别（OCR） ----------
   let ocrDpi = $state(200)
   let ocrSkip = $state(true)
-  let ocrStop = $state(false)
-  let ocrSt = $state<OcrStatus | null>(null)
+    let ocrSt = $state<OcrStatus | null>(null)
   $effect(() => {
     if (tool === "ocr" && !ocrSt)
       ocrStatus()
@@ -584,52 +635,47 @@
     results = []
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
-    busy = true
-    ocrStop = false
+    begin()
     const t0 = performance.now()
     let skipped = 0
     let pages = 0
-    let stopped = false
     try {
       progress = "正在加载文字识别模型…"
       const st = await ocrStatus(true)
       if (st.error) throw new Error(st.error)
-      for (const [k, r] of rows.entries()) {
-        if (ocrStop) break
+      await eachFile(rows, async (r, k) => {
         const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
         progress = head + "检查页面…"
         const states = await engine.tbOcrStates(r.fid)
         const todo = states.flatMap((s, i) => (!ocrSkip || s === "none" ? [i] : []))
         if (!todo.length) {
           skipped++
-          continue
+          return
         }
         for (const [j, p] of todo.entries()) {
-          if (ocrStop) break
+          if (stopAsk) break
           progress = head + `正在识别第 ${j + 1} / ${todo.length} 页…`
           await engine.tbOcrPage(r.fid, p, ocrDpi)
         }
-        if (ocrStop) {
+        if (stopAsk) {
           // 停在文件中间：这个文件不生成
           await engine.tbOcrAbort(r.fid)
-          stopped = true
-          break
+          return
         }
         progress = head + "正在写入…"
         const out = await engine.tbOcrFinish(r.fid)
         const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}_OCR.pdf`), out.bytes)
         pages += out.pages
         results.push({ path, pages: r.pages, note: `识别了 ${out.pages} 页，${out.chars} 个字` })
-      }
+      })
       const t = ((performance.now() - t0) / 1000).toFixed(1)
-      const extra = [skipped ? `${skipped} 个文件已经有文字，没有生成` : "", stopped || ocrStop ? "已停止，正在识别的文件没有生成" : ""].filter(Boolean).join("；")
+      const extra = [skipped ? `${skipped} 个文件已经有文字，没有生成` : "", stopAsk ? "已停止，正在识别的文件没有生成" : ""].filter(Boolean).join("；")
       progress = (results.length ? `完成：生成 ${results.length} 个文件，识别 ${pages} 页，用时 ${t} 秒` : "没有生成文件") + (extra ? `（${extra}）` : "")
     } catch (e) {
       error = (e as Error).message
       progress = results.length ? `已生成 ${results.length} 个文件后出错` : ""
     } finally {
       busy = false
-      ocrStop = false
     }
   }
 
@@ -763,12 +809,15 @@
     if (!/\.pdf$/i.test(name)) name += ".pdf"
     name = name.replace(/[\\/:*?"<>|]/g, "_")
     if (!imgDir) return (error = "请选择保存位置")
-    busy = true
+    begin()
     const t0 = performance.now()
     try {
       progress = `正在读取 ${images.length} 张图片…`
       const files: ArrayBuffer[] = []
-      for (const r of images) files.push(await imageBytes(r))
+      for (const r of images) {
+        if (stopAsk) throw new Error("已停止")
+        files.push(await imageBytes(r))
+      }
       progress = "正在生成 PDF…"
       const out = await engine.imagesToPdf(
         files,
@@ -848,12 +897,13 @@
       todo = offices
       results = []
     }
-    busy = true
+    begin()
     const t0 = performance.now()
     let ok = 0
     let bad = 0
     try {
       for (const [k, r] of todo.entries()) {
+        if (stopAsk) break
         r.status = "busy"
         r.msg = ""
         progress = `正在转换第 ${k + 1} / ${todo.length} 个「${r.name}」…` + (k === 0 ? "（要先启动 Office，稍等）" : "")
@@ -877,7 +927,7 @@
           bad++
         }
       }
-      progress = `完成：生成 ${ok} 个 PDF` + (bad ? `，${bad} 个失败（原因见列表）` : "") + `，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+      progress = `${stopNote()}完成：生成 ${ok} 个 PDF` + (bad ? `，${bad} 个失败（原因见列表）` : "") + `，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
     } finally {
       busy = false
     }
@@ -911,23 +961,25 @@
   async function runToImage() {
     error = ""
     results = []
-    const todo = rows.map((r) => ({ r, pages: convPages(r) }))
+    const todo = rows.map((r) => ({ name: r.name, r, pages: convPages(r) }))
     const bad = todo.find((x) => typeof x.pages === "string")
     if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
-    busy = true
+    begin()
     const t0 = performance.now()
     let count = 0
     try {
-      for (const [k, { r, pages }] of todo.entries()) {
+      await eachFile(todo, async ({ r, pages }, k) => {
         const list = pages as number[]
         const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
         const dir = await outDir(r, "图片", ownFolder)
         const digits = String(r.pages).length
         let first = ""
         let size = ""
+        let done = 0
         for (const [j, p] of list.entries()) {
+          if (stopAsk) break
           progress = head + `第 ${j + 1} / ${list.length} 页…`
           const img = await engine.tbImage(r.fid, p, imgDpi, imgFormat, jpgQuality)
           const n = `第${String(p + 1).padStart(digits, "0")}页.${imgFormat}`
@@ -937,14 +989,16 @@
             size = `${img.width}×${img.height}`
           }
           count++
+          done++
         }
+        if (!first) return
         results.push(
           ownFolder
-            ? { path: dir, pages: list.length, note: `${list.length} 张 ${imgFormat.toUpperCase()} 图片（第一张 ${size} 像素）`, kind: "dir", first, firstLabel: list.length > 1 ? "打开第一张" : "打开图片" }
-            : { path: first, pages: list.length, note: `${list.length} 张 ${imgFormat.toUpperCase()} 图片，和原文件放在一起`, kind: "file" },
+            ? { path: dir, pages: done, note: `${done} 张 ${imgFormat.toUpperCase()} 图片（第一张 ${size} 像素）`, kind: "dir", first, firstLabel: done > 1 ? "打开第一张" : "打开图片" }
+            : { path: first, pages: done, note: `${done} 张 ${imgFormat.toUpperCase()} 图片，和原文件放在一起`, kind: "file" },
         )
-      }
-      progress = `完成：生成 ${count} 张图片，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
+      })
+      progress = `${stopNote()}完成：生成 ${count} 张图片，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒`
     } catch (e) {
       error = (e as Error).message
       progress = count ? `已生成 ${count} 张图片后出错` : ""
@@ -956,16 +1010,16 @@
   async function runToText() {
     error = ""
     results = []
-    const todo = rows.map((r) => ({ r, pages: convPages(r) }))
+    const todo = rows.map((r) => ({ name: r.name, r, pages: convPages(r) }))
     const bad = todo.find((x) => typeof x.pages === "string")
     if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
-    busy = true
+    begin()
     const t0 = performance.now()
     let empty = 0
     try {
-      for (const [k, { r, pages }] of todo.entries()) {
+      await eachFile(todo, async ({ r, pages }, k) => {
         progress = rows.length > 1 ? `正在导出第 ${k + 1} / ${rows.length} 个文件「${r.name}」…` : `正在导出「${r.name}」…`
         const list = pages as number[]
         const out = await engine.tbText(r.fid, list, keepLines, txtPerPage, txtMarks)
@@ -983,9 +1037,9 @@
           const path = await writeNewFile(joinPath(splitDir || dirName(r.path), `${stem(r.name)}.txt`), out.parts[0].bytes)
           results.push({ path, pages: list.length, note, kind: "file" })
         }
-      }
+      })
       progress =
-        `完成：导出 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` +
+        `${stopNote()}完成：导出 ${results.length} 个文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` +
         (empty ? `（有 ${empty} 页没有文字，可能是扫描件，可以先用「文字识别（OCR）」）` : "")
     } catch (e) {
       error = (e as Error).message
@@ -1003,17 +1057,17 @@
   async function runToWord() {
     error = ""
     results = []
-    const todo = rows.map((r) => ({ r, pages: convPages(r) }))
+    const todo = rows.map((r) => ({ name: r.name, r, pages: convPages(r) }))
     const bad = todo.find((x) => typeof x.pages === "string")
     if (bad) return (error = `「${bad.r.name}」：${bad.pages}`)
     const noPath = rows.find((r) => !r.path)
     if (!splitDir && noPath) return (error = `「${noPath.name}」不知道原来在哪个文件夹，请选择保存位置`)
     const useWord = wordEngine === "msword" && !!msWord
-    busy = true
+    begin()
     const t0 = performance.now()
     let scanned = 0
     try {
-      for (const [k, { r, pages }] of todo.entries()) {
+      await eachFile(todo, async ({ r, pages }, k) => {
         const list = pages as number[]
         const head = rows.length > 1 ? `第 ${k + 1} / ${rows.length} 个文件「${r.name}」：` : `「${r.name}」：`
         const dst = joinPath(splitDir || dirName(r.path), `${stem(r.name)}.docx`)
@@ -1021,11 +1075,12 @@
           progress = head + `正在用 Microsoft Word 转换（${list.length} 页，可能要等一会儿；Word 弹出提示时请点「确定」）…`
           const path = await wordConvert(await engine.tbExtract(r.fid, list), dst)
           results.push({ path, pages: list.length, note: "用 Microsoft Word 转换", kind: "file" })
-          continue
+          return
         }
         const job = await engine.tbWordBegin(r.fid, stem(r.name))
         try {
           for (const [j, p] of list.entries()) {
+            if (stopAsk) throw new Error("已停止")
             progress = head + `第 ${j + 1} / ${list.length} 页…`
             await engine.tbWordPage(job, p)
           }
@@ -1042,9 +1097,9 @@
         if (out.images) parts.push(`${out.images} 张图片`)
         if (out.scanned) parts.push(`${out.scanned} 页是扫描件（整页是图片）`)
         results.push({ path, pages: list.length, note: parts.join("、"), kind: "file" })
-      }
+      })
       progress =
-        `完成：生成 ${results.length} 个 Word 文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` +
+        `${stopNote()}完成：生成 ${results.length} 个 Word 文件，用时 ${((performance.now() - t0) / 1000).toFixed(1)} 秒` +
         (scanned ? `（有 ${scanned} 页是扫描件，文字不能编辑；先做「文字识别（OCR）」再转，就能得到文字）` : "")
     } catch (e) {
       error = (e as Error).message
@@ -1575,7 +1630,7 @@
         <button class="primary" onclick={() => RUNNERS[tool]()} disabled={!canRun} data-testid="tb-run">
           {tool === "encrypt" && encMode === "unprotect" ? "移除密码" : RUN[tool]}
         </button>
-        {#if tool === "ocr" && busy}<button onclick={() => (ocrStop = true)} disabled={ocrStop} data-testid="tb-ocr-stop">{ocrStop ? "正在停止…" : "停止"}</button>{/if}
+        {#if busy}<button onclick={stopRun} disabled={stopAsk} title="已经生成的文件保留" data-testid="tb-stop">{stopAsk ? "正在停止…" : "停止"}</button>{/if}
         {#if tool === "merge" && rows.length === 1}<span class="muted">再加一个文件才能合并</span>{/if}
         {#if progress}<span class="progress" data-testid="tb-progress">{progress}</span>{/if}
         {#if error}<span class="err" data-testid="tb-error">⚠ {error}</span>{/if}

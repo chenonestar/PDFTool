@@ -165,6 +165,9 @@ func (c *Converter) PDFToWord(src, dst string) error {
 	return errors.New("没有找到 Microsoft Word（需要 Word 2013 或更新的版本）")
 }
 
+// TempDir 临时文件放在哪里（data/tmp）；为空时用系统的临时文件夹
+var TempDir string
+
 // LogDir 记录转换期间 Office 弹出的窗口（data/office.log），方便排查提示框没被提到前面的情况；为空时不记
 var LogDir string
 

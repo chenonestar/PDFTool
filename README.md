@@ -14,6 +14,8 @@
 | `frontend/src/engine/` | PDF 引擎（Worker）：段落识别、断行、字体匹配、段落编辑、页面操作、保存；`toolbox.ts` 是工具箱的批量处理（合并、拆分、压缩、加密 / 解密）；`stamp.ts` 是水印、页码 / 页眉页脚；`compress.ts` 是图片降采样和重新编码；`annots.ts` 是批注，`textbox.ts` 是文本框批注的排版和外观，`placed.ts` 是图片、签名、图章批注，`forms.ts` 是表单（填写、创建、重置、导入导出、固化，中文外观） |
 | `frontend/src/lib/`、`App.svelte` | 界面 |
 | `testdata/gen_samples.py` | 生成测试样本（输出到 `testdata/samples/`，不入库） |
+| `testdata/gen_bad.py` | 生成损坏文件样本（`testdata/manual/08-损坏文件/`，入库） |
+| `scripts/portable-check.ps1` | 便携性检查：在 Windows 上对比运行前后的 AppData 和注册表（构建时自动运行） |
 
 ## 构建 Windows 版
 

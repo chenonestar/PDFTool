@@ -1,6 +1,7 @@
 // 压缩：图片降采样并重新编码为 JPEG、字体子集化、清理冗余对象、使用对象流。
 // MuPDF.js 没有现成的图片重采样接口，这里自己把图片画到小一号的像素图上再编码。
 import * as mupdf from "mupdf"
+import { breathe } from "./pause.ts"
 
 export interface CompressOptions {
   dpi: number // 图片最高分辨率（按最大的页面算）；0 = 不处理图片
@@ -13,7 +14,7 @@ export interface CompressReport {
 }
 
 /** 压缩文档里的图片（直接修改 doc） */
-export function compressImages(doc: mupdf.PDFDocument, opts: CompressOptions): CompressReport {
+export async function compressImages(doc: mupdf.PDFDocument, opts: CompressOptions): Promise<CompressReport> {
   const report: CompressReport = { images: 0, skipped: 0 }
   if (!opts.dpi) return report
   // 图片最多需要的像素：按最大的页面的长边、目标分辨率算（整页扫描图正好是这个分辨率）
@@ -44,6 +45,7 @@ export function compressImages(doc: mupdf.PDFDocument, opts: CompressOptions): C
   }
 
   for (const ref of images) {
+    await breathe()
     const o = ref // get / put / delete 在间接引用上直接作用于对象
     const name = (k: string) => {
       const v = o.get(k)

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte"
-  import type { Engine } from "./engine"
+  import { EngineGone, type Engine } from "./engine"
   import AnnotLayer from "./AnnotLayer.svelte"
   import type { AnnotOps, AnnotSub } from "./annot.svelte"
   import type { LinkView } from "../engine/links.ts"
@@ -78,6 +78,8 @@
     }
   })
 
+  let broken = $state(false) // 这一页渲染失败
+
   function release() {
     if (!renderedKey || !canvas) return
     renderedKey = ""
@@ -97,10 +99,13 @@
     const dpr = window.devicePixelRatio || 1
     engine.render(docId, index, zoom * dpr).then((r) => {
       if (renderedKey !== key || !canvas) return // 渲染完时页面可能已经移除
+      broken = false
       canvas.width = r.width
       canvas.height = r.height
       canvas.getContext("2d")!.putImageData(new ImageData(r.data as Uint8ClampedArray<ArrayBuffer>, r.width, r.height), 0, 0)
       canvas.dataset.rendered = key
+    }, (e) => {
+      if (renderedKey === key && !(e instanceof EngineGone)) broken = true
     })
   })
 
@@ -112,7 +117,7 @@
       if (parasKey !== key) return
       paras = r.paragraphs
       styles = r.styles
-    })
+    }, () => {}) // 读不出文字的页不能编辑，页面上已有说明
   })
 
   const box = (b: Rect4, pad = 0) =>
@@ -213,6 +218,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="inner" bind:this={inner} style={innerStyle} class:selectable={tool === "select"} class:adding={canAdd} class:redacting={canRedact || canCrop || canOcr} onmousedown={down}>
     <canvas bind:this={canvas} style="width:{w}px;height:{h}px"></canvas>
+    {#if broken}<div class="broken" data-testid="page-broken">第 {index + 1} 页有损坏，显示不出来</div>{/if}
     {#each hits as hit, hi (hi)}
       {#each hit as r, ri (ri)}
         <div class="hit" class:active={!!activeHit && activeHit[0]?.join() === hit[0]?.join()} style={box(r, 1)}></div>
@@ -295,6 +301,14 @@
 </div>
 
 <style>
+  .broken {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: #b42318;
+    background: #fff;
+  }
   .page {
     position: relative;
   }

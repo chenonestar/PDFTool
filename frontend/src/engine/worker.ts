@@ -1,4 +1,5 @@
 // PDF 引擎 Worker：所有 mupdf 操作都在这里执行，界面线程不卡。
+import { isFatal } from "./doclife.ts"
 import { EditorDoc, type EditMode, type OutlineEntry } from "./editor.ts"
 import { FontResolver, httpFontProvider } from "./fonts.ts"
 import * as toolbox from "./toolbox.ts"
@@ -9,6 +10,8 @@ import type { TextBoxSpec } from "./textbox.ts"
 import type { PlaceKind, Placement, StampSpec } from "./placed.ts"
 import type { FieldProps, FormData, NewFieldKind } from "./forms.ts"
 import type { NewBlock, Rect4, RichChar } from "./types.ts"
+import { openError } from "./badfile.ts"
+import { setStop } from "./pause.ts"
 import { httpOcrBackend, joinOcrText } from "./ocr.ts"
 import type { PageOcrLine } from "./ocrlayer.ts"
 
@@ -45,25 +48,46 @@ const get = (id: number) => {
   return d
 }
 
+/** 只读查询：文件有损坏、某一部分读不出来时当作没有，不影响看其他内容 */
+function soft<T>(fn: () => T, empty: T): T {
+  try {
+    return fn()
+  } catch (e) {
+    if (isFatal(e)) throw e
+    console.warn("read failed", (e as Error).message)
+    return empty
+  }
+}
+
 const methods = {
-  async open(bytes: ArrayBuffer) {
-    const d = new EditorDoc(new Uint8Array(bytes), await fonts())
-    const id = nextId++
-    docs.set(id, d)
-    const needsPassword = d.needsPassword()
-    if (!needsPassword) d.ready()
-    return { id, needsPassword }
+  /** 要求工具箱正在做的任务停下（false 为清掉上次的要求） */
+  tbStop(on: boolean) {
+    setStop(on)
   },
+  async open(bytes: ArrayBuffer) {
+    const f = await fonts()
+    const head = new Uint8Array(bytes.slice(0, 1024))
+    try {
+      const d = new EditorDoc(new Uint8Array(bytes), f)
+      const needsPassword = d.needsPassword()
+      const note = needsPassword ? "" : d.ready()
+      const id = nextId++
+      docs.set(id, d)
+      return { id, needsPassword, note }
+    } catch (e) {
+      if (isFatal(e)) throw e
+      throw new Error(openError((e as Error).message, head, bytes.byteLength))
+    }
+  },
+  /** 密码不对返回 null，否则返回修复说明（没有损坏时为空串） */
   authenticate(id: number, password: string) {
     const d = get(id)
-    const ok = d.authenticate(password)
-    if (ok) d.ready()
-    return ok
+    return d.authenticate(password) ? { note: d.ready() } : null
   },
   info(id: number) {
     const d = get(id)
     const bounds: Rect4[] = []
-    for (let i = 0; i < d.pageCount; i++) bounds.push(d.pageBounds(i))
+    for (let i = 0; i < d.pageCount; i++) bounds.push(soft(() => d.pageBounds(i), [0, 0, 595, 842]))
     return { pages: d.pageCount, bounds, ...state(d) }
   },
   render(id: number, page: number, scale: number, rotate = 0) {
@@ -125,22 +149,22 @@ const methods = {
   save(id: number, mode: "full" | "incremental" = "full") {
     const d = get(id)
     const bytes = d.save(mode)
-    return { bytes, ...state(d) }
+    return { bytes, dropped: d.dropped, ...state(d) }
   },
   links(id: number, page: number) {
-    return get(id).links(page)
+    return soft(() => get(id).links(page), [])
   },
   images(id: number, page: number) {
-    return get(id).images(page)
+    return soft(() => get(id).images(page), [])
   },
   exportImage(id: number, page: number, imageId: number) {
     return { bytes: get(id).exportImage(page, imageId) }
   },
   fields(id: number, page: number) {
-    return get(id).fields(page)
+    return soft(() => get(id).fields(page), [])
   },
   formCounts(id: number) {
-    return get(id).formCounts()
+    return soft(() => get(id).formCounts(), [])
   },
   async setFieldValue(id: number, page: number, field: number, value: string) {
     const d = get(id)
@@ -191,7 +215,7 @@ const methods = {
     return { ...r, ...state(d) }
   },
   annots(id: number, page: number) {
-    return get(id).annots(page)
+    return soft(() => get(id).annots(page), [])
   },
   addMarkup(id: number, page: number, kind: MarkupKind, rects: Rect4[], style: AnnotStyle, author = "") {
     const d = get(id)
@@ -229,7 +253,7 @@ const methods = {
     return { annot, ...state(d) }
   },
   allAnnots(id: number) {
-    return get(id).allAnnots()
+    return soft(() => get(id).allAnnots(), [])
   },
   flattenAnnots(id: number, pages: number[], ids?: number[]) {
     const d = get(id)
@@ -340,7 +364,7 @@ const methods = {
     return state(d)
   },
   outline(id: number) {
-    return get(id).outline()
+    return soft(() => get(id).outline(), [])
   },
   search(id: number, page: number, needle: string) {
     return get(id).search(page, needle)
@@ -402,8 +426,8 @@ const methods = {
   tbMerge(list: { fid: number; name: string }[], fileBookmarks: boolean) {
     return toolbox.merge(list, fileBookmarks)
   },
-  tbSplit(fid: number, plan: toolbox.SplitPlan) {
-    return { parts: toolbox.split(fid, plan) }
+  async tbSplit(fid: number, plan: toolbox.SplitPlan) {
+    return { parts: await toolbox.split(fid, plan) }
   },
   tbAuthOwner(fid: number, password: string) {
     return toolbox.authOwner(fid, password)
@@ -460,8 +484,8 @@ const methods = {
     const t = imageThumb(new Uint8Array(bytes))
     return { bytes: t.png, width: t.width, height: t.height }
   },
-  imagesToPdf(files: ArrayBuffer[], names: string[], opts: ImagePageOptions) {
-    const bytes = imagesToPdf(
+  async imagesToPdf(files: ArrayBuffer[], names: string[], opts: ImagePageOptions) {
+    const bytes = await imagesToPdf(
       files.map((b, k) => ({ bytes: new Uint8Array(b), name: names[k] })),
       opts,
     )
@@ -485,7 +509,12 @@ self.onmessage = async (e: MessageEvent) => {
     for (const p of r?.parts ?? []) if (p.bytes?.buffer) transfer.push(p.bytes.buffer as ArrayBuffer)
     ;(self as unknown as Worker).postMessage({ seq, result }, transfer)
   } catch (err) {
-    ;(self as unknown as Worker).postMessage({ seq, error: err instanceof Error ? err.message : String(err) })
+    const msg = err instanceof Error ? err.message : String(err)
+    // WASM 运行时错误（内存越界、调用栈溢出、内存用完）之后引擎状态已经不可靠，由界面线程结束这个 Worker
+    const fatal = isFatal(err)
+    // MuPDF 的错误是英文的，几乎都是文件损坏引起的
+    const error = fatal || /[\u4e00-\u9fff]/.test(msg) ? msg : `文件的这部分有损坏，处理不了（${msg}）`
+    ;(self as unknown as Worker).postMessage({ seq, error, fatal })
   }
 }
 ;(self as unknown as Worker).postMessage({ ready: true })

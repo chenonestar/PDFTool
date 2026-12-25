@@ -30,7 +30,7 @@
     setTitle,
     startupFiles,
     type Settings, pickJSON, pickJSONSavePath, reportReady } from "./lib/backend"
-  import { createEngine } from "./lib/engine"
+  import { createEngine, EngineGone } from "./lib/engine"
   import { browserPrint, parseRange } from "./lib/print"
   import SearchBar from "./lib/SearchBar.svelte"
   import Sidebar from "./lib/Sidebar.svelte"
@@ -54,7 +54,15 @@
   import type { LinkView } from "./engine/links.ts"
   import Viewer from "./lib/Viewer.svelte"
 
-  const engine = createEngine()
+  const engine = createEngine((docId) => {
+    if (docId === null) return void toolbox?.crashed()
+    const t = tabs.find((x) => x.docId === docId)
+    if (!t) return
+    t.crashed = { lost: t.hist.dirty }
+    t.hist = { canUndo: false, canRedo: false, dirty: false } // 已经存不了，关闭时不再问
+    if (t === tab) editing = selection = null
+    say("", `处理「${t.name}」时引擎出错，这个文件已停止；其他文件不受影响`)
+  })
 
   let settings: Settings = $state({ backupDays: 30, defaultZoom: "fit-width", editMode: false, sidebar: true, zoomStep: 0.25 })
   let tabs: Tab[] = $state([])
@@ -152,17 +160,50 @@
       busy = true
       say("正在打开…")
       const bytes = await readFile(path)
+      if (!bytes.byteLength) throw new Error("文件是空的（0 字节），可能没有下载或复制完整")
       if (await openBytes(bytes, baseName(path), path)) recent = await addRecent(path)
     } catch (e) {
-      say("", (e as Error).message)
+      say("", `打不开「${baseName(path)}」：${(e as Error).message}`)
     } finally {
       busy = false
     }
   }
 
+  /** 正在打开的文件（超过 1.5 秒才显示进度框，可以取消） */
+  let opening: { name: string; docId: number | null; cancelled: boolean } | null = $state(null)
+  let openingSlow = $state(false)
+  function cancelOpening() {
+    if (!opening) return
+    opening.cancelled = true
+    engine.stop(opening.docId)
+  }
+
   async function openBytes(bytes: ArrayBuffer, name: string, path: string): Promise<boolean> {
+    opening = { name, docId: null, cancelled: false }
+    const op = opening
+    const timer = setTimeout(() => (openingSlow = true), 1500)
+    try {
+      return await openInTab(bytes, name, path, op)
+    } catch (e) {
+      if (op.cancelled) {
+        say("已取消打开")
+        return false
+      }
+      if (op.docId !== null) await engine.close(op.docId)
+      throw e
+    } finally {
+      clearTimeout(timer)
+      openingSlow = false
+      opening = null
+    }
+  }
+
+  async function openInTab(bytes: ArrayBuffer, name: string, path: string, op: { docId: number | null }): Promise<boolean> {
     const t0 = performance.now()
-    const { id, needsPassword } = await engine.open(bytes)
+    const r = await engine.open(bytes)
+    const { id, needsPassword } = r
+    let mended = r.note
+    op.docId = id
     if (needsPassword) {
       let err = ""
       for (;;) {
@@ -172,7 +213,11 @@
           say("已取消打开")
           return false
         }
-        if (await engine.authenticate(id, p)) break
+        const ok = await engine.authenticate(id, p)
+        if (ok) {
+          mended = ok.note
+          break
+        }
         err = "密码不正确，请重试"
       }
     }
@@ -201,7 +246,7 @@
     tabs.push(t)
     activate(t.key)
     const sigNote = sig.signatures ? `；文件里有 ${sig.signatures} 个数字签名，${sig.rewrite ? "但这个文件有损坏，保存时只能整个重写，签名会失效" : "保存时会保留（修改追加在文件末尾）"}` : ""
-    say(`已打开「${name}」，共 ${info.pages} 页（${Math.round(performance.now() - t0)} ms）${sigNote}`)
+    say(`已打开「${name}」，共 ${info.pages} 页（${Math.round(performance.now() - t0)} ms）${sigNote}`, mended)
     return true
   }
 
@@ -286,6 +331,7 @@
       const sigNote = !t.signatures ? "" : mode === "incremental" ? "数字签名已保留；" : "数字签名已失效；"
       if (mode === "full") t.signatures = 0
       say(`已保存「${t.name}」（${Math.round(performance.now() - t0)} ms，${(r.bytes.length / 1024).toFixed(0)} KB；${sigNote}保存前的修改不能再撤销）${res.backup ? "，原文件已备份到 " + res.backup : ""}`)
+      if (r.dropped) warn = "文件里有读不出来的损坏内容，保存时已去掉，请核对"
       addRecent(path).then((l) => (recent = l))
       return true
     } catch (e) {
@@ -1763,6 +1809,14 @@
       if (dirty.length) closeAsk = { tabs: dirty, quit: true }
       else confirmQuit()
     })
+    // 没有单独处理的错误：引擎已结束的（崩溃时已提示过）不用管，其他的显示出来
+    const onreject = (e: PromiseRejectionEvent) => {
+      e.preventDefault()
+      if (e.reason instanceof EngineGone) return
+      console.error("unhandled", e.reason)
+      say("", (e.reason as Error)?.message ?? String(e.reason))
+    }
+    window.addEventListener("unhandledrejection", onreject)
     const before = (e: BeforeUnloadEvent) => {
       if (anyDirty) e.preventDefault()
     }
@@ -1771,6 +1825,7 @@
       offDrop()
       offClose()
       window.removeEventListener("beforeunload", before)
+      window.removeEventListener("unhandledrejection", onreject)
     }
   })
 </script>
@@ -1936,6 +1991,26 @@
     {/if}
     {#if toolboxOpen}
       <!-- 工具箱占满主区域 -->
+    {:else if tab?.crashed}
+      {@const t = tab}
+      <div class="crash" data-testid="crashed">
+        <h2>「{t.name}」处理不下去了</h2>
+        <p>这个文件里有引擎处理不了的内容，刚才的操作让引擎出错停止。其他打开的文件不受影响，磁盘上的原文件没有改动。</p>
+        {#if t.crashed?.lost}<p class="lost">上次保存之后的修改没有保存下来。</p>{/if}
+        <div class="row">
+          {#if t.path}
+            <button
+              class="primary"
+              onclick={async () => {
+                await dropTab(t)
+                await openPath(t.path)
+              }}
+              data-testid="crash-reopen">重新打开</button
+            >
+          {/if}
+          <button class="ghost" onclick={() => dropTab(t)} data-testid="crash-close">关闭</button>
+        </div>
+      </div>
     {:else if tab}
       {#if showSidebar}
         {#key tab.key}
@@ -2267,6 +2342,18 @@
         <button class="ghost" onclick={() => resolveClose(false)} data-testid="close-discard">不保存</button>
         <!-- svelte-ignore a11y_autofocus -->
         <button class="primary" autofocus onclick={() => resolveClose(true)} data-testid="close-save">{closeAsk.tabs.length > 1 ? "全部保存" : "保存"}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if opening && openingSlow && !pw}
+  <div class="modal-bg">
+    <div class="modal" data-testid="opening">
+      <h3>正在打开「{opening.name}」…</h3>
+      <p>文件较大或有损坏时需要多等一会儿。</p>
+      <div class="row">
+        <button class="ghost" onclick={cancelOpening} disabled={opening.cancelled} data-testid="opening-cancel">取消</button>
       </div>
     </div>
   </div>
@@ -2991,6 +3078,27 @@
   }
   .opts label.off {
     color: var(--muted);
+  }
+  .crash {
+    flex: 1;
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    gap: 12px;
+    padding: 24px;
+    text-align: center;
+  }
+  .crash p {
+    margin: 0;
+    max-width: 520px;
+    color: var(--muted);
+  }
+  .crash .lost {
+    color: #b42318;
+  }
+  .crash .row {
+    display: flex;
+    gap: 10px;
   }
   .modal .linkurl {
     padding: 8px 10px;

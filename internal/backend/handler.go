@@ -85,7 +85,7 @@ func (s *Server) getFile(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := os.Open(p)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		http.Error(w, fileError(err), http.StatusNotFound)
 		return
 	}
 	defer f.Close()
@@ -111,7 +111,7 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	backup, err := s.Store.Save(p, r.Body)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, fileError(err), http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, map[string]string{"path": p, "backup": backup})
@@ -185,7 +185,7 @@ func (s *Server) newDir(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.Store.NewDir(p)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, fileError(err), http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, map[string]string{"path": out})
@@ -204,7 +204,7 @@ func (s *Server) writeNew(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	out, err := s.Store.WriteNew(p, r.Body)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, fileError(err), http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, map[string]string{"path": out})

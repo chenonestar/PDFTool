@@ -1,5 +1,6 @@
 // 格式转换：PDF → 图片、PDF → 纯文本、图片 → PDF。纯函数，工具箱和编辑器共用。
 import * as mupdf from "mupdf"
+import { breathe } from "./pause.ts"
 import { saveBytes } from "./doclife.ts"
 import { extractLines, groupParagraphs, readingOrder } from "./paragraphs.ts"
 
@@ -167,15 +168,16 @@ export function imagePage(doc: mupdf.PDFDocument, img: mupdf.Image, orientation:
 const f2 = (v: number) => Math.round(v * 100) / 100
 
 /** 多张图片合成一个 PDF（每张一页），返回文件内容 */
-export function imagesToPdf(files: { bytes: Uint8Array; name: string }[], o: ImagePageOptions): Uint8Array {
+export async function imagesToPdf(files: { bytes: Uint8Array; name: string }[], o: ImagePageOptions): Promise<Uint8Array> {
   if (!files.length) throw new Error("没有图片")
   const doc = new mupdf.PDFDocument()
   try {
-    files.forEach((file, k) => {
+    for (const [k, file] of files.entries()) {
+      await breathe()
       const img = readImage(file.bytes, `第 ${k + 1} 张图片「${file.name}」`)
       doc.insertPage(-1, imagePage(doc, img, exifOrientation(file.bytes), o))
       img.destroy()
-    })
+    }
     return saveBytes(doc, "compress,garbage")
   } finally {
     doc.destroy()

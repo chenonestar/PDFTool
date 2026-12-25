@@ -20,7 +20,7 @@ import (
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
-const Version = "0.8.3"
+const Version = "0.8.4"
 
 //go:embed all:frontend/dist
 var assets embed.FS
@@ -43,6 +43,8 @@ func main() {
 		_ = debug.SetCrashOutput(f, debug.CrashOptions{})
 	}
 	office.LogDir = store.DataDir
+	office.TempDir = store.TempDir()
+	store.CleanTemp()
 	store.BackupDays = store.LoadSettings().BackupDays
 	_, _ = store.CleanBackups()
 	timeline.Mark("读取设置")

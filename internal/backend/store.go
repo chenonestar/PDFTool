@@ -28,7 +28,7 @@ func NewStore(dataDir string) (*Store, error) {
 	if abs, err := filepath.Abs(dataDir); err == nil {
 		dataDir = abs
 	}
-	for _, sub := range []string{"", "backup", "signatures", "stamps", "webview"} {
+	for _, sub := range []string{"", "backup", "signatures", "stamps", "webview", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("无法创建数据目录 %s：%w", dataDir, err)
 		}
@@ -39,6 +39,19 @@ func NewStore(dataDir string) (*Store, error) {
 	}
 	_ = os.Remove(probe)
 	return &Store{DataDir: dataDir, BackupDays: 30, backedUp: map[string]bool{}}, nil
+}
+
+// TempDir 转换时的临时文件放在程序自己的 data/tmp，不用系统的临时文件夹（那在 AppData 里）。
+func (s *Store) TempDir() string { return filepath.Join(s.DataDir, "tmp") }
+
+// CleanTemp 清理以前意外退出留下的临时文件（一天以前的；近期的可能正被另一个窗口使用）。
+func (s *Store) CleanTemp() {
+	entries, _ := os.ReadDir(s.TempDir())
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > 24*time.Hour {
+			_ = os.RemoveAll(filepath.Join(s.TempDir(), e.Name()))
+		}
+	}
 }
 
 func (s *Store) BackupDir() string { return filepath.Join(s.DataDir, "backup") }
@@ -57,7 +70,7 @@ func (s *Store) Save(path string, r io.Reader) (backup string, err error) {
 		s.mu.Unlock()
 		if need {
 			if backup, err = s.backup(path); err != nil {
-				return "", fmt.Errorf("备份失败，未保存：%w", err)
+				return "", &wrapped{"备份失败，未保存", err}
 			}
 			s.mu.Lock()
 			s.backedUp[key] = true
@@ -173,6 +186,7 @@ func (s *Store) backup(path string) (string, error) {
 	}
 	if _, err = io.Copy(out, in); err != nil {
 		out.Close()
+		os.Remove(dst)
 		return "", err
 	}
 	return dst, out.Close()

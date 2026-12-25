@@ -14,7 +14,7 @@ import (
 // convertLO 用 LibreOffice 转换：soffice --headless --convert-to pdf。
 // 每次用一个临时的用户配置目录，这样 LibreOffice 本身开着时也能转换，也不会弹出恢复文档的窗口。
 func convertLO(soffice, src, dst string) error {
-	tmp, err := os.MkdirTemp("", "pdftool-lo-")
+	tmp, err := os.MkdirTemp(TempDir, "pdftool-lo-")
 	if err != nil {
 		return err
 	}

@@ -1289,6 +1289,7 @@ console.log("== 批注：图片、签名、图章；关于")
   await page.getByTestId("annot-image").click()
   answer(picPath)
   await act(() => page.mouse.click(...at(300, 560)), /已插入图片/)
+  await stamps().nth(3).waitFor({ timeout: 5000 }).catch(() => {}) // 提示先出来，选中框随后刷新
   check((await stamps().count()) === 4 && (await hint()).includes("已选中：图片"), "插入图片")
   await page.screenshot({ path: path.join(OUT, "24-图片签名图章.png") })
 
@@ -1645,6 +1646,148 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
     const doc = new mupdf.PDFDocument(fs.readFileSync(src))
     check(doc.loadPage(0).getWidgets().length === 0 && doc.loadPage(0).toStructuredText("").asText().includes("王五"), "保存后：没有表单，填的字在页面里")
   }
+}
+console.log("== 损坏的文件")
+{
+  const BAD = path.join(ROOT, "testdata/manual/08-损坏文件")
+  const dir = path.join(OUT, `坏文件-${Date.now()}`)
+  fs.cpSync(BAD, dir, { recursive: true })
+  const good = path.join(dir, "00-正常.pdf")
+  fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), good)
+  const f = (n) => path.join(dir, fs.readdirSync(dir).find((x) => x.startsWith(n)))
+  const open = async (...ns) => {
+    await page.goto(`${BASE}/?` + ns.map((n) => "open=" + encodeURIComponent(n === "00" ? good : f(n))).join("&"))
+  }
+  const warn = () => page.getByTestId("warn").innerText().catch(() => "")
+  const refuse = async (n, re) => {
+    await open(n)
+    await page.getByTestId("warn").waitFor()
+    const w = await warn()
+    check(re.test(w) && (await page.locator('[data-testid="viewer"]').count()) === 0, `${n}：${w}`)
+  }
+  await refuse("01", /打不开「01-空文件.pdf」.*0 字节/)
+  await refuse("02", /看起来是图片/)
+  await refuse("03", /看起来是网页/)
+  await refuse("04", /损坏/)
+  await refuse("08", /证书加密/)
+  await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(dir, "没有这个文件.pdf"))}`)
+  await page.getByTestId("warn").waitFor()
+  check(/找不到文件/.test(await warn()), "不存在的文件：" + (await warn()))
+
+  await open("05")
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  check(true, "05 结尾缺失：能打开")
+  await open("06")
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  check((await page.locator("[data-page]").count()) === 3 && /找回了 3 页/.test(await warn()), "06 页面清单丢失：" + (await warn()))
+  await open("07")
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.locator('[data-page="1"]').scrollIntoViewIfNeeded()
+  await page.getByTestId("page-broken").waitFor()
+  await page.locator('[data-page="2"]').scrollIntoViewIfNeeded()
+  await page.waitForSelector('[data-page="2"] canvas[data-rendered]')
+  check((await page.getByTestId("page-broken").count()) === 1, "07 第 2 页损坏：" + (await page.getByTestId("page-broken").innerText()) + "，其他页正常")
+  await page.screenshot({ path: path.join(OUT, "53-一页损坏.png") })
+
+  // 有一处读不出来的文件：改了要能存下来
+  await open("10")
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("tool-edit").click()
+  await page.locator('[data-page="0"] .para').first().click()
+  await page.keyboard.press("End")
+  await page.keyboard.type(" OK")
+  await act(() => page.keyboard.press("Control+Enter"), /./)
+  await act(() => page.keyboard.press("Control+s"), /已保存/)
+  check(/损坏内容.*已去掉/.test(await warn()), "10 有一处乱码：能保存，并提示：" + (await warn()))
+
+  // 图形死循环：以前涂黑会让引擎崩溃，现在能看、能存，修改时提示
+  const redact = async () => {
+    await page.getByTestId("tool-redact").click()
+    const pb = await page.locator('[data-page="0"]').boundingBox()
+    await page.mouse.move(pb.x + 20, pb.y + 20)
+    await page.mouse.down()
+    await page.mouse.move(pb.x + 120, pb.y + 80, { steps: 4 })
+    await page.mouse.up()
+    await page.getByTestId("redact-apply").click()
+    await page.getByTestId("redact-confirm").click()
+  }
+  await open("09")
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await redact()
+  await page.waitForFunction(() => /死循环/.test(document.querySelector('[data-testid="warn"]')?.textContent ?? ""))
+  check((await page.getByTestId("crashed").count()) === 0, "09 图形死循环：" + (await warn()))
+
+  // 引擎真的崩溃时（用模拟的）：只影响这一个文件，别的标签页里没保存的修改还在
+  await page.addInitScript(() => {
+    const post = Worker.prototype.postMessage
+    Worker.prototype.postMessage = function (m, t) {
+      if (window.__crash === m?.method) this.onmessage({ data: { seq: m.seq, error: "memory access out of bounds", fatal: true } })
+      else if (window.__hang !== m?.method) post.call(this, m, t)
+    }
+  })
+  await open("00", "09")
+  const tabs = page.locator('[data-testid="tab"]')
+  await tabs.nth(1).waitFor()
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await tabs.nth(0).click()
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("tool-edit").click()
+  await page.locator('[data-page="0"] .para').first().click()
+  await page.keyboard.press("End")
+  await page.keyboard.type("改过")
+  await act(() => page.keyboard.press("Control+Enter"), /./)
+  await tabs.nth(1).click()
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.evaluate(() => (window.__crash = "redact"))
+  await redact()
+  await page.getByTestId("crashed").waitFor()
+  const ct = await page.getByTestId("crashed").innerText()
+  check(/其他打开的文件不受影响/.test(ct) && !/没有保存/.test(ct), "引擎崩溃：" + ct.split("\n").filter(Boolean).slice(0, 2).join("，"))
+  await page.screenshot({ path: path.join(OUT, "54-引擎出错.png") })
+  await tabs.nth(0).click()
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await act(() => page.keyboard.press("Control+s"), /已保存「00-正常.pdf」/)
+  check(true, "另一个标签页里的修改照常能保存")
+  await tabs.nth(1).click()
+  await act(() => page.getByTestId("crash-reopen").click(), /已打开「09/)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  check(true, "崩溃的文件可以重新打开")
+
+  // 打开很久没反应的文件：可以取消。用拦截让引擎一直不答复
+  await page.goto(`${BASE}/?open=${encodeURIComponent(good)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.evaluate(() => (window.__hang = "open"))
+  await page.evaluate((p) => window.__fileDrop(10, 10, [p]), f("05"))
+  await page.getByTestId("opening").waitFor()
+  await act(() => page.getByTestId("opening-cancel").click(), /已取消打开/)
+  check((await tabs.count()) === 1, "打开时卡住：可以取消")
+
+  // 工具箱：一个文件处理不了，不影响其他的
+  await page.goto(BASE)
+  await page.getByTestId("toolbox-btn").click()
+  await page.evaluate((l) => window.__fileDrop(10, 10, l), [good, f("02"), f("07"), f("10")])
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="tb-row"]').length === 3)
+  await page.waitForTimeout(200)
+  check(/「02-其实是图片.pdf」.*看起来是图片/.test(await page.getByTestId("tb-error").innerText()), "工具箱里加入坏文件：" + (await page.getByTestId("tb-error").innerText()))
+  await page.getByTestId("tb-toimage").click()
+  await page.getByTestId("tb-run").click()
+  await page.waitForFunction(() => /^完成/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? ""), null, { timeout: 30000 })
+  check(
+    (await page.getByTestId("tb-result").count()) === 2 && /「07-第2页损坏.pdf」/.test(await page.getByTestId("tb-error").innerText()),
+    "批量处理时一个文件出错，其他照常完成：" + (await page.getByTestId("tb-error").innerText()),
+  )
+  // 停止：已经生成的保留
+  const big = path.join(dir, "大文件.pdf")
+  fs.copyFileSync(path.join(ROOT, "testdata/samples/07-大文件-600页.pdf"), big)
+  await page.getByTestId("tb-clear").click()
+  await page.evaluate((l) => window.__fileDrop(10, 10, l), [big, good])
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="tb-row"]').length === 2)
+  await page.getByTestId("tb-run").click()
+  await page.waitForFunction(() => /第 [3-9] \/ 600 页/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? ""))
+  await page.getByTestId("tb-stop").click()
+  await page.waitForFunction(() => /^已停止/.test(document.querySelector('[data-testid="tb-progress"]')?.textContent ?? ""))
+  const made = fs.readdirSync(path.join(dir, "大文件_图片")).length
+  check(made >= 3 && made < 100 && (await page.getByTestId("tb-stop").count()) === 0, `停止：${await page.getByTestId("tb-progress").innerText()}（文件夹里 ${made} 张）`)
 }
 console.log("== 链接")
 {

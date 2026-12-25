@@ -49,7 +49,7 @@ func (s *Server) serveOffice(w http.ResponseWriter, r *http.Request) {
 		// 先占住文件名（不覆盖已有文件），再让 Office 写进去
 		dst, err := s.Store.WriteNew(filepath.Join(dir, name), strings.NewReader(""))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, fileError(err), http.StatusInternalServerError)
 			return
 		}
 		used, err := c.Convert(src, dst, q.Get("engine"))
@@ -70,7 +70,7 @@ func (s *Server) serveOffice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// PDF 先写到临时文件（页码范围、去掉密码都已在前端处理好）
-		tmp, err := os.CreateTemp("", "pdftool-*.pdf")
+		tmp, err := os.CreateTemp(office.TempDir, "pdftool-*.pdf")
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -87,7 +87,7 @@ func (s *Server) serveOffice(w http.ResponseWriter, r *http.Request) {
 		}
 		dst, err := s.Store.WriteNew(want, strings.NewReader(""))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, fileError(err), http.StatusInternalServerError)
 			return
 		}
 		if err := c.PDFToWord(src, dst); err != nil {

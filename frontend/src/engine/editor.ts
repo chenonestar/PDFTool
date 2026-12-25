@@ -29,9 +29,10 @@ import { embedFont, FontResolver, isLiveFont, noteGlyphs } from "./fonts.ts"
 import { DEFAULT_IMAGE_PAGE, exifOrientation, imagePage, readImage } from "./convert.ts"
 import type { OcrBackend } from "./ocr.ts"
 import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlocks, ocrPageState, ocrRecognizePage, removeOcrLayer, sampleColors, type PageOcrLine } from "./ocrlayer.ts"
-import { saveBytes, trackPages } from "./doclife.ts"
+import { EngineBroken, isFatal, saveBytes, trackPages } from "./doclife.ts"
 import { countSignatures, saveIncremental } from "./signatures.ts"
 import { clearDict, followText, holdLinks, linkObjects, overlap, pageLinks, transformRect, type LinkView, type PlacedGlyph } from "./links.ts"
+import { dropUnreadable, mendPages } from "./mend.ts"
 import { dropAltText, removePages, reorderPages } from "./pagetree.ts"
 import { copyPages } from "./pagecopy.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
@@ -158,13 +159,15 @@ export class EditorDoc {
     return ok
   }
 
-  /** 认证（如需要）后调用 */
-  ready() {
-    this.repaired = !this.doc.canBeSavedIncrementally()
+  /** 认证（如需要）后调用；返回修复说明（文件没有损坏时为空串） */
+  ready(): string {
+    const note = mendPages(this.doc)
+    this.repaired = !!note || !this.doc.canBeSavedIncrementally()
     this.doc.enableJournal()
     this.savedPosition = this.doc.getJournal().position
     this.baseObjects = this.doc.countObjects()
     if (!this.signatureCount()) this.baseBytes = null
+    return note
   }
 
   /** 已签名的数字签名个数 */
@@ -197,6 +200,8 @@ export class EditorDoc {
     const page = this.doc.loadPage(i)
     const b = page.getBounds()
     page.destroy()
+    // 大小写错（0、无穷大）的页按 A4 算，不然整个文件都显示不了
+    if (!b.every(Number.isFinite) || b[2] - b[0] < 1 || b[3] - b[1] < 1) return [0, 0, 595, 842]
     return [b[0], b[1], b[2], b[3]]
   }
 
@@ -209,6 +214,7 @@ export class EditorDoc {
     const w = pix.getWidth()
     const h = pix.getHeight()
     const n = pix.getNumberOfComponents()
+    if (!(w > 0 && h > 0 && w * h < 400e6)) throw new EngineBroken(`渲染结果不正常：${w}×${h}`)
     const stride = pix.getStride()
     const src = pix.getPixels()
     const data = new Uint8ClampedArray(w * h * 4)
@@ -2058,12 +2064,30 @@ export class EditorDoc {
    * incremental：增量保存，原文件的字节一个不动，修改追加在文件末尾，数字签名保持有效；
    * 新嵌入的字体先在副本上子集化，再拷回来（否则会嵌入整个中文字体，文件大十几 MB）。
    */
+  /** 临时副本不压缩，更快。文件里有读不出来的对象时 MuPDF 会拒绝保存，去掉它们再试，不能让用户的修改存不下来 */
+  private saveCopy(): mupdf.Buffer {
+    try {
+      return this.doc.saveToBuffer("")
+    } catch (e) {
+      if (isFatal(e)) throw e
+      this.doc.beginOperation("去掉损坏的内容")
+      dropUnreadable(this.doc)
+      this.doc.endOperation()
+      this.dropped = true
+      return this.doc.saveToBuffer("")
+    }
+  }
+
+  /** 上次保存时去掉过读不出来的内容（文件有损坏） */
+  dropped = false
+
   save(mode: "full" | "incremental" = "full"): Uint8Array {
+    this.dropped = false
     let out: Uint8Array
     if (mode === "incremental" && this.baseBytes && !this.repaired) {
       out = saveIncremental(this.doc, this.baseBytes, this.password, this.baseObjects)
     } else {
-      const tmp = this.doc.saveToBuffer("") // 临时副本不压缩，更快
+      const tmp = this.saveCopy()
       const copy = trackPages(new mupdf.PDFDocument(tmp))
       try {
         if (copy.needsPassword()) copy.authenticatePassword(this.password)

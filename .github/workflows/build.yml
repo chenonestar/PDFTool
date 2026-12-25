@@ -74,6 +74,17 @@ jobs:
           path: testdata/manual/
           retention-days: 30
 
+      # 便携性：在真的 Windows 上运行程序，前后对比 AppData 和注册表（放在上传之后，不合格也能下载）
+      - shell: powershell
+        timeout-minutes: 8
+        run: .\scripts\portable-check.ps1 -App build\bin -Pdf "testdata\manual\08-链接.pdf"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PDFTool-portable-check
+          path: build/portable/
+          retention-days: 14
+
   # 大文件测试样本（100MB、3000 页）：只在手动运行工作流时生成，平时推送不生成
   large-samples:
     if: github.event_name == 'workflow_dispatch'

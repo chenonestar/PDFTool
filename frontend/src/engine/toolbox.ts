@@ -2,7 +2,10 @@
 // 处理结果以新 PDF 的字节返回，由界面写到磁盘。
 import * as mupdf from "mupdf"
 import { copyPages } from "./pagecopy.ts"
-import { saveBytes, trackPages } from "./doclife.ts"
+import { openError } from "./badfile.ts"
+import { dropUnreadable, mendPages } from "./mend.ts"
+import { breathe } from "./pause.ts"
+import { isFatal, saveBytes, trackPages } from "./doclife.ts"
 import { flatOutline, stampPreview, writeOutline, type OutlineWrite } from "./editor.ts"
 import { COMPRESS_SAVE, compressImages, dropThumbnails, type CompressOptions } from "./compress.ts"
 import type { FontResolver } from "./fonts.ts"
@@ -68,8 +71,10 @@ export function openFile(bytes: Uint8Array): ToolFileInfo {
   let d: mupdf.PDFDocument
   try {
     d = trackPages(new mupdf.PDFDocument(bytes))
-  } catch {
-    throw new Error("无法读取，不是有效的 PDF 文件")
+    if (!d.needsPassword()) mendPages(d)
+  } catch (e) {
+    if (isFatal(e)) throw e
+    throw new Error(openError((e as Error).message, bytes.subarray(0, 1024), bytes.length))
   }
   const fid = nextFid++
   files.set(fid, { doc: d, locked: d.needsPassword(), password: "", owner: false })
@@ -82,6 +87,7 @@ export function authFile(fid: number, password: string): ToolFileInfo | null {
   const f = entry(fid)
   const r = f.doc.authenticatePassword(password)
   if (!r) return null
+  mendPages(f.doc)
   f.locked = false
   f.password = password
   if (r & 4) f.owner = true // 打开密码和权限密码相同
@@ -122,12 +128,13 @@ function pagesWithOutline(out: mupdf.PDFDocument, src: mupdf.PDFDocument, pages:
  * 合并：按顺序把各文件的全部页面合成一个新文件。
  * fileBookmarks 为 true 时每个文件加一个以文件名为标题的书签，原有书签放在它下面。
  */
-export function merge(list: { fid: number; name: string }[], fileBookmarks: boolean): { bytes: Uint8Array; pages: number } {
+export async function merge(list: { fid: number; name: string }[], fileBookmarks: boolean): Promise<{ bytes: Uint8Array; pages: number }> {
   if (list.length < 2) throw new Error("至少要两个文件才能合并")
   const out = new mupdf.PDFDocument()
   try {
     const outline: OutlineWrite[] = []
     for (const f of list) {
+      await breathe()
       if (entry(f.fid).locked) throw new Error(`「${f.name}」需要密码`)
       const src = file(f.fid)
       const at = out.countPages()
@@ -182,18 +189,21 @@ export function splitParts(fid: number, plan: SplitPlan): { label: string; pages
 }
 
 /** 拆分：每一份生成一个新文件 */
-export function split(fid: number, plan: SplitPlan): { label: string; pages: number; bytes: Uint8Array }[] {
+export async function split(fid: number, plan: SplitPlan): Promise<{ label: string; pages: number; bytes: Uint8Array }[]> {
   const src = file(fid)
-  return splitParts(fid, plan).map((part) => {
+  const parts: { label: string; pages: number; bytes: Uint8Array }[] = []
+  for (const part of splitParts(fid, plan)) {
+    await breathe()
     const out = new mupdf.PDFDocument()
     try {
       const outline = pagesWithOutline(out, src, part.pages, 0)
       if (outline.length) writeOutline(out, outline)
-      return { label: part.label, pages: part.pages.length, bytes: saveBytes(out, SAVE) }
+      parts.push({ label: part.label, pages: part.pages.length, bytes: saveBytes(out, SAVE) })
     } finally {
       out.destroy()
     }
-  })
+  }
+  return parts
 }
 
 /** 预览：文件的某一页加上水印 / 页眉页脚后的样子 */
@@ -222,7 +232,7 @@ export async function stamp(
   const assets = kind === "watermark" ? await prepareWatermark(spec as WatermarkSpec, fonts, image) : null
   const shaper = kind === "hf" ? await prepareHeaderFooter(spec as HeaderFooterSpec, fonts) : null
   const encrypted = !f.doc.getTrailer().get("Encrypt").isNull()
-  const buf = f.doc.saveToBuffer("encrypt=none")
+  const buf = copyBytes(f.doc, "encrypt=none")
   const copy = trackPages(new mupdf.PDFDocument(buf))
   try {
     if (assets) stampWatermark(copy, list, spec as WatermarkSpec, assets)
@@ -235,9 +245,20 @@ export async function stamp(
   }
 }
 
+/** 整个文件存一份；文件里有读不出来的对象时先去掉它们（不然存不了） */
+function copyBytes(doc: mupdf.PDFDocument, options: string): mupdf.Buffer {
+  try {
+    return doc.saveToBuffer(options)
+  } catch (e) {
+    if (isFatal(e)) throw e
+    dropUnreadable(doc)
+    return doc.saveToBuffer(options)
+  }
+}
+
 /** 复制一份可以修改的文档（保留原来的加密，用输入过的密码打开） */
 function workingCopy(f: ToolFile): mupdf.PDFDocument {
-  const buf = f.doc.saveToBuffer("")
+  const buf = copyBytes(f.doc, "")
   const copy = trackPages(new mupdf.PDFDocument(buf))
   buf.destroy()
   if (copy.needsPassword()) copy.authenticatePassword(f.password)
@@ -245,12 +266,12 @@ function workingCopy(f: ToolFile): mupdf.PDFDocument {
 }
 
 /** 压缩：生成新文件；原文件有密码的保留原来的密码和权限 */
-export function compress(fid: number, opts: CompressOptions): { bytes: Uint8Array; before: number; after: number; images: number; skipped: number } {
+export async function compress(fid: number, opts: CompressOptions): Promise<{ bytes: Uint8Array; before: number; after: number; images: number; skipped: number }> {
   const f = entry(fid)
   if (f.locked) throw new Error("需要密码")
   const copy = workingCopy(f)
   try {
-    const r = compressImages(copy, opts)
+    const r = await compressImages(copy, opts)
     dropThumbnails(copy)
     copy.subsetFonts()
     const bytes = saveBytes(copy, COMPRESS_SAVE)
@@ -373,9 +394,13 @@ export function toImage(fid: number, page: number, dpi: number, format: "png" | 
  * 导出纯文本：perPage 时每页一个 TXT，否则合成一个（marks 时每页前加「第 N 页」）。
  * 返回各个文件的内容，以及没有文字的页数（扫描件要先识别）
  */
-export function toText(fid: number, pages: number[], keepLines: boolean, perPage: boolean, marks: boolean) {
+export async function toText(fid: number, pages: number[], keepLines: boolean, perPage: boolean, marks: boolean) {
   const d = file(fid)
-  const texts = pages.map((p) => pageText(d, p, keepLines))
+  const texts: string[] = []
+  for (const p of pages) {
+    await breathe()
+    texts.push(pageText(d, p, keepLines))
+  }
   const empty = texts.filter((t) => !t.trim()).length
   const chars = texts.reduce((s, t) => s + t.replace(/\s/g, "").length, 0)
   const parts = perPage

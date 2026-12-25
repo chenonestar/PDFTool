@@ -54,7 +54,7 @@
       canvas.width = r.width
       canvas.height = r.height
       canvas.getContext("2d")!.putImageData(new ImageData(r.data as Uint8ClampedArray<ArrayBuffer>, r.width, r.height), 0, 0)
-    })
+    }, () => {})
   })
 </script>
 
