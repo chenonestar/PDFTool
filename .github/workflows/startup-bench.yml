@@ -3,7 +3,7 @@ name: startup-bench
 
 on:
   push:
-    paths: [scripts/startup-bench.ps1, scripts/startup-trace.py, .github/workflows/startup-bench.yml]
+    paths: [scripts/startup-bench.ps1, .github/workflows/startup-bench.yml]
 
 permissions:
   actions: read
@@ -17,13 +17,16 @@ jobs:
       matrix:
         # 「第一次启动」每台新机器只能量一次，所以每种情况用几台机器
         include:
-          - { n: 1, args: '-Trace' }
-          - { n: 2, args: '-First " "' }
+          - { n: 1, args: '-First " "' }
+          - { n: 2, args: '-First "--no-pre-read-main-dll"' }
           - { n: 3, args: '-First " "' }
-          - { n: 4, args: '-First " "' }
-          - { n: 5, args: '-First "--no-proxy-server --disable-background-networking --disable-component-update --disable-sync"' }
-          - { n: 6, args: '-First "--no-proxy-server --disable-background-networking --disable-component-update --disable-sync"' }
-          - { n: 7, args: '-First "--no-proxy-server --disable-background-networking --disable-component-update --disable-sync"' }
+          - { n: 4, args: '-First "--no-pre-read-main-dll"' }
+          - { n: 5, args: '-First " "' }
+          - { n: 6, args: '-First "--no-pre-read-main-dll"' }
+          - { n: 7, args: '-First " "' }
+          - { n: 8, args: '-First "--no-pre-read-main-dll"' }
+          - { n: 9, args: '-First " "' }
+          - { n: 10, args: '-First "--no-pre-read-main-dll"' }
     steps:
       - uses: actions/checkout@v4
       - shell: bash
