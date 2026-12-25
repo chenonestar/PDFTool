@@ -1,6 +1,9 @@
 ﻿# 启动测速：在 Windows 上反复启动 PDFTool，比较冷、热启动和不同 WebView2 参数的用时（读 data/startup.log）。
+# 结论（2026-12，每种情况多次取中位数）：平时启动 0.5 秒左右；新文件夹第一次启动多 1 秒；清空磁盘缓存后 2～3 秒；
+# 一台机器第一次用 WebView2 要 8 秒左右，时间都在 WebView2 内部。以下办法都试过，没有效果，不用再试：
+# 预读 msedge.dll、--no-pre-read-main-dll、--no-proxy-server、关后台联网、--disable-gpu、--in-process-gpu、--disable-extensions。
 # 「冷」= 结束所有 WebView2 进程，并清空系统的磁盘缓存，接近刚开机的状态。需要管理员权限，只在构建机上用。
-param([string]$App = "build\bin", [int]$Rounds = 5, [string]$First = "")
+param([string]$App = "build\bin", [int]$Rounds = 3, [string]$First = "")
 $ErrorActionPreference = "Continue"
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System; using System.IO; using System.Drawing; using System.Drawing.Imaging; using System.Threading; using System.Runtime.InteropServices;
@@ -42,6 +45,8 @@ public static class Cold {
     });
     th.IsBackground = true; th.Start();
   }
+  [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+  public static int ForegroundPid() { int p; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
   public static string Splash() { th.Join(400); return Shown == 0 ? "没有出现提示窗口" : string.Format("提示窗口 {0:n2} → {1:n2} 秒{2}", Shown, Gone, Focus ? "，抢了焦点！" : ""); }
 }
 '@
@@ -66,7 +71,7 @@ function Run([string]$name, [bool]$cold, [string]$flags, [bool]$fresh, [switch]$
   $line = if (Test-Path $log) { (Get-Content $log -Encoding UTF8 | Select-Object -Last 1).Substring(21) } else { "没有启动" }
   $line -match "^([\d.]+) 秒" | Out-Null
   $script:results += [pscustomobject]@{ Name = $name; Sec = [double]$Matches[1]; Line = $line }
-  Write-Host ("{0,-24} {1}{2}" -f $name, $line, " " + [Cold]::Splash())
+  Write-Host ("{0,-24} {1}{2}" -f $name, $line, " " + [Cold]::Splash() + "；主窗口在最前：" + ([Cold]::ForegroundPid() -eq $p.Id))
   if ($shot -and [Cold]::Png) { $b = [Cold]::Png; for ($i = 0; $i -lt $b.Length; $i += 2000) { "PNG:" + $b.Substring($i, [math]::Min(2000, $b.Length - $i)) } }
   if ($tree) {
     $t0 = $p.StartTime

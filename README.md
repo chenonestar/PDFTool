@@ -16,6 +16,7 @@
 | `testdata/gen_samples.py` | 生成测试样本（输出到 `testdata/samples/`，不入库） |
 | `testdata/gen_bad.py` | 生成损坏文件样本（`testdata/manual/08-损坏文件/`，入库） |
 | `scripts/portable-check.ps1` | 便携性检查：在 Windows 上对比运行前后的 AppData 和注册表（构建时自动运行） |
+| `scripts/startup-bench.ps1` | 启动测速：在构建机上比较冷、热启动用时（改动这个脚本时自动运行） |
 
 ## 构建 Windows 版
 

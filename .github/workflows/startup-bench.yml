@@ -12,21 +12,6 @@ permissions:
 jobs:
   bench:
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # 「第一次启动」每台新机器只能量一次，所以每种情况用几台机器
-        include:
-          - { n: 1, args: '-First " "' }
-          - { n: 2, args: '-First "--no-pre-read-main-dll"' }
-          - { n: 3, args: '-First " "' }
-          - { n: 4, args: '-First "--no-pre-read-main-dll"' }
-          - { n: 5, args: '-First " "' }
-          - { n: 6, args: '-First "--no-pre-read-main-dll"' }
-          - { n: 7, args: '-First " "' }
-          - { n: 8, args: '-First "--no-pre-read-main-dll"' }
-          - { n: 9, args: '-First " "' }
-          - { n: 10, args: '-First "--no-pre-read-main-dll"' }
     steps:
       - uses: actions/checkout@v4
       - shell: bash
@@ -38,4 +23,4 @@ jobs:
           gh run download "$id" -R "$GITHUB_REPOSITORY" -n PDFTool-windows-amd64 -D build/bin
       - shell: powershell
         timeout-minutes: 15
-        run: .\scripts\startup-bench.ps1 ${{ matrix.args }}
+        run: .\scripts\startup-bench.ps1
