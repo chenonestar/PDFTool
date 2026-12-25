@@ -77,7 +77,7 @@ jobs:
       # 便携性：在真的 Windows 上运行程序，前后对比 AppData 和注册表（放在上传之后，不合格也能下载）
       - shell: powershell
         timeout-minutes: 8
-        run: .\scripts\portable-check.ps1 -App build\bin -Pdf "testdata\manual\08-链接.pdf"
+        run: .\scripts\portable-check.ps1 -App build\bin
       - uses: actions/upload-artifact@v4
         if: always()
         with:

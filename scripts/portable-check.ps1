@@ -1,7 +1,7 @@
 ﻿# 便携性检查：运行 PDFTool 前后对比 AppData、ProgramData、文档等文件夹和注册表，确认没有留下任何东西。
 # 系统自己也在不停地写这些地方，所以先空等同样长的时间做一次对照；名称里带 pdftool 的新增一律算不合格，其余列出来供人看。
-# 用法：powershell -File scripts/portable-check.ps1 -App build\bin -Pdf testdata\manual\08-链接.pdf
-param([string]$App = "build\bin", [string]$Pdf, [string]$Out = "build\portable", [int]$Seconds = 25)
+# 用法：powershell -File scripts\portable-check.ps1 [-App build\bin] [-Pdf 文件.pdf]
+param([string]$App = "build\bin", [string]$Pdf = "testdata\manual\08-链接.pdf", [string]$Out = "build\portable", [int]$Seconds = 25)
 $ErrorActionPreference = "Continue"
 New-Item -ItemType Directory -Force $Out | Out-Null
 $work = Join-Path $env:SystemDrive "PDFTool-check"
