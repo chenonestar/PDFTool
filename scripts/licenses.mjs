@@ -37,7 +37,7 @@ const body = [...groups].map(([text, names]) => `${line}\n${names.join("\n")}\n$
 const head = `PDFTool 用到的开源组件和许可
 
 PDF 引擎 MuPDF（mupdf.js）以 GNU AGPL-3.0 发布，版权归 Artifex Software 所有。
-AGPL-3.0 要求：把含有它的程序交给别人时，要同时提供整个程序的源代码。
+PDFTool 本身也按 AGPL-3.0（或更新版本）发布，见 LICENSE.txt；源代码：https://github.com/chenonestar/PDFTool
 
 ocr 文件夹里的组件：
   onnxruntime.dll                     ONNX Runtime，MIT（见 ocr/onnxruntime-LICENSE.txt）

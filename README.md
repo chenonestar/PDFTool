@@ -1,6 +1,6 @@
 # PDFTool
 
-个人自用的 Windows 离线 PDF 编辑工具。需求见 [PDFTool-需求文档.html](PDFTool-需求文档.html)，阶段 0 结果见 [PDFTool-阶段0验证报告.html](PDFTool-阶段0验证报告.html)。
+Windows 离线 PDF 编辑工具。需求见 [PDFTool-需求文档.html](PDFTool-需求文档.html)，阶段 0 结果见 [PDFTool-阶段0验证报告.html](PDFTool-阶段0验证报告.html)。
 
 技术栈：Wails v2（Go）+ Svelte 5 + TypeScript + mupdf.js（WASM，运行在 Web Worker 中）。
 
@@ -73,4 +73,8 @@ node scripts/stress.ts <文件夹> 4   # 用一批真实 PDF 做压力测试，4
 
 ## 许可
 
-MuPDF（mupdf.js）为 AGPL 许可，本项目仅个人自用、不分发。
+Copyright (C) 2026 cyx_98
+
+本程序是自由软件，按 GNU Affero 通用公共许可证（AGPL）第 3 版或更新的版本发布，全文见 [LICENSE](LICENSE)。你可以使用、修改和再分发它；再分发（包括修改后的版本）时，要用同样的许可，并提供完整的源代码。本程序不提供任何担保。
+
+选用 AGPL 是因为 PDF 引擎 MuPDF（mupdf.js，版权归 Artifex Software 所有）采用 AGPL。其他开源组件按各自的许可使用，发布包里的 `第三方组件许可.txt` 有完整清单。

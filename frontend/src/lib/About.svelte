@@ -1,7 +1,7 @@
 <script lang="ts">
   // 关于：版本、构建信息、运行环境、数据目录、用到的开源组件
   import { onMount } from "svelte"
-  import { aboutInfo, inWails, revealInFolder, type AboutInfo } from "./backend"
+  import { aboutInfo, inWails, openURL, revealInFolder, type AboutInfo } from "./backend"
 
   interface Props {
     onclose: () => void
@@ -15,6 +15,7 @@
       .then((r) => (info = r))
       .catch(() => {})
   })
+  const SOURCE = "https://github.com/chenonestar/PDFTool"
   const webview = navigator.userAgent.match(/Edg\/([\d.]+)/)?.[1] ?? navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1] ?? ""
   // 各阶段用时：相邻两个时间点之差
   const phases = $derived((info?.startup ?? []).map((m, i, a) => `${m.name} ${((m.at - (i ? a[i - 1].at : 0)) / 1000).toFixed(2)}`))
@@ -46,12 +47,25 @@
       <span class="logo">PDF<b>Tool</b></span>
       <div>
         <h3 id="about-title">PDFTool <span class="ver" data-testid="about-version">{info ? `v${info.version}` : ""}</span></h3>
-        <p class="sub">离线 PDF 编辑工具 · 绿色免安装 · 个人自用</p>
+        <p class="sub">离线 PDF 编辑工具 · 绿色免安装</p>
       </div>
     </div>
     <table>
       <tbody>
         <tr><th>作者</th><td data-testid="about-author">cyx_98</td></tr>
+        <tr>
+          <th>许可</th>
+          <td data-testid="about-license">
+            Copyright © 2026 cyx_98。自由软件，按 GNU AGPL-3.0（或更新版本）发布，不提供任何担保；全文见程序旁边的 LICENSE.txt
+          </td>
+        </tr>
+        <tr>
+          <th>源代码</th>
+          <td>
+            <code>{SOURCE}</code>
+            <button class="link" onclick={() => openURL(SOURCE)}>用浏览器打开</button>
+          </td>
+        </tr>
         {#if info?.startupMs}
           <tr>
             <th>启动用时</th>
@@ -91,7 +105,7 @@
         </li>
       {/each}
     </ul>
-    <p class="note">MuPDF 以 GNU AGPL-3.0 许可发布。本程序仅供个人使用，不对外分发。</p>
+    <p class="note">各组件的许可全文见程序旁边的“第三方组件许可.txt”。</p>
     <div class="end">
       <button onclick={onhelp} data-testid="about-help">使用说明 (F1)</button>
       <button class="primary" onclick={onclose} data-testid="about-close">确定</button>
