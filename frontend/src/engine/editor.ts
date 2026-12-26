@@ -32,7 +32,9 @@ import { applyOcr, backgroundBand, inkStats, isOcrStream, keepOcrLayer, ocrBlock
 import { EngineBroken, isFatal, saveBytes, trackPages } from "./doclife.ts"
 import { countSignatures, saveIncremental } from "./signatures.ts"
 import { clearDict, followText, holdLinks, linkObjects, overlap, pageLinks, transformRect, type LinkView, type PlacedGlyph } from "./links.ts"
-import { dropUnreadable, mendPages } from "./mend.ts"
+import { dropUnreadable, mendPages, mendType3 } from "./mend.ts"
+import { adoptContent, cleanContent, contentStreams, joinBytes, ownResources, streamBytes } from "./content.ts"
+import { fixChar, isPrivate, Overprints } from "./fixchar.ts"
 import { dropAltText, removePages, reorderPages } from "./pagetree.ts"
 import { copyPages } from "./pagecopy.ts"
 import { justifySpacing, layoutParagraph, SPACER, type LayoutChar } from "./layout.ts"
@@ -62,7 +64,7 @@ import {
   type NewFieldKind,
 } from "./forms.ts"
 import { addResource, makeShaper, prepareHeaderFooter, prepareWatermark, stampHeaderFooter, stampWatermark, type HeaderFooterSpec, type WatermarkSpec } from "./stamp.ts"
-import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, Paragraph, Rect4, RichChar } from "./types.ts"
+import type { CharStyle, EditReport, FontFace, NewBlock, PageParagraphs, PChar, Paragraph, Rect4, RichChar } from "./types.ts"
 
 export interface RenderResult {
   width: number
@@ -79,6 +81,15 @@ interface RunStyle {
   synthBold: boolean
   stroke: number // 轻微加粗的描边线宽 / 字号（伪粗体时不用）
   hscale: number // 横向缩放（1 = 不缩放）
+  /** 换字体写不出来的原有的字（特殊符号等）：原样搬过去。piece 是截取下来的这个字 */
+  keep?: { src: PChar; piece?: Piece }
+}
+
+/** 从页面上截取下来的文字：内容和它用的资源；box 是整页范围（内容并不进页面时，包成图形用） */
+interface Piece {
+  content: Uint8Array
+  res: mupdf.PDFObject
+  box: mupdf.Rect
 }
 
 /** 新旧文本做前后缀比对，把原样式映射到新文本上：没改动的字保留原样式，新插入的字沿用前一个字的样式 */
@@ -340,6 +351,19 @@ export class EditorDoc {
     let missing = ""
     const layoutChars: LayoutChar[] = []
     const layoutSrc: number[] = [] // 每个排版字对应 rich 里的第几个字
+    const keepOriginal = (src: PChar, i: number, st: CharStyle) => {
+      const key = `keep|${src.c}|${src.style}|${st.size}`
+      let ri = runIndex.get(key)
+      if (ri === undefined) {
+        const r = [...resolved.values()][0].r
+        ri = runStyles.length
+        const baseSize = styles[src.style].size
+        runStyles.push({ face: r.face, font: r.font, size: st.size, baseSize, color: st.color, synthBold: false, stroke: 0, hscale: 1, keep: { src } })
+        runIndex.set(key, ri)
+      }
+      layoutChars.push({ ch: chars[i], style: ri })
+      layoutSrc.push(i)
+    }
     for (let i = 0; i < rich.length; i++) {
       const ch = chars[i]
       const base = rich[i].s !== undefined && rich[i].s! >= 0 ? styles[rich[i].s!] : defaultStyle
@@ -353,6 +377,12 @@ export class EditorDoc {
       }
       let { face, font, synthBold } = entry.r
       const cp = ch.codePointAt(0)!
+      // 特殊符号（私用区编码，如 Wingdings 的方框）：不同字体里是不同的字，原文里有的就原样搬过去
+      const original = rich[i].s !== undefined ? findChar(para, ch, rich[i].s!) : undefined
+      if (original && isPrivate(cp)) {
+        keepOriginal(original, i, st)
+        continue
+      }
       if (ch !== "\n" && font.encodeCharacter(cp) === 0) {
         let found = false
         // 缺字回退：只用 TrueType 字体（CFF 字体无法子集化，嵌入后文件会大几十 MB）
@@ -367,6 +397,10 @@ export class EditorDoc {
             found = true
             break
           }
+        }
+        if (!found && original) {
+          keepOriginal(original, i, st)
+          continue
         }
         if (!found) {
           missing += ch
@@ -404,6 +438,7 @@ export class EditorDoc {
     const measure = (ch: string, ri: number) => {
       const rs = runStyles[ri]
       if (ch === SPACER) return para.autospace * (rs.size / rs.baseSize)
+      if (rs.keep) return keptAdvance(para, rs.keep.src) * (rs.size / rs.baseSize)
       return rs.font.advanceGlyph(rs.font.encodeCharacter(ch.codePointAt(0)!)) * rs.size * rs.hscale
     }
     const width = para.right - para.left
@@ -496,7 +531,11 @@ export class EditorDoc {
     this.doc.beginOperation(isNew ? "添加文字" : "编辑段落")
     try {
       const move = plan && !plan.blocked && plan.members.length ? plan : null
-      const form = move ? this.captureRegion(pageIndex, move.region) : null
+      const piece = move ? this.captureRegion(pageIndex, move.core) : null
+      for (const rs of runStyles) if (rs.keep) {
+        const { src } = rs.keep
+        rs.keep.piece = this.captureRegion(pageIndex, [src.bbox[0], src.bbox[1], src.wide ?? src.bbox[2], src.bbox[3]])
+      }
       const write = (): PlacedGlyph[] => {
         if (empty) return []
         lines.forEach((l, li) => {
@@ -508,13 +547,16 @@ export class EditorDoc {
       if (isNew) write()
       else
         holdLinks(this.doc, this.doc.loadPage(pageIndex), (links) => {
-          this.redactParagraph(pageIndex, para, move?.region)
+          this.redactParagraph(pageIndex, para, move)
           const placed = write()
           // 排版时缺字的已经去掉，所以新文字按实际写上去的字算
           const next = empty ? [] : layoutChars.filter((c) => c.ch !== SPACER && !/\s/.test(c.ch)).map((c) => c.ch)
           if (links.length) followText(links, para, next, placed, move ? { region: move.region, delta: move.delta } : null)
         })
-      if (move && form) this.drawShifted(pageIndex, form, move.region, move.delta)
+      if (move && piece) {
+        const page = this.doc.loadPage(pageIndex)
+        appendContent(this.doc, page.getObject(), this.placePiece(page, piece, mupdf.Matrix.translate(0, move.delta)))
+      }
       this.doc.endOperation()
     } catch (e) {
       this.doc.abandonOperation()
@@ -551,7 +593,10 @@ export class EditorDoc {
     const colL = Math.min(para.left, para.bbox[0])
     const colR = Math.max(para.right, para.bbox[2])
     const xOverlap = (b: Rect4) => Math.min(b[2], colR) - Math.max(b[0], colL)
-    const below = paragraphs.filter((p) => p.id !== para.id && p.bbox[1] >= para.bbox[3] - 1).sort((a, b) => a.bbox[1] - b.bbox[1])
+    // 行距紧的时候上下两行的字框会有一点重叠：看基线
+    const base = para.lines[para.lines.length - 1].baseline
+    const under = (p: Paragraph) => p.bbox[1] >= para.bbox[3] - 1 || p.lines[0].baseline - base > para.size * 0.8
+    const below = paragraphs.filter((p) => p.id !== para.id && under(p)).sort((a, b) => a.bbox[1] - b.bbox[1])
     const inCol = below.filter((p) => xOverlap(p.bbox) > (p.bbox[2] - p.bbox[0]) * 0.5)
     // 障碍：线条/图片（包住本段的背景色块除外）、横跨本栏但不属于本栏的段落
     const obs: Rect4[] = obstacles.filter((o) => xOverlap(o) > 0 && o[3] > para.bbox[3] && !(o[1] <= para.bbox[1] + 1 && o[3] >= para.bbox[3] - 1))
@@ -578,17 +623,20 @@ export class EditorDoc {
     // 本段（以及要跟着下移的内容）最多还能往下长多少
     // （下方内容已经贴着页面底部时为 0：不能再长，但原样大小总是放得下）
     const room = Math.max(0, limit - 1 - bottom)
-    if (Math.abs(delta) < 0.5 || !members.length) return { members: [], region: [0, 0, 0, 0], delta, room }
+    if (Math.abs(delta) < 0.5 || !members.length) return { members: [], region: [0, 0, 0, 0], core: [0, 0, 0, 0], delta, room }
 
     const x0 = Math.min(colL, ...members.map((m) => m.bbox[0])) - 2
     const x1 = Math.max(colR, ...members.map((m) => m.bbox[2])) + 2
     const y0 = (para.bbox[3] + members[0].bbox[1]) / 2
     const y1 = Math.min(bottom + 2, (bottom + limit) / 2)
-    return { members, region: [x0, y0, x1, y1], delta, room }
+    const lines = members.flatMap((m) => m.lines)
+    const top = Math.min(...lines.map((l) => l.bbox[1]))
+    const end = Math.max(...lines.map((l) => l.bbox[3]))
+    return { members, region: [x0, y0, x1, y1], core: [x0, Math.min(y0, top), x1, Math.max(y1, end)], delta, room }
   }
 
-  /** 把页面上 region 区域内的原始内容（保留原字体）复制成一个 Form XObject */
-  private captureRegion(pageIndex: number, region: Rect4): mupdf.PDFObject {
+  /** 截取页面上 region 区域内的文字（保留原字体） */
+  private captureRegion(pageIndex: number, region: Rect4): Piece {
     const page = this.doc.loadPage(pageIndex)
     const pageObj = page.getObject()
     const mb = pageObj.getInheritable("MediaBox")
@@ -606,14 +654,18 @@ export class EditorDoc {
         } else res.put(k, v)
       })
     // 不带 OCR 文字层（它不跟着移动；文字层按原位置保留）
-    const tmpRef = this.doc.addPage(mediabox, 0, res, readContents(pageObj, true))
+    const tmpRef = this.doc.addPage(mediabox, 0, res, readContents(pageObj, true) as unknown as string)
     this.doc.insertPage(-1, tmpRef)
     const ti = this.doc.countPages() - 1
     try {
       const tp = this.doc.loadPage(ti)
       const toTmp = mupdf.Matrix.concat(mupdf.Matrix.invert(page.getTransform()), tp.getTransform())
-      const [rx0, ry0, rx1, ry1] = transformRect(region, toTmp)
-      const [bx0, by0, bx1, by1] = tp.getBounds()
+      // 留一点余量：碰到边的字也会被删
+      const [rx0, ry0, rx1, ry1] = transformRect([region[0] - 0.3, region[1] - 0.3, region[2] + 0.3, region[3] + 0.3], toTmp)
+      // 页面外面也可能有（看不见的）字，一起去掉
+      const far = 1e4
+      const [px0, py0, px1, py1] = tp.getBounds()
+      const [bx0, by0, bx1, by1] = [px0 - far, py0 - far, px1 + far, py1 + far]
       const quads: number[][] = []
       const add = (a: number, b: number, c: number, d: number) => {
         if (c - a > 0.1 && d - b > 0.1) quads.push([a, b, c, b, a, d, c, d])
@@ -622,66 +674,96 @@ export class EditorDoc {
       add(bx0, ry1, bx1, by1)
       add(bx0, ry0, rx0, ry1)
       add(rx1, ry0, bx1, ry1)
-      if (quads.length) {
+      const wipe = (qs: number[][], images: number, art: number, text: number) => {
         const annot = tp.createAnnotation("Redact")
         annot.setRect([bx0, by0, bx1, by1])
-        annot.setQuadPoints(quads as unknown as mupdf.Quad[])
-        annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+        annot.setQuadPoints(qs as unknown as mupdf.Quad[])
+        annot.applyRedaction(0, images as 0, art as 0, text as 0)
       }
+      // 只要文字：要移动的范围里本来就没有线条、图片（有的话不会移动），铺在底下的大色块留在原处
+      wipe([[bx0, by0, bx1, by0, bx0, by1, bx1, by1]], mupdf.PDFPage.REDACT_IMAGE_REMOVE, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_TOUCHED, mupdf.PDFPage.REDACT_TEXT_NONE)
+      if (quads.length) wipe(quads, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE)
       const tpObj = this.doc.loadPage(ti).getObject()
-      return this.doc.addStream(readContents(tpObj), {
-        Type: "XObject",
-        Subtype: "Form",
-        BBox: mediabox,
-        Resources: tpObj.get("Resources"),
-      })
+      const own = tpObj.get("Resources")
+      return { content: cleanContent(readContents(tpObj), own), res: own, box: mediabox }
     } finally {
       this.doc.deletePage(ti)
     }
   }
 
-  /** 在页面上按 delta 平移绘制复制出来的区域（并裁剪到平移后的区域） */
-  private drawShifted(pageIndex: number, form: mupdf.PDFObject, region: Rect4, delta: number) {
-    const page = this.doc.loadPage(pageIndex)
-    const pageObj = page.getObject()
-    const res = ownResources(this.doc, pageObj)
-    let xo = res.get("XObject")
-    if (xo.isNull()) {
-      xo = this.doc.newDictionary()
-      res.put("XObject", xo)
-    }
-    let i = 1
-    while (!xo.get("PTX" + i).isNull()) i++
-    const name = "PTX" + i
-    xo.put(name, form)
+  /**
+   * 把截取下来的文字按 move（页面坐标）变换后画到页面上的内容。
+   * 直接并进页面内容，不包成图形（Form XObject）：同一页改很多次时图形会一层套一层，数量成倍增长
+   */
+  private placePiece(page: mupdf.PDFPage, piece: Piece, move: mupdf.Matrix): Uint8Array {
+    const res = ownResources(this.doc, page.getObject())
     const ctm = page.getTransform()
-    const inv = mupdf.Matrix.invert(ctm)
-    const m = mupdf.Matrix.concat(mupdf.Matrix.concat(ctm, mupdf.Matrix.translate(0, delta)), inv)
-    const [cx0, cy0, cx1, cy1] = transformRect([region[0], region[1] + delta, region[2], region[3] + delta], inv)
-    const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
-    appendContent(this.doc, pageObj, `q ${f(cx0)} ${f(cy0)} ${f(cx1 - cx0)} ${f(cy1 - cy0)} re W n ${m.map(f).join(" ")} cm /${name} Do Q\n`)
+    const m = mupdf.Matrix.concat(mupdf.Matrix.concat(ctm, move), mupdf.Matrix.invert(ctm))
+    const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(5).replace(/\.?0+$/, ""))
+    let body = adoptContent(this.doc, piece.content, piece.res, res)
+    if (!body) {
+      // 内容结构不规整，没法直接并进来：包成图形
+      let xo = res.get("XObject")
+      if (xo.isNull()) {
+        xo = this.doc.newDictionary()
+        res.put("XObject", xo)
+      }
+      let i = 1
+      while (!xo.get("PTX" + i).isNull()) i++
+      xo.put("PTX" + i, this.doc.addStream(piece.content, { Type: "XObject", Subtype: "Form", BBox: piece.box, Resources: piece.res }))
+      body = new TextEncoder().encode(`/PTX${i} Do`)
+    }
+    const enc = new TextEncoder()
+    return joinBytes([enc.encode(`q ${m.map(f).join(" ")} cm`), body, enc.encode("Q")])
   }
 
   /** 用 redaction 删除段落文字：只删文字，不动图片和线条 */
-  private redactParagraph(pageIndex: number, para: Paragraph, extra?: Rect4) {
+  private redactParagraph(pageIndex: number, para: Paragraph, move?: ShiftPlan | null) {
     const page = this.doc.loadPage(pageIndex)
     const annot = page.createAnnotation("Redact")
     const quads: number[][] = []
+    const others = this.paragraphs(pageIndex).paragraphs.filter((p) => p.id !== para.id).flatMap((p) => p.lines)
     for (const l of para.lines) {
       // 只覆盖每行中间一条带，避免误删上下相邻行的字
       const h = l.bbox[3] - l.bbox[1]
-      const x0 = l.bbox[0] - 0.5
-      const x1 = l.bbox[2] + 0.5
+      let x0 = l.bbox[0] - 0.5
+      let x1 = l.bbox[2] + 0.5
+      // 左右紧挨着的别的字（字框和这一行有重叠）不能碰到：让开它，但仍要碰到自己的首尾字
+      const first = l.chars[0]
+      const last = l.chars[l.chars.length - 1]
+      const right = (c: PChar) => c.wide ?? c.bbox[2]
+      for (const o of others) {
+        if (Math.abs(o.baseline - l.baseline) > l.size * 0.5 || o.ocr) continue
+        for (const c of o.chars) {
+          if (c.ox < first.ox && right(c) > x0) x0 = Math.min(right(c), right(first) - (right(first) - first.bbox[0]) * 0.3)
+          if (c.ox > last.ox && c.bbox[0] < x1) x1 = Math.max(c.bbox[0], last.bbox[0] + (right(last) - last.bbox[0]) * 0.3)
+        }
+      }
       const y0 = l.bbox[1] + h * 0.3
       const y1 = l.bbox[3] - h * 0.3
       quads.push([x0, y0, x1, y0, x0, y1, x1, y1])
     }
-    // 要移动的区域：原位置的文字也删掉（之后由复制出的 Form 在新位置绘制）
-    if (extra) quads.push([extra[0], extra[1], extra[2], extra[1], extra[0], extra[3], extra[2], extra[3]])
+    // 要移动的区域：原位置的文字也删掉（之后由复制出的 Form 在新位置绘制）。
+    // 从第一行的中间到最后一行的中间，免得碰到上下没有移动的字
+    let extra: Rect4 | undefined
+    if (move) {
+      const ls = move.members.flatMap((m) => m.lines)
+      const mid = ls.map((l) => (l.bbox[1] + l.bbox[3]) / 2)
+      extra = [move.region[0], Math.min(...mid) - 0.5, move.region[2], Math.max(...mid) + 0.5]
+      quads.push([extra[0], extra[1], extra[2], extra[1], extra[0], extra[3], extra[2], extra[3]])
+    }
     const all = extra ? [Math.min(para.bbox[0], extra[0]), Math.min(para.bbox[1], extra[1]), Math.max(para.bbox[2], extra[2]), Math.max(para.bbox[3], extra[3])] : para.bbox
     annot.setRect(all as unknown as mupdf.Rect)
     annot.setQuadPoints(quads as unknown as mupdf.Quad[])
     keepOcrLayer(this.doc, page, () => annot.applyRedaction(0, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE))
+    // 删完文字剩下的空壳清理掉（MuPDF 已把正文合成一个内容流）
+    const pageObj = this.doc.loadPage(pageIndex).getObject()
+    const list = contentStreams(pageObj)
+    const body = list.filter((s) => !isOcrStream(s))
+    if (body.length !== 1) return
+    const arr = this.doc.newArray()
+    for (const s of list) arr.push(s === body[0] ? this.doc.addStream(cleanContent(streamBytes(s), pageObj.getInheritable("Resources")), {}) : s)
+    pageObj.put("Contents", arr)
   }
 
   private fontRef(rs: RunStyle): mupdf.PDFObject {
@@ -744,7 +826,8 @@ export class EditorDoc {
 
     const inv = mupdf.Matrix.invert(page.getTransform())
     const f = (v: number) => (Math.abs(v) < 1e-6 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""))
-    const out: string[] = []
+    const enc = new TextEncoder()
+    const out: (string | Uint8Array)[] = []
     const placed: PlacedGlyph[] = []
     lines.forEach((line, li) => {
       if (!line.chars.length) return
@@ -775,6 +858,15 @@ export class EditorDoc {
         const ri = line.chars[k].style
         let e = k
         const rs = runStyles[ri]
+        if (rs.keep) {
+          // 原样搬过去的字：以基线上的原点对齐，字号变了跟着缩放
+          const { src, piece } = rs.keep
+          const s = rs.size / rs.baseSize
+          const x = x0 + line.chars[k].x + k * spacing
+          out.push(this.placePiece(page, piece!, [s, 0, 0, s, x - src.ox * s, baseline - src.oy * s]))
+          k++
+          continue
+        }
         const adv = (c: { ch: string }) => rs.font.advanceGlyph(rs.font.encodeCharacter(c.ch.codePointAt(0)!)) * rs.size * rs.hscale
         // 挤压过的标点处另起一段（位置和字体本身的字宽对不上）
         while (
@@ -807,7 +899,7 @@ export class EditorDoc {
         k = e
       }
     })
-    if (out.length) appendContent(this.doc, pageObj, out.join("\n") + "\n")
+    if (out.length) appendContent(this.doc, pageObj, joinBytes(out.map((v) => (typeof v === "string" ? enc.encode(v) : v))))
     return placed
   }
 
@@ -1274,6 +1366,12 @@ export class EditorDoc {
     let n = 0
     this.doc.beginOperation("涂黑")
     try {
+      // 有数字签名的文件打开时没有修正字框，这时要先修正，否则有的字删不掉
+      if (this.signatureCount()) {
+        mendType3(this.doc)
+        mupdf.emptyStore()
+        this.dropText()
+      }
       for (const a of areas) {
         if (!a.rects.length) continue
         const page = this.doc.loadPage(a.page)
@@ -1573,10 +1671,12 @@ export class EditorDoc {
     if (!want.length) return []
     const chars: { c: string; r: Rect4; line: number }[] = []
     let line = 0
+    const drawn = new Overprints<{ c: string; ox: number; oy: number }>()
     this.stext(i).walk({
       endLine: () => void line++,
-      onChar: (c, _o, _f, _s, q) => {
-        if (!/\s/.test(c)) chars.push({ c: c.toLowerCase(), r: quadRect(q), line })
+      onChar: (c, o, f, size, q) => {
+        if (/\s/.test(c) || drawn.twin({ c, ox: o[0], oy: o[1] }, size)) return
+        chars.push({ c: fixChar(c, f.getName()).toLowerCase(), r: quadRect(q), line })
       },
     })
     const out: Rect4[][] = []
@@ -2154,6 +2254,8 @@ export const MIN_COMPRESS = 0.85
 interface ShiftPlan {
   members: Paragraph[]
   region: Rect4
+  /** 要移动的那些行的范围（截取时外面的字去掉，里面的留下） */
+  core: Rect4
   delta: number
   room: number
   blocked?: string
@@ -2374,30 +2476,26 @@ export async function stampPreview(
 }
 
 /** 页面自己的 Resources（继承来的先复制一份到页面上） */
-function ownResources(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject): mupdf.PDFObject {
-  let res = pageObj.get("Resources")
-  if (res.isNull()) {
-    const inherited = pageObj.getInheritable("Resources")
-    res = doc.newDictionary()
-    if (!inherited.isNull()) inherited.forEach((v, k) => res.put(k, v))
-    pageObj.put("Resources", res)
-  }
-  return res
+function readContents(pageObj: mupdf.PDFObject, skipOcr = false): Uint8Array {
+  return joinBytes(contentStreams(pageObj).filter((v) => !(skipOcr && isOcrStream(v))).map(streamBytes))
 }
 
-function readContents(pageObj: mupdf.PDFObject, skipOcr = false): string {
-  const c = pageObj.get("Contents")
-  const parts: string[] = []
-  const add = (v: mupdf.PDFObject) => {
-    if (!(skipOcr && isOcrStream(v))) parts.push(v.readStream().asString())
-  }
-  if (c.isArray()) c.forEach(add)
-  else if (!c.isNull()) add(c)
-  return parts.join("\n")
+/** 段落里原来的某个字（同样的样式） */
+function findChar(para: Paragraph, c: string, style: number): PChar | undefined {
+  for (const l of para.lines) for (const ch of l.chars) if (ch.c === c && ch.style === style) return ch
+}
+
+/** 原样搬过去的字占多宽：到同一行下一个字的距离（挨着的话），否则按字框 */
+function keptAdvance(para: Paragraph, src: PChar): number {
+  const w = src.bbox[2] - src.bbox[0]
+  const l = para.lines.find((x) => x.chars.includes(src))
+  const next = l?.chars[l.chars.indexOf(src) + 1]
+  const d = next ? next.ox - src.ox : w
+  return d > w * 0.5 && d < w * 1.3 ? d : w
 }
 
 /** 在页面内容末尾追加一段内容流；原内容包在 q/Q 里，避免图形状态影响新内容 */
-function appendContent(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject, content: string) {
+function appendContent(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject, content: string | Uint8Array) {
   const contents = pageObj.get("Contents")
   const arr = doc.newArray()
   arr.push(doc.addStream("q\n", {}))

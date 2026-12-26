@@ -36,6 +36,8 @@ export interface PChar {
   bbox: Rect4
   ox: number
   oy: number
+  /** 字体里登记的字宽比实际间距大时，登记的右边界（bbox 已收到下一个字之前） */
+  wide?: number
 }
 
 export interface PLine {

@@ -2,6 +2,8 @@
 // MuPDF 打开时会自己修复交叉引用表，但页面清单（页面树）缺了、断了它不管，结果是 0 页或某一页读不出来。
 import { isFatal } from "./doclife.ts"
 import * as mupdf from "mupdf"
+import { countSignatures } from "./signatures.ts"
+import { streamBytes } from "./content.ts"
 
 type Obj = mupdf.PDFObject
 
@@ -20,6 +22,13 @@ const attempt = <T>(fn: () => T): T | undefined => {
  * 返回给用户看的说明，没有问题时为空串；一页都找不到时抛错。
  */
 export function mendPages(doc: mupdf.PDFDocument): string {
+  const note = mendPageList(doc)
+  // 有数字签名的文件不动它的内容（涂黑时再处理，见 EditorDoc.redact）
+  if (!attempt(() => countSignatures(doc))) mendType3(doc)
+  return note
+}
+
+function mendPageList(doc: mupdf.PDFDocument): string {
   const n = attempt(() => doc.countPages()) ?? -1
   let broken = n <= 0
   for (let i = 0; i < n && !broken; i++)
@@ -84,6 +93,81 @@ export function mendPages(doc: mupdf.PDFDocument): string {
   root.put("Pages", tree)
   if (attempt(() => doc.countPages()) !== pages.length) throw new Error("文件已损坏，修复不了")
   return `文件有损坏，找回了 ${pages.length} 页${missing ? `，另有 ${missing} 页读不出来` : ""}；请核对内容是否完整`
+}
+
+/**
+ * Type3 字体（字形是一个个小图案，不少打印驱动、在线转换工具会用）的字框常常没写对，字的高度成了 0：
+ * 选不中字，涂黑时只要没框到字的底线，字就删不掉、还能复制出来。按字形实际大小重新算出字框。
+ */
+export function mendType3(doc: mupdf.PDFDocument) {
+  const seen = new Set<number>()
+  const visit = (res: Obj, depth: number) => {
+    if (!res.isDictionary() || depth > 24) return
+    const fonts = res.get("Font")
+    if (fonts.isDictionary())
+      fonts.forEach((f) => {
+        if (!f.isIndirect() || seen.has(f.asIndirect())) return
+        seen.add(f.asIndirect())
+        attempt(() => f.isDictionary() && isName(f.get("Subtype"), "Type3") && fixType3Box(f))
+      })
+    const xo = res.get("XObject")
+    if (xo.isDictionary())
+      xo.forEach((v) => {
+        if (!v.isIndirect() || seen.has(v.asIndirect())) return
+        seen.add(v.asIndirect())
+        attempt(() => isName(v.get("Subtype"), "Form") && visit(v.get("Resources"), depth + 1))
+      })
+  }
+  const n = attempt(() => doc.countPages()) ?? 0
+  for (let i = 0; i < n; i++)
+    attempt(() => {
+      const res = doc.findPage(i).getInheritable("Resources")
+      if (res.isIndirect()) {
+        if (seen.has(res.asIndirect())) return
+        seen.add(res.asIndirect())
+      }
+      visit(res, 0)
+    })
+}
+
+function fixType3Box(font: Obj) {
+  const m = font.get("FontMatrix")
+  const b = font.get("FontBBox")
+  const nums = (o: Obj, k: number) => (o.isArray() && o.length === k ? Array.from({ length: k }, (_, i) => o.get(i).asNumber()) : null)
+  const mat = nums(m, 6)
+  if (!mat || Math.abs(mat[3]) < 1e-9) return
+  const box = nums(b, 4)
+  // 字高有字号的三成以上就算正常
+  if (box && Math.abs((box[3] - box[1]) * mat[3]) > 0.3) return
+  let y0 = Infinity
+  let y1 = -Infinity
+  let x0 = 0
+  let x1 = 0
+  let left = 60 // 看几十个字形就够了
+  const procs = font.get("CharProcs")
+  if (procs.isDictionary())
+    procs.forEach((s) => {
+      if (left <= 0 || !s.isStream()) return
+      left--
+      const head = String.fromCharCode(...streamBytes(s).subarray(0, 200))
+      const d1 = /^\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+d1\b/.exec(head)
+      if (!d1) return
+      const v = d1.slice(1, 7).map(Number)
+      if (!v.every(Number.isFinite)) return
+      x0 = Math.min(x0, v[2], v[4])
+      x1 = Math.max(x1, v[0], v[2], v[4])
+      y0 = Math.min(y0, v[3], v[5])
+      y1 = Math.max(y1, v[3], v[5])
+    })
+  // 字形没写大小、或者全是很矮的符号：按一般的字框（底线上 0.88、下 0.12）
+  const up = 0.88 / mat[3]
+  const down = -0.12 / mat[3]
+  if (!((y1 - y0) * Math.abs(mat[3]) > 0.3)) {
+    y0 = Math.min(y0, up, down)
+    y1 = Math.max(y1, up, down)
+  }
+  if (x1 <= x0) x1 = x0 + 1 / Math.abs(mat[0] || mat[3])
+  font.put("FontBBox", [x0, y0, x1, y1])
 }
 
 /** 批注清单里指向不存在的对象的项会让涂黑等操作出错，去掉 */

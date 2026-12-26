@@ -1,5 +1,6 @@
 // 从 mupdf 结构化文字中提取行，并把行合并成段落。
 import * as mupdf from "mupdf"
+import { fixChar, Overprints } from "./fixchar.ts"
 import type { Align, CharStyle, PChar, PLine, PageParagraphs, Paragraph, Rect4, RGB } from "./types.ts"
 
 export const STEXT_OPTIONS = "inhibit-spaces"
@@ -34,6 +35,17 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
   const lines: PLine[] = []
   let cur: PChar[] | null = null
   let horizontal = true
+  const drawn = new Overprints<PChar>()
+  const styleIndex = (style: CharStyle) => {
+    const k = styleKey(style)
+    let si = index.get(k)
+    if (si === undefined) {
+      si = styles.length
+      styles.push(style)
+      index.set(k, si)
+    }
+    return si
+  }
   st.walk({
     beginLine(_bbox, wmode, dir) {
       cur = []
@@ -62,26 +74,30 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
         style.hscale = Math.round(hs * 100) / 100
         style.size = Math.round((size / Math.sqrt(hs)) * 100) / 100
       }
-      const k = styleKey(style)
-      let si = index.get(k)
-      if (si === undefined) {
-        si = styles.length
-        styles.push(style)
-        index.set(k, si)
-      }
+      c = fixChar(c, name)
       const xs = [quad[0], quad[2], quad[4], quad[6]]
       const ys = [quad[1], quad[3], quad[5], quad[7]]
-      cur.push({
+      const ch: PChar = {
         c,
-        style: si,
+        style: styleIndex(style),
         bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
         ox: origin[0],
         oy: origin[1],
-      })
+      }
+      if (!/\s/.test(c) && !name.endsWith("PDFToolGlyphLess")) {
+        const twin = drawn.twin(ch, style.size, (t) => sameLook(styles[t.style], style))
+        if (twin) {
+          // 错开着叠画几遍的，是粗体
+          const st = styles[twin.style]
+          if (!st.bold && Math.hypot(twin.ox - ch.ox, twin.oy - ch.oy) > style.size * 0.008) twin.style = styleIndex({ ...st, bold: true, stroke: undefined })
+          return
+        }
+      }
+      cur.push(ch)
     },
     endLine() {
       if (cur && cur.length && horizontal) {
-        const chars = cur.filter((ch) => ch.c !== "\n")
+        const chars = addWordSpaces(clipWide(cur.filter((ch) => ch.c !== "\n"), styles), styles)
         evenOcrSizes(chars, styles, index)
         // MuPDF 会把紧挨着的表格单元格文字合成一行，这里按竖线和大间距再切开
         for (const seg of splitAtRules(chars, styles, vectors)) lines.push(makeLine(seg, styles))
@@ -91,6 +107,49 @@ export function extractLines(page: mupdf.Page, skipOcr = false): PageText {
   })
   st.destroy()
   return { styles, lines, vectors, images, fills }
+}
+
+/** 字号、颜色相同（叠着画的字） */
+const sameLook = (a: CharStyle, b: CharStyle) => Math.abs(a.size - b.size) < 0.05 && a.color.every((v, i) => Math.abs(v - b.color[i]) < 0.02)
+
+/** 有的字体（方正的外文、标点）登记的字宽是全角，实际按半角排：字框收到下一个字之前，不和它重叠 */
+function clipWide(chars: PChar[], styles: CharStyle[]): PChar[] {
+  for (let i = 0; i + 1 < chars.length; i++) {
+    const a = chars[i]
+    const size = styles[a.style].size
+    const next = chars[i + 1].ox
+    if (next > a.ox + size * 0.2 && next < a.bbox[2] - size * 0.08 && !styles[a.style].font.endsWith("PDFToolGlyphLess")) {
+      a.wide = a.bbox[2]
+      a.bbox = [a.bbox[0], a.bbox[1], next, a.bbox[3]]
+    }
+  }
+  return chars
+}
+
+/**
+ * 有些 PDF 的英文单词之间没有空格字符，只是把下一个词往后挪：按间隙补上空格。
+ * 和这一行英文字母之间平常的间隙比（字距整体拉开的不算）。
+ */
+function addWordSpaces(chars: PChar[], styles: CharStyle[]): PChar[] {
+  const word = /[A-Za-z0-9]/
+  const gaps: number[] = []
+  for (let i = 1; i < chars.length; i++) if (word.test(chars[i - 1].c) && word.test(chars[i].c)) gaps.push(chars[i].bbox[0] - chars[i - 1].bbox[2])
+  if (!gaps.length) return chars
+  const usual = Math.max(0, median(gaps))
+  const out: PChar[] = []
+  chars.forEach((b, i) => {
+    const a = chars[i - 1]
+    if (a && /[A-Za-z0-9,.;:!?)%’”]/.test(a.c) && /[A-Za-z0-9(“‘]/.test(b.c)) {
+      const size = Math.min(styles[a.style].size, styles[b.style].size)
+      const gap = b.bbox[0] - a.bbox[2]
+      // 小数点、千分位后面空得多一点是字体的原因；OCR 的字宽是估计的，不看
+      const inNumber = /[,.:]/.test(a.c) && /\d/.test(b.c) && /\d/.test(chars[i - 2]?.c ?? "")
+      if (gap - usual > size * 0.16 && !inNumber && !styles[a.style].font.endsWith("PDFToolGlyphLess"))
+        out.push({ c: " ", style: a.style, bbox: [a.bbox[2], a.bbox[1], b.bbox[0], a.bbox[3]], ox: a.bbox[2], oy: a.oy })
+    }
+    out.push(b)
+  })
+  return out
 }
 
 /** 路径是不是一个横平竖直的矩形（4 个角，或 5 个点首尾相同） */

@@ -1,4 +1,5 @@
 import * as mupdf from "mupdf"
+import { keepStrokeWidths, OCR_MARK } from "./content.ts"
 
 // 缺失的对象再往下取，结果仍是「空」（mupdf.js 原来会抛空指针）：损坏的文件常缺中间某一层
 const none = mupdf.PDFObject.Null
@@ -58,7 +59,10 @@ export function trackPages<T extends mupdf.PDFDocument>(doc: T): T {
     // 所有会改写页面内容的操作都从加「Redact」标记开始
     const create = p.createAnnotation.bind(p)
     p.createAnnotation = (type) => {
-      if (type === "Redact" && formLoop(p.getObject())) throw new Error("这一页的图形互相引用成了死循环（文件有问题），只能查看，不能修改")
+      if (type === "Redact") {
+        if (formLoop(p.getObject())) throw new Error("这一页的图形互相引用成了死循环（文件有问题），只能查看，不能修改")
+        keepStrokeWidths(doc, p.getObject(), (s) => !s.get(OCR_MARK).isNull())
+      }
       return create(type)
     }
     return p

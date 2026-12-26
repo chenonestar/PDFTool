@@ -3,6 +3,7 @@
 // 字体用 Tesseract 的 GlyphLessFont 做法：嵌入一个只有空字形的小 TrueType 字体，
 // 编码 Identity-H，字码就是 Unicode（BMP），所有 CID 都映射到空字形，ToUnicode 原样映射回 Unicode。
 // 每个字单独用 Tm 定位、缩放到它在图上的位置和大小，选中时高亮和图上的字对得上。
+import { OCR_MARK } from "./content.ts"
 import * as mupdf from "mupdf"
 import { joinParagraph, ocrParagraphs, recognize, type OcrBackend } from "./ocr.ts"
 import { addResource } from "./stamp.ts"
@@ -20,7 +21,7 @@ export interface PageOcrLine {
 }
 
 /** 文字层内容流的标记（流字典里的键），重新识别或删除时据此找到 */
-const MARK = "PDFToolOCR"
+const MARK = OCR_MARK
 const FONT_NAME = "PDFToolGlyphLess"
 
 // Tesseract 的 pdf.ttf（Apache-2.0）：572 字节，两个字形（.notdef 和空字形），ascent 1em、descent ≈ 0
