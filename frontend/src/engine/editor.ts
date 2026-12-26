@@ -1676,7 +1676,7 @@ export class EditorDoc {
       endLine: () => void line++,
       onChar: (c, o, f, size, q) => {
         if (/\s/.test(c) || drawn.twin({ c, ox: o[0], oy: o[1] }, size)) return
-        chars.push({ c: fixChar(c, f.getName()).toLowerCase(), r: quadRect(q), line })
+        chars.push({ c: (/[!-~\u4e00-\u9fff]/.test(c) ? c : fixChar(c, f.getName())).toLowerCase(), r: quadRect(q), line })
       },
     })
     const out: Rect4[][] = []

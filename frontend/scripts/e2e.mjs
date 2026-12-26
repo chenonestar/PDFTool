@@ -1585,6 +1585,7 @@ if (part("表单：创建、修改、删除；导入导出、重置、固化")) 
   await page.getByTestId("form-add-radio").click()
   await act(() => page.mouse.click(...at(100, 690)), /已添加单选按钮/)
   await act(() => page.mouse.click(...at(140, 690)), /已添加单选按钮/)
+  await boxes("单选组1").nth(1).waitFor({ timeout: 5000 }).catch(() => {}) // 等页面上的框刷新
   check((await boxes("单选组1").count()) === 2, "连续加的两个单选按钮是同一组")
   check((await page.getByTestId("form-prop-onstate").inputValue()) === "2", "第二个单选按钮的选中值是 2")
   // 下拉框：拖出一个框，改选项、默认值

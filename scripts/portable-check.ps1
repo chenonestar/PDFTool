@@ -136,7 +136,7 @@ $ro = Join-Path $env:SystemDrive "PDFTool-readonly"
 Remove-Item -Recurse -Force $ro -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $ro | Out-Null
 Copy-Item (Join-Path $work "PDFTool.exe") $ro
-& icacls.exe $ro /deny "$($env:USERNAME):(OI)(CI)(W)" | Out-Null
+& icacls.exe $ro /deny "$($env:USERNAME):(OI)(CI)(WD,AD,WA,WEA)" | Out-Null
 $r = Start-Process -FilePath (Join-Path $ro "PDFTool.exe") -PassThru
 $msg = ""
 for ($i = 0; $i -lt 15 -and -not $msg; $i++) { Start-Sleep 1; $r.Refresh(); if ($r.HasExited) { break }; $msg = $r.MainWindowTitle }

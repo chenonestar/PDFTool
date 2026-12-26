@@ -41,12 +41,16 @@ export class Overprints<T extends { c: string; ox: number; oy: number }> {
 
   /** 已经在（几乎）同一位置画过的同一个字；没有时记下这个字 */
   twin(ch: T, size: number, same: (t: T) => boolean = () => true): T | undefined {
-    const cx = Math.round(ch.ox / 4)
-    const cy = Math.round(ch.oy / 4)
-    for (let gx = cx - 1; gx <= cx + 1; gx++)
-      for (let gy = cy - 1; gy <= cy + 1; gy++)
-        for (const t of this.cells.get(gx * 65536 + gy) ?? []) if (t.c === ch.c && Math.hypot(t.ox - ch.ox, t.oy - ch.oy) < size * 0.08 && same(t)) return t
-    const key = cx * 65536 + cy
+    const d = size * 0.08
+    // 只查可能重合的格子（一般就一个）
+    const x1 = Math.floor((ch.ox + d) / 4)
+    const y1 = Math.floor((ch.oy + d) / 4)
+    for (let gx = Math.floor((ch.ox - d) / 4); gx <= x1; gx++)
+      for (let gy = Math.floor((ch.oy - d) / 4); gy <= y1; gy++) {
+        const cell = this.cells.get(gx * 65536 + gy)
+        if (cell) for (const t of cell) if (t.c === ch.c && Math.hypot(t.ox - ch.ox, t.oy - ch.oy) < d && same(t)) return t
+      }
+    const key = Math.floor(ch.ox / 4) * 65536 + Math.floor(ch.oy / 4)
     const cell = this.cells.get(key)
     if (cell) cell.push(ch)
     else this.cells.set(key, [ch])
