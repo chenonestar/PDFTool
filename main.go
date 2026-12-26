@@ -20,7 +20,7 @@ import (
 )
 
 // Version 是程序版本，与 wails.json 的 productVersion 一致。
-const Version = "0.8.5"
+const Version = "1.0.0"
 
 //go:embed all:frontend/dist
 var assets embed.FS

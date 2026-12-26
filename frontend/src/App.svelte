@@ -41,6 +41,7 @@
   import { annotForm, ensureAnnotFont, rememberAnnot, rgbOf, styleOf, type AnnotEdit, type AnnotOps, type AnnotSub } from "./lib/annot.svelte"
   import SignPad from "./lib/SignPad.svelte"
   import About from "./lib/About.svelte"
+  import Help from "./lib/Help.svelte"
   import EditMenu from "./lib/EditMenu.svelte"
   import { addToLibrary, cleanImage, decodeImageFile, hasAlpha, today } from "./lib/library.svelte"
   import type { AnnotEntry, AnnotStyle, AnnotView } from "./engine/annots.ts"
@@ -855,6 +856,7 @@
 
   let signPad = $state(false)
   let aboutOpen = $state(false)
+  let helpOpen = $state(false)
 
   function signSaved(name: string) {
     signPad = false
@@ -1651,7 +1653,7 @@
   // ---------- 快捷键 ----------
 
   function onkey(e: KeyboardEvent) {
-    if (signPad || aboutOpen) return // 对话框自己处理按键
+    if (signPad || aboutOpen || helpOpen) return // 对话框自己处理按键
     if (flattenAsk) {
       if (e.key === "Escape") flattenAsk = null
       return
@@ -1677,7 +1679,9 @@
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
     const mod = e.ctrlKey || e.metaKey
     const k = e.key.toLowerCase()
-    if (mod && k === "f") {
+    if (k === "f1") {
+      helpOpen = true
+    } else if (mod && k === "f") {
       openSearch()
     } else if (mod && k === "p") {
       openPrint()
@@ -1966,6 +1970,7 @@
     >
     <button onclick={openSettings} title="设置" data-testid="settings-btn">设置</button>
     <button onclick={() => (aboutOpen = true)} title="关于 PDFTool：版本、数据目录、开源组件" data-testid="about-btn">关于</button>
+    <button onclick={() => (helpOpen = true)} title="使用说明 (F1)" data-testid="help-btn">说明</button>
   </header>
 
   {#if tabs.length}
@@ -2181,7 +2186,7 @@
             <button class="rclear" onclick={() => forgetRecent()}>清除最近打开</button>
           </div>
         {/if}
-        <p class="keys">Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+W 关闭标签</p>
+        <p class="keys">Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+W 关闭标签 · F1 使用说明</p>
       </div>
     {/if}
   </div>
@@ -2199,7 +2204,17 @@
 {/if}
 
 {#if aboutOpen}
-  <About onclose={() => (aboutOpen = false)} />
+  <About
+    onclose={() => (aboutOpen = false)}
+    onhelp={() => {
+      aboutOpen = false
+      helpOpen = true
+    }}
+  />
+{/if}
+
+{#if helpOpen}
+  <Help onclose={() => (helpOpen = false)} />
 {/if}
 
 <EditMenu pageText={selection?.text ?? ""} oncopypage={copySelection} />

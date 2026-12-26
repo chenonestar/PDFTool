@@ -167,3 +167,26 @@ func TestWriteNewNumbersDuplicates(t *testing.T) {
 		t.Fatalf("fresh: %q %v", p4, err)
 	}
 }
+
+func TestBackupSameNameSameSecond(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		sub := filepath.Join(dir, fmt.Sprint(i))
+		os.Mkdir(sub, 0o755)
+		p := filepath.Join(sub, "合同.pdf")
+		os.WriteFile(p, []byte(fmt.Sprint("原文", i)), 0o644)
+		b, err := s.Save(p, strings.NewReader("新"))
+		if err != nil || seen[b] {
+			t.Fatalf("第 %d 份备份：%q %v", i, b, err)
+		}
+		seen[b] = true
+		if got, _ := os.ReadFile(b); string(got) != fmt.Sprint("原文", i) {
+			t.Fatalf("备份内容 %q", got)
+		}
+	}
+}

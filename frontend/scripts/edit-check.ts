@@ -1,4 +1,5 @@
 // 阶段 0 端到端检查：段落编辑 → 撤销/重做 → 保存 → 重新打开验证，并输出前后对比图。
+import { spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import * as mupdf from "mupdf"
@@ -7,6 +8,34 @@ import { openError } from "../src/engine/badfile.ts"
 import * as toolbox from "../src/engine/toolbox.ts"
 import { FontResolver, httpFontProvider } from "../src/engine/fonts.ts"
 import { httpOcrBackend } from "../src/engine/ocr.ts"
+
+// 各部分互不依赖，轮流分给 4 个进程同时跑；PART 是进程自己的编号
+const PARTS = 4
+if (process.env.PART === undefined) {
+  const codes = await Promise.all(
+    Array.from({ length: PARTS }, async (_, k) => {
+      const child = spawn(process.execPath, [import.meta.filename], { env: { ...process.env, PART: String(k) } })
+      let log = ""
+      child.stdout.on("data", (d) => (log += d))
+      child.stderr.on("data", (d) => (log += d))
+      const code = await new Promise<number>((r) => child.on("exit", (c) => r(c ?? 1)))
+      console.log(log.trimEnd())
+      return code
+    }),
+  )
+  console.log(codes.some(Boolean) ? "\n有失败的项目" : "\n全部通过")
+  process.exit(codes.some(Boolean) ? 1 : 0)
+}
+let nth = 0
+let since = Date.now()
+function part() {
+  if (nth) lap()
+  since = Date.now()
+  return nth++ % PARTS === Number(process.env.PART)
+}
+function lap() {
+  if ((nth - 1) % PARTS === Number(process.env.PART)) console.log(`  （第 ${nth} 部分：${((Date.now() - since) / 1000).toFixed(1)} 秒）`)
+}
 
 const S = "../testdata/samples/"
 const OUT = "../testdata/out/"
@@ -100,7 +129,7 @@ async function run(file: string, cases: Case[], password = "") {
   check(!d.dirty, "保存后不再标记为未保存")
 }
 
-await run("01-通知-混合字体.pdf", [
+if (part()) await run("01-通知-混合字体.pdf", [
   { id: 0, find: "关于开展文档处理效率提升工作的通知", replace: "关于提升文档效率的通知", note: "居中标题改短" },
   { id: 1, find: "年度工作部署", replace: "2027年度重点工作部署和技术规划", note: "两端对齐段落加长" },
   { id: 3, find: "签字确认", replace: "签字并加盖公章确认", note: "混合样式段落（粗体/红色）" },
@@ -109,21 +138,21 @@ await run("01-通知-混合字体.pdf", [
   { id: 0, find: "请各单位于11月30日前", replace: "!删除", note: "删除整段", expect: { moved: true } },
   { id: 0, find: "认真组织实施", replace: "认真组织实施，并于每月底前汇总上报执行情况，由办公室统一督办", note: "段落加长一行", expect: { moved: true } },
 ])
-await run("02-表格.pdf", [
+if (part()) await run("02-表格.pdf", [
   { id: 8, find: "笔记本电脑", replace: "高性能笔记本电脑（含扩展坞）", note: "表格单元格加长", expect: { shrink: true } },
   { id: 10, find: "6,800", replace: "7,200", note: "改数字" },
   { id: 1, find: "金额单位为元", replace: "金额单位为人民币元", note: "表格上方正文" },
 ])
-await run("03-双栏.pdf", [
+if (part()) await run("03-双栏.pdf", [
   { id: 2, find: "华东、华南两个区域", replace: "华东、华南、西南三个区域", note: "双栏左栏段落" },
   { id: 12, find: "仍有提升空间", replace: "仍有较大提升空间", note: "双栏右栏段落" },
 ])
-await run("06-加密-密码1234.pdf", [
+if (part()) await run("06-加密-密码1234.pdf", [
   { id: 1, find: "现将有关事项通知如下", replace: "现将相关事项通知如下", note: "加密文件改字" },
 ], "1234")
 
-console.log("== 红章导出与屏幕批注移动")
-{
+if (part()) {
+  console.log("== 红章导出与屏幕批注移动")
   const file = S + "10-红章.pdf"
   // 导出的 PNG 里，红章圆环上的像素应为红色、四角透明
   const ringPixel = (bytes: Uint8Array) => {
@@ -159,8 +188,8 @@ console.log("== 红章导出与屏幕批注移动")
   check(moved, "屏幕批注可以移动")
 }
 
-console.log("== 页面操作")
-{
+if (part()) {
+  console.log("== 页面操作")
   const d = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
   d.ready()
   const head = (i: number) => d.doc.loadPage(i).toStructuredText("").asText().split("\n")[0].trim()
@@ -244,8 +273,8 @@ console.log("== 页面操作")
   check(d2.pageCount === n0 - 1 && d2.doc.loadPage(0).getObject().getInheritable("Rotate").asNumber() === 180, "删除、旋转后保存，重新打开后一致")
 }
 
-console.log("== 书签编辑")
-{
+if (part()) {
+  console.log("== 书签编辑")
   const d = new EditorDoc(fs.readFileSync(S + "07-大文件-600页.pdf"), fonts)
   d.ready()
   const o0 = d.outline()
@@ -278,8 +307,8 @@ console.log("== 书签编辑")
   check(o2.length === 1 && o2[0].title === "从头建的书签" && o2[0].page === 9, "新建书签保存后重新打开一致")
 }
 
-console.log("== 裁剪页面")
-{
+if (part()) {
+  console.log("== 裁剪页面")
   const d = new EditorDoc(fs.readFileSync(S + "08-横向纵向混排.pdf"), fonts)
   d.ready()
   const sz = (i: number) => {
@@ -321,8 +350,8 @@ console.log("== 裁剪页面")
   check(Math.round(b2[2] - b2[0]) === 180 && Math.round(b2[3] - b2[1]) === 180, "裁剪后保存，重新打开后一致")
 }
 
-console.log("== 工具箱：合并、拆分")
-{
+if (part()) {
+  console.log("== 工具箱：合并、拆分")
   const open = (name: string, pw = "") => {
     const f = toolbox.openFile(fs.readFileSync(S + name))
     return f.needsPassword ? toolbox.authFile(f.fid, pw)! : f
@@ -372,8 +401,8 @@ console.log("== 工具箱：合并、拆分")
   for (const f of [a, b, c]) toolbox.closeFile(f.fid)
 }
 
-console.log("== 水印、页码 / 页眉页脚")
-{
+if (part()) {
+  console.log("== 水印、页码 / 页眉页脚")
   // 用 IPAGothic：AR PL UMing 里空格、数字和一些扩展汉字共用字形，复制出来的文字不对（Windows 的宋体没有这个问题）
   const cjk = fonts.choices().find((f) => /^IPAGothic$/.test(f.family)) ?? fonts.choices().find((f) => f.cjk)!
   const latin = fonts.choices().find((f) => !f.cjk && /dejavu sans$|liberation sans$|arial$/i.test(f.family))
@@ -482,8 +511,8 @@ console.log("== 水印、页码 / 页眉页脚")
   toolbox.closeFile(enc.fid)
 }
 
-console.log("== 压缩、加密 / 解密")
-{
+if (part()) {
+  console.log("== 压缩、加密 / 解密")
   const open = (bytes: Uint8Array, pw = "") => {
     const f = toolbox.openFile(bytes)
     return f.needsPassword ? toolbox.authFile(f.fid, pw) : f
@@ -547,8 +576,8 @@ console.log("== 压缩、加密 / 解密")
   for (const f of [scan, big, enc, doc, r]) toolbox.closeFile(f.fid)
 }
 
-console.log("== 批注：文字标记")
-{
+if (part()) {
+  console.log("== 批注：文字标记")
   const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
   d.ready()
   const sel = d.select(0, [100, 118], [420, 118])
@@ -584,8 +613,8 @@ console.log("== 批注：文字标记")
   check(types.includes("Stamp") && !types.includes("Link") && !types.includes("Popup"), `已有批注：${types.join("、")}`)
 }
 
-console.log("== 批注：绘图")
-{
+if (part()) {
+  console.log("== 批注：绘图")
   const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
   d.ready()
   const near = (a: number[], b: number[], tol = 3) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < tol)
@@ -637,8 +666,8 @@ console.log("== 批注：绘图")
   check(d2.annots(0).length === 6 && pageText(d2.doc, 0) === pageText(new mupdf.PDFDocument(fs.readFileSync(S + "01-通知-混合字体.pdf")), 0), "保存后图形都在，正文不变")
 }
 
-console.log("== 批注：文本框、便签")
-{
+if (part()) {
+  console.log("== 批注：文本框、便签")
   const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
   d.ready()
   const near = (a: number[], b: number[], tol = 3) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < tol)
@@ -714,8 +743,8 @@ console.log("== 批注：文本框、便签")
   fs.writeFileSync(path.join(OUT, "图章放大.png"), red.renderImage(0, 1))
 }
 
-console.log("== 批注：图片、签名、图章")
-{
+if (part()) {
+  console.log("== 批注：图片、签名、图章")
   const zlib = await import("node:zlib")
   // 生成测试用 PNG：左半边不透明的红色，右半边全透明
   const makePNG = (w: number, h: number, px: (x: number, y: number) => number[]) => {
@@ -835,8 +864,8 @@ console.log("== 批注：图片、签名、图章")
   fs.writeFileSync(path.join(OUT, "图片-旋转页.png"), r.renderImage(0, 1))
 }
 
-console.log("== 批注：列表、固化")
-{
+if (part()) {
+  console.log("== 批注：列表、固化")
   // 页面渲染成像素（含批注），比较固化前后
   const pix = (doc: mupdf.PDFDocument, i = 0) => {
     const pm = doc.loadPage(i).toPixmap(mupdf.Matrix.scale(1.5, 1.5), mupdf.ColorSpace.DeviceRGB, false, true)
@@ -916,8 +945,8 @@ console.log("== 批注：列表、固化")
   check(red.allAnnots().length === 0, "固化后批注列表为空")
 }
 
-console.log("== 表单：填写")
-{
+if (part()) {
+  console.log("== 表单：填写")
   const d = new EditorDoc(fs.readFileSync(S + "05-表单.pdf"), fonts)
   d.ready()
   // 测试用：直接改文件（要在一次操作里）
@@ -1013,8 +1042,8 @@ console.log("== 表单：填写")
   check(sig.formCounts().length === 0, "只有电子签章（签名域）的文件不算有表单")
 }
 
-console.log("== 表单：创建、修改、删除")
-{
+if (part()) {
+  console.log("== 表单：创建、修改、删除")
   const d = new EditorDoc(fs.readFileSync(S + "01-通知-混合字体.pdf"), fonts)
   d.ready()
   const fv = (id: number, page = 0) => d.fields(page).find((f) => f.id === id)!
@@ -1105,8 +1134,8 @@ console.log("== 表单：创建、修改、删除")
   check(apText(sd.doc, sf.find((f) => f.name === "名字")!.id) === "张三丰", "保存后：中文外观还在")
 }
 
-console.log("== 表单：重置、导入导出、固化")
-{
+if (part()) {
+  console.log("== 表单：重置、导入导出、固化")
   const d = new EditorDoc(fs.readFileSync(S + "05-表单.pdf"), fonts)
   d.ready()
   const by = (n: string, k = 0) => d.fields(0).filter((f) => f.name === n)[k]
@@ -1168,7 +1197,7 @@ console.log("== 表单：重置、导入导出、固化")
   check(sd.fields(0).length === 0 && pageText(sd, 0).includes("赵六"), "保存后：没有表单，字在页面里")
 }
 
-{
+if (part()) {
   console.log("== 格式转换：PDF 转图片、PDF 转文字、图片转 PDF")
   const { pageText, pageImage, imagesToPdf, imageThumb, exifOrientation, DEFAULT_IMAGE_PAGE } = await import("../src/engine/convert.ts")
   // 文字：双栏先左后右，段内的行合成一行
@@ -1303,7 +1332,7 @@ console.log("== 表单：重置、导入导出、固化")
   check(bad.includes("坏.png") && bad.includes("无法读取"), "读不了的图片：" + bad)
 }
 
-{
+if (part()) {
   console.log("== OCR：可搜索 PDF、区域识别")
   const API = process.env.API ?? "http://127.0.0.1:34115"
   const st = await (await fetch(API + "/api/ocr/status?load=1")).json()
@@ -1530,7 +1559,7 @@ console.log("== 表单：重置、导入导出、固化")
   }
 }
 
-{
+if (part()) {
   console.log("== PDF 转 Word")
   const { pdfToDocx } = await import("../src/engine/docx.ts")
   const zlib = await import("node:zlib")
@@ -1642,8 +1671,8 @@ console.log("== 表单：重置、导入导出、固化")
   } else console.log("  （没有 LibreOffice，跳过往返检查）")
 }
 
-console.log("== 数字签名：增量保存保留签名")
-{
+if (part()) {
+  console.log("== 数字签名：增量保存保留签名")
   const file = fs.readFileSync(path.join(S, "../manual/08-数字签名.pdf"))
   const orig = new Uint8Array(file)
   // 原文件的字节原样在开头 = 签名覆盖的内容没动，签名保持有效
@@ -1683,8 +1712,8 @@ console.log("== 数字签名：增量保存保留签名")
   check(plain.signatureCount() === 0 && plain.rewriteReason() === "", "只有红章图片、没有签名值的不算数字签名")
 }
 
-console.log("== 损坏的文件")
-{
+if (part()) {
+  console.log("== 损坏的文件")
   const D = path.join(S, "../manual/08-损坏文件")
   const bytes = (n: string) => new Uint8Array(fs.readFileSync(path.join(D, fs.readdirSync(D).find((f) => f.startsWith(n))!)))
   const failOpen = (n: string) => {
@@ -1724,8 +1753,8 @@ console.log("== 损坏的文件")
   toolbox.closeFile(f.fid)
 }
 
-console.log("== 链接：读取、改文字时跟着走")
-{
+if (part()) {
+  console.log("== 链接：读取、改文字时跟着走")
   const file = path.join(S, "../manual/08-链接.pdf")
   const load = (f = file) => {
     const d = new EditorDoc(new Uint8Array(fs.readFileSync(f)), fonts)
@@ -1905,5 +1934,6 @@ console.log("== 链接：读取、改文字时跟着走")
   check(sd.signatureCount() === 0 && looksSame(pix(sg, 0), pix(sd.doc, 0)), "插入签过名的页：章看得见，不再带失效的签名")
 }
 
+lap()
 console.log(failures ? `\n失败 ${failures} 项` : "\n全部通过")
 process.exit(failures ? 1 : 0)

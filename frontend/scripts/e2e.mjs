@@ -1,16 +1,42 @@
 // 浏览器端到端测试：用 Playwright 驱动 frontend/dist（由 Go 开发服务器提供 /api/）。
 import { createRequire } from "node:module"
 const { chromium } = createRequire(import.meta.url)("playwright") // 使用环境中预装的 Playwright
+import { execFileSync, spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 
 const ROOT = path.resolve(import.meta.dirname, "../..")
 const OUT = path.join(ROOT, "testdata/out/e2e")
-const BASE = process.env.BASE ?? "http://127.0.0.1:34115"
-fs.rmSync(OUT, { recursive: true, force: true })
-fs.mkdirSync(OUT, { recursive: true })
+
+// 不带 PART 时：清空输出目录，把各部分平均分给几个进程同时跑，每个进程用自己的开发服务器和数据目录。
+// 只跑名称里带某个词的部分：ONLY=涂黑 npm run test:e2e（依赖前面部分的要一起选，见 PLAN）
+const PARTS = process.env.ONLY ? 1 : 4
+if (process.env.PART === undefined) {
+  fs.rmSync(OUT, { recursive: true, force: true })
+  fs.mkdirSync(OUT, { recursive: true })
+  const server = path.join(OUT, "devserver")
+  execFileSync("go", ["build", "-o", server, "./cmd/devserver"], { cwd: ROOT, stdio: "inherit" })
+  const codes = await Promise.all(
+    Array.from({ length: PARTS }, async (_, k) => {
+      const addr = `127.0.0.1:${34120 + k}`
+      const srv = spawn(server, ["-addr", addr, "-data", path.join(OUT, `data${k}`)], { cwd: ROOT, stdio: "ignore" })
+      for (let i = 0; i < 100 && !(await fetch(`http://${addr}/`).then((r) => r.ok).catch(() => false)); i++) await new Promise((r) => setTimeout(r, 100))
+      const child = spawn(process.execPath, [import.meta.filename], { env: { ...process.env, PART: String(k), BASE: `http://${addr}` } })
+      let log = ""
+      child.stdout.on("data", (d) => (log += d))
+      child.stderr.on("data", (d) => (log += d))
+      const code = await new Promise((r) => child.on("exit", (c) => r(c ?? 1)))
+      srv.kill()
+      console.log(log.trimEnd())
+      return code
+    }),
+  )
+  console.log(codes.some(Boolean) ? "\n有失败的项目" : "\n全部通过")
+  process.exit(codes.some(Boolean) ? 1 : 0)
+}
+const BASE = process.env.BASE
 // 每次用新文件名：开发服务器在一次运行中对同一路径只备份一次
-const work = path.join(OUT, `通知-${Date.now()}.pdf`)
+const work = path.join(OUT, `通知-${process.env.PART}-${Date.now()}.pdf`)
 fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), work)
 
 let fails = 0
@@ -18,12 +44,39 @@ const check = (ok, msg) => {
   console.log(ok ? "  ✓" : "  ✗", msg)
   if (!ok) fails++
 }
+// 各进程跑哪些部分（按文件里的顺序）。写在一起的有先后依赖：
+// “最近打开”要用前面几部分打开过的文件；“水印”“压缩”接着用“合并、拆分”之后的工具箱
+const PLAN = [
+  ["图片编辑", "红章（正文图片、图章批注、电子签章、屏幕批注）", "涂黑", "打印预览（浏览器打印）", "最近打开、加密、大文件、放不下的选择框", "损坏的文件"],
+  ["基本操作", "工具箱：合并、拆分", "水印、页码 / 页眉页脚", "压缩、加密 / 解密", "格式转换：PDF 转图片、PDF 转文字、图片转 PDF"],
+  ["页面操作（缩略图面板）", "书签编辑", "裁剪页面", "批注：文字标记", "批注：绘图", "批注：文本框、便签", "批注：图片、签名、图章；关于", "批注：列表、固化", "Office 转 PDF"],
+  ["表单：填写", "表单：创建、修改、删除；导入导出、重置、固化", "链接", "带数字签名的文件", "文字识别（OCR）", "PDF 转 Word", "使用说明"],
+]
+const mine = new Set(process.env.ONLY ? PLAN.flat().filter((n) => n.includes(process.env.ONLY)) : PLAN[Number(process.env.PART)])
+let running = "",
+  since = Date.now()
+const lap = () => running && console.log(`  （${running}：${((Date.now() - since) / 1000).toFixed(1)} 秒）`)
+function part(name) {
+  if (!PLAN.flat().includes(name)) throw new Error(`「${name}」没有写进 PLAN，不会被运行`)
+  if (!mine.delete(name)) return false
+  lap()
+  running = name
+  since = Date.now()
+  console.log("== " + name)
+  return true
+}
 const browser = await chromium.launch()
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
 await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: BASE })
 const page = await context.newPage()
 page.on("pageerror", (e) => console.log("PAGE ERROR", e.message))
 page.on("console", (m) => m.type() === "error" && console.log("CONSOLE", m.text()))
+const ta = page.getByTestId("para-editor")
+// 模拟 Windows 版的拖放：Wails 运行时把拖入文件的路径交给页面注册的 OnFileDrop 回调
+const fakeDrop = () =>
+  page.addInitScript(() => {
+    window.runtime = { OnFileDrop: (cb) => (window.__fileDrop = cb), OnFileDropOff() {}, EventsOn: () => () => {} }
+  })
 const status = () => page.getByTestId("status-msg").innerText()
 // "视图"菜单里的项：菜单没打开时先打开
 async function viewItem(id) {
@@ -45,213 +98,214 @@ async function act(fn, re, timeout = 30000) {
   )
 }
 
-console.log("== 打开与渲染")
-let t = Date.now()
-await page.goto(`${BASE}/?open=${encodeURIComponent(work)}`)
-await page.waitForSelector('[data-page="0"] canvas[data-rendered]', { timeout: 30000 })
-check(true, `首屏渲染 ${Date.now() - t} ms（含加载 WASM）`)
-await page.screenshot({ path: path.join(OUT, "1-打开.png") })
+if (part("基本操作")) {
+  console.log("== 打开与渲染")
+  let t = Date.now()
+  await page.goto(`${BASE}/?open=${encodeURIComponent(work)}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]', { timeout: 30000 })
+  check(true, `首屏渲染 ${Date.now() - t} ms（含加载 WASM）`)
+  await page.screenshot({ path: path.join(OUT, "1-打开.png") })
 
-console.log("== 段落编辑")
-await page.getByTestId("tool-edit").click()
-await page.waitForSelector('[data-page="0"] .para')
-const paraCount = await page.locator('[data-page="0"] .para').count()
-check(paraCount >= 8, `识别到 ${paraCount} 个段落`)
-await page.locator('[data-page="0"] .para[aria-label*="为贯彻落实"]').click()
-const ta = page.getByTestId("para-editor")
-await ta.waitFor()
-const orig = await ta.innerText()
-await page.screenshot({ path: path.join(OUT, "2-编辑框.png") })
-await ta.fill(orig.replace("年度工作部署", "2027年度重点工作部署"))
-t = Date.now()
-await act(() => page.getByTestId("para-apply").click(), /已修改/)
-check(true, `应用修改 ${Date.now() - t} ms：${await status()}`)
-await page.waitForSelector('[data-page="0"] canvas[data-rendered$="|1"]')
-await page.screenshot({ path: path.join(OUT, "3-修改后.png") })
-check((await page.title()).startsWith("●"), "标题显示未保存标记")
+  console.log("== 段落编辑")
+  await page.getByTestId("tool-edit").click()
+  await page.waitForSelector('[data-page="0"] .para')
+  const paraCount = await page.locator('[data-page="0"] .para').count()
+  check(paraCount >= 8, `识别到 ${paraCount} 个段落`)
+  await page.locator('[data-page="0"] .para[aria-label*="为贯彻落实"]').click()
+  await ta.waitFor()
+  const orig = await ta.innerText()
+  await page.screenshot({ path: path.join(OUT, "2-编辑框.png") })
+  await ta.fill(orig.replace("年度工作部署", "2027年度重点工作部署"))
+  t = Date.now()
+  await act(() => page.getByTestId("para-apply").click(), /已修改/)
+  check(true, `应用修改 ${Date.now() - t} ms：${await status()}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered$="|1"]')
+  await page.screenshot({ path: path.join(OUT, "3-修改后.png") })
+  check((await page.title()).startsWith("●"), "标题显示未保存标记")
 
-console.log("== 用快捷键编辑第二段（Ctrl+Enter）")
-await page.locator('[data-page="0"] .para[aria-label*="特别提醒"]').click()
-await ta.waitFor()
-await ta.press("End")
-// 在段末用右键菜单粘贴（和打字一样，原有的粗体、红字样式保留）
-await page.evaluate(() => navigator.clipboard.writeText("（已阅）"))
-await ta.click({ button: "right", position: { x: 5, y: 5 } })
-await page.keyboard.press("End") // 右键会把光标移到点的位置，移回段末
-await page.getByTestId("em-paste").click()
-await page.waitForFunction(() => document.querySelector('[data-testid="para-editor"]').innerText.includes("（已阅）"))
-check(true, "编辑框右键粘贴")
-await act(() => ta.press("Control+Enter"), /已修改/)
-check(true, "Ctrl+Enter 应用")
-
-console.log("== 选中部分文字改格式、删除整段、新增文本块")
-const countRed = () =>
-  page.evaluate(() => {
-    const c = document.querySelector('[data-page="0"] canvas')
-    const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data
-    let n = 0
-    for (let i = 0; i < d.length; i += 4) if (d[i] > 180 && d[i + 1] < 70 && d[i + 2] < 70) n++
-    return n
-  })
-await page.waitForTimeout(800) // 等页面重新画完
-const red0 = await countRed()
-await page.locator('[data-page="0"] .para[aria-label*="根据第三方测试报告"]').click()
-await ta.waitFor()
-await ta.press("End")
-for (let k = 0; k < 6; k++) await ta.press("Shift+ArrowLeft")
-await page.getByTestId("fmt-color").fill("#e00000")
-await page.getByTestId("fmt-bold").click()
-await act(() => page.getByTestId("para-apply").click(), /已修改/)
-await page.waitForTimeout(500)
-const red1 = await countRed()
-check(red1 - red0 > 150, `选中的几个字改成红色加粗（红色像素 ${red0} → ${red1}）`)
-const paras0 = await page.locator('[data-page="0"] .para').count()
-await page.locator('[data-page="0"] .para[aria-label="编辑段落：办公室"]').click()
-await act(() => page.getByTestId("para-delete").click(), /已删除这段/)
-await page.waitForFunction((n) => document.querySelectorAll('[data-page="0"] .para').length === n - 1, paras0)
-check(true, "删除整段")
-await page.getByTestId("tool-add").click()
-await page.getByTestId("viewer").evaluate((v) => (v.scrollTop = v.scrollHeight))
-await page.waitForTimeout(200)
-const pb = await page.locator('[data-page="0"] canvas').boundingBox()
-await page.mouse.click(pb.x + pb.width * 0.15, pb.y + pb.height * 0.8)
-await ta.waitFor()
-await page.keyboard.type("这是新加的一行文字")
-await page.getByTestId("fmt-size").fill("16")
-await page.getByTestId("fmt-size").press("Enter")
-await act(() => page.getByTestId("para-apply").click(), /已添加文字/)
-await page.getByTestId("tool-edit").click()
-await page.waitForSelector('[data-page="0"] .para[aria-label*="这是新加的一行文字"]')
-check(true, "在空白处添加文字，之后可以再编辑")
-await page.screenshot({ path: path.join(OUT, "2b-格式与新增.png") })
-
-console.log("== 撤销 / 重做")
-await page.locator("body").click({ position: { x: 5, y: 5 } }) // 焦点离开编辑区
-let undone = 0
-while (!(await page.getByTestId("undo").isDisabled())) {
-  await act(() => page.keyboard.press("Control+z"), /已撤销/)
-  undone++
-}
-check(undone === 5, `撤销 ${undone} 步后回到原文`)
-let redone = 0
-while (!(await page.getByTestId("redo").isDisabled())) {
-  await act(() => page.keyboard.press("Control+y"), /已重做/)
-  redone++
-}
-check(redone === undone, `重做 ${redone} 步后恢复全部修改`)
-
-console.log("== 保存（覆盖 + 自动备份）")
-const before = fs.readFileSync(work)
-t = Date.now()
-await act(() => page.keyboard.press("Control+s"), /已保存/)
-const msg = await status()
-check(true, `保存 ${Date.now() - t} ms：${msg}`)
-const after = fs.readFileSync(work)
-check(!before.equals(after), "原文件已被覆盖")
-const backup = msg.match(/备份到 (.+)$/)?.[1]
-check(!!backup && fs.readFileSync(backup).equals(before), "备份文件与原文件一致")
-check(!(await page.title()).startsWith("●"), "保存后未保存标记消失")
-check(await page.getByTestId("undo").isDisabled(), "保存后撤销记录清空（撤销按钮变灰）")
-await page.getByTestId("save").isDisabled()
-// 再次修改并保存：本次运行中不应重复备份
-await page.locator('[data-page="0"] .para[aria-label*="这是新加的一行文字"]').click()
-await ta.waitFor()
-await ta.press("End")
-await page.keyboard.type("（第二次修改）")
-await act(() => ta.press("Control+Enter"), /已修改/)
-await act(() => page.keyboard.press("Control+s"), /已保存/)
-check(!(await status()).includes("备份"), "同一文件第二次保存不重复备份")
-
-console.log("== 阅读：搜索、选取复制")
-await page.getByTestId("tool-select").click()
-await page.keyboard.press("Control+f")
-await page.getByTestId("search-input").fill("文档")
-await page.getByTestId("search-input").press("Enter")
-await page.waitForFunction(() => /\d+ \/ \d+$/.test(document.querySelector('[data-testid="search-info"]').innerText))
-check(true, `搜索「文档」：${await page.getByTestId("search-info").innerText()}`)
-check((await page.locator(".hit").count()) > 0, "搜索结果已高亮")
-await page.getByTestId("search-input").press("Enter")
-check((await page.getByTestId("search-info").innerText()).startsWith("2 /"), "回车跳到下一个结果")
-await page.getByTestId("search-input").press("Escape")
-const box = await page.locator('[data-page="0"] canvas').boundingBox()
-await page.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.135)
-await page.mouse.down()
-await page.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.16, { steps: 5 })
-await page.mouse.up()
-await page.getByTestId("copy-btn").waitFor()
-check((await page.locator(".sel").count()) > 0, "拖动选取文字")
-await act(() => page.keyboard.press("Control+c"), /已复制/)
-const clip = await page.evaluate(() => navigator.clipboard.readText())
-check(clip.length > 5, `复制到剪贴板：${clip.slice(0, 20)}…`)
-{
-  // 右键菜单：页面上选中了文字时「复制」
-  await page.evaluate(() => navigator.clipboard.writeText(""))
-  await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.15, { button: "right" })
-  await page.getByTestId("em-copy-page").waitFor()
-  check((await page.getByTestId("em-cut").count()) === 0, "页面上右键：只有「复制」")
-  await act(() => page.getByTestId("em-copy-page").click(), /已复制/)
-  check((await page.evaluate(() => navigator.clipboard.readText())) === clip && (await page.locator(".sel").count()) > 0, "右键复制：和 Ctrl+C 复制的一样，选区还在")
-  // 输入框：全选、复制、剪切、粘贴
-  await page.keyboard.press("Control+f")
-  const si = page.getByTestId("search-input")
-  await si.fill("关于开展")
-  await si.click({ button: "right" })
-  check(await page.getByTestId("em-copy").isDisabled(), "输入框右键：没选中文字时「剪切」「复制」不能点")
-  await page.getByTestId("em-all").click()
-  await si.click({ button: "right" })
-  await page.getByTestId("em-copy").click()
-  check((await page.evaluate(() => navigator.clipboard.readText())) === "关于开展", "全选后复制")
-  await si.click({ button: "right" })
-  await page.getByTestId("em-cut").click()
-  check((await si.inputValue()) === "" && (await page.evaluate(() => navigator.clipboard.readText())) === "关于开展", "剪切：输入框清空，内容进剪贴板")
-  await page.evaluate(() => navigator.clipboard.writeText("文档"))
-  await si.click({ button: "right" })
+  console.log("== 用快捷键编辑第二段（Ctrl+Enter）")
+  await page.locator('[data-page="0"] .para[aria-label*="特别提醒"]').click()
+  await ta.waitFor()
+  await ta.press("End")
+  // 在段末用右键菜单粘贴（和打字一样，原有的粗体、红字样式保留）
+  await page.evaluate(() => navigator.clipboard.writeText("（已阅）"))
+  await ta.click({ button: "right", position: { x: 5, y: 5 } })
+  await page.keyboard.press("End") // 右键会把光标移到点的位置，移回段末
   await page.getByTestId("em-paste").click()
-  await page.waitForFunction(() => document.querySelector('[data-testid="search-input"]').value === "文档")
-  check(true, "粘贴到输入框")
-  await si.click({ button: "right" })
-  await page.keyboard.press("Escape")
-  check((await page.getByTestId("edit-menu").count()) === 0 && (await si.isVisible()), "Esc 只关菜单，不关搜索栏")
-  await si.press("Escape")
+  await page.waitForFunction(() => document.querySelector('[data-testid="para-editor"]').innerText.includes("（已阅）"))
+  check(true, "编辑框右键粘贴")
+  await act(() => ta.press("Control+Enter"), /已修改/)
+  check(true, "Ctrl+Enter 应用")
+
+  console.log("== 选中部分文字改格式、删除整段、新增文本块")
+  const countRed = () =>
+    page.evaluate(() => {
+      const c = document.querySelector('[data-page="0"] canvas')
+      const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data
+      let n = 0
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 180 && d[i + 1] < 70 && d[i + 2] < 70) n++
+      return n
+    })
+  await page.waitForTimeout(800) // 等页面重新画完
+  const red0 = await countRed()
+  await page.locator('[data-page="0"] .para[aria-label*="根据第三方测试报告"]').click()
+  await ta.waitFor()
+  await ta.press("End")
+  for (let k = 0; k < 6; k++) await ta.press("Shift+ArrowLeft")
+  await page.getByTestId("fmt-color").fill("#e00000")
+  await page.getByTestId("fmt-bold").click()
+  await act(() => page.getByTestId("para-apply").click(), /已修改/)
+  await page.waitForTimeout(500)
+  const red1 = await countRed()
+  check(red1 - red0 > 150, `选中的几个字改成红色加粗（红色像素 ${red0} → ${red1}）`)
+  const paras0 = await page.locator('[data-page="0"] .para').count()
+  await page.locator('[data-page="0"] .para[aria-label="编辑段落：办公室"]').click()
+  await act(() => page.getByTestId("para-delete").click(), /已删除这段/)
+  await page.waitForFunction((n) => document.querySelectorAll('[data-page="0"] .para').length === n - 1, paras0)
+  check(true, "删除整段")
+  await page.getByTestId("tool-add").click()
+  await page.getByTestId("viewer").evaluate((v) => (v.scrollTop = v.scrollHeight))
+  await page.waitForTimeout(200)
+  const pb = await page.locator('[data-page="0"] canvas').boundingBox()
+  await page.mouse.click(pb.x + pb.width * 0.15, pb.y + pb.height * 0.8)
+  await ta.waitFor()
+  await page.keyboard.type("这是新加的一行文字")
+  await page.getByTestId("fmt-size").fill("16")
+  await page.getByTestId("fmt-size").press("Enter")
+  await act(() => page.getByTestId("para-apply").click(), /已添加文字/)
+  await page.getByTestId("tool-edit").click()
+  await page.waitForSelector('[data-page="0"] .para[aria-label*="这是新加的一行文字"]')
+  check(true, "在空白处添加文字，之后可以再编辑")
+  await page.screenshot({ path: path.join(OUT, "2b-格式与新增.png") })
+
+  console.log("== 撤销 / 重做")
+  await page.locator("body").click({ position: { x: 5, y: 5 } }) // 焦点离开编辑区
+  let undone = 0
+  while (!(await page.getByTestId("undo").isDisabled())) {
+    await act(() => page.keyboard.press("Control+z"), /已撤销/)
+    undone++
+  }
+  check(undone === 5, `撤销 ${undone} 步后回到原文`)
+  let redone = 0
+  while (!(await page.getByTestId("redo").isDisabled())) {
+    await act(() => page.keyboard.press("Control+y"), /已重做/)
+    redone++
+  }
+  check(redone === undone, `重做 ${redone} 步后恢复全部修改`)
+
+  console.log("== 保存（覆盖 + 自动备份）")
+  const before = fs.readFileSync(work)
+  t = Date.now()
+  await act(() => page.keyboard.press("Control+s"), /已保存/)
+  const msg = await status()
+  check(true, `保存 ${Date.now() - t} ms：${msg}`)
+  const after = fs.readFileSync(work)
+  check(!before.equals(after), "原文件已被覆盖")
+  const backup = msg.match(/备份到 (.+)$/)?.[1]
+  check(!!backup && fs.readFileSync(backup).equals(before), "备份文件与原文件一致")
+  check(!(await page.title()).startsWith("●"), "保存后未保存标记消失")
+  check(await page.getByTestId("undo").isDisabled(), "保存后撤销记录清空（撤销按钮变灰）")
+  await page.getByTestId("save").isDisabled()
+  // 再次修改并保存：本次运行中不应重复备份
+  await page.locator('[data-page="0"] .para[aria-label*="这是新加的一行文字"]').click()
+  await ta.waitFor()
+  await ta.press("End")
+  await page.keyboard.type("（第二次修改）")
+  await act(() => ta.press("Control+Enter"), /已修改/)
+  await act(() => page.keyboard.press("Control+s"), /已保存/)
+  check(!(await status()).includes("备份"), "同一文件第二次保存不重复备份")
+
+  console.log("== 阅读：搜索、选取复制")
+  await page.getByTestId("tool-select").click()
+  await page.keyboard.press("Control+f")
+  await page.getByTestId("search-input").fill("文档")
+  await page.getByTestId("search-input").press("Enter")
+  await page.waitForFunction(() => /\d+ \/ \d+$/.test(document.querySelector('[data-testid="search-info"]').innerText))
+  check(true, `搜索「文档」：${await page.getByTestId("search-info").innerText()}`)
+  check((await page.locator(".hit").count()) > 0, "搜索结果已高亮")
+  await page.getByTestId("search-input").press("Enter")
+  check((await page.getByTestId("search-info").innerText()).startsWith("2 /"), "回车跳到下一个结果")
+  await page.getByTestId("search-input").press("Escape")
+  const box = await page.locator('[data-page="0"] canvas').boundingBox()
+  await page.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.135)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.16, { steps: 5 })
+  await page.mouse.up()
+  await page.getByTestId("copy-btn").waitFor()
+  check((await page.locator(".sel").count()) > 0, "拖动选取文字")
+  await act(() => page.keyboard.press("Control+c"), /已复制/)
+  const clip = await page.evaluate(() => navigator.clipboard.readText())
+  check(clip.length > 5, `复制到剪贴板：${clip.slice(0, 20)}…`)
+  {
+    // 右键菜单：页面上选中了文字时「复制」
+    await page.evaluate(() => navigator.clipboard.writeText(""))
+    await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.15, { button: "right" })
+    await page.getByTestId("em-copy-page").waitFor()
+    check((await page.getByTestId("em-cut").count()) === 0, "页面上右键：只有「复制」")
+    await act(() => page.getByTestId("em-copy-page").click(), /已复制/)
+    check((await page.evaluate(() => navigator.clipboard.readText())) === clip && (await page.locator(".sel").count()) > 0, "右键复制：和 Ctrl+C 复制的一样，选区还在")
+    // 输入框：全选、复制、剪切、粘贴
+    await page.keyboard.press("Control+f")
+    const si = page.getByTestId("search-input")
+    await si.fill("关于开展")
+    await si.click({ button: "right" })
+    check(await page.getByTestId("em-copy").isDisabled(), "输入框右键：没选中文字时「剪切」「复制」不能点")
+    await page.getByTestId("em-all").click()
+    await si.click({ button: "right" })
+    await page.getByTestId("em-copy").click()
+    check((await page.evaluate(() => navigator.clipboard.readText())) === "关于开展", "全选后复制")
+    await si.click({ button: "right" })
+    await page.getByTestId("em-cut").click()
+    check((await si.inputValue()) === "" && (await page.evaluate(() => navigator.clipboard.readText())) === "关于开展", "剪切：输入框清空，内容进剪贴板")
+    await page.evaluate(() => navigator.clipboard.writeText("文档"))
+    await si.click({ button: "right" })
+    await page.getByTestId("em-paste").click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="search-input"]').value === "文档")
+    check(true, "粘贴到输入框")
+    await si.click({ button: "right" })
+    await page.keyboard.press("Escape")
+    check((await page.getByTestId("edit-menu").count()) === 0 && (await si.isVisible()), "Esc 只关菜单，不关搜索栏")
+    await si.press("Escape")
+  }
+
+  console.log("== 多标签与关闭提醒")
+  await page.goto(`${BASE}/?open=${encodeURIComponent(work)}&open=${encodeURIComponent(path.join(ROOT, "testdata/samples/02-表格.pdf"))}`)
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="tab"]').length === 2)
+  check(true, "同时打开两个文件")
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  await page.getByTestId("tool-edit").click()
+  await page.waitForSelector('[data-page="0"] .para')
+  await page.locator('[data-page="0"] .para[aria-label*="笔记本电脑"]').click()
+  await ta.waitFor()
+  await ta.fill("笔记本")
+  await act(() => ta.press("Enter"), /已修改/)
+  check((await page.locator('[data-testid="tab"]').nth(1).innerText()).includes("●"), "修改后标签显示未保存标记")
+  await page.locator('[data-testid="tab"]').first().click()
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  check((await page.title()).includes("通知"), "切换标签")
+  await page.locator('[data-testid="tab"]').nth(1).locator(".x").click()
+  await page.getByTestId("close-dialog").waitFor()
+  check(true, "关闭未保存的标签时弹出提醒")
+  await page.getByTestId("close-cancel").click()
+  check((await page.locator('[data-testid="tab"]').count()) === 2, "取消后标签还在")
+  await page.locator('[data-testid="tab"]').nth(1).locator(".x").click()
+  await page.getByTestId("close-discard").click()
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="tab"]').length === 1)
+  check(true, "选择不保存后关闭标签")
+  await page.getByTestId("tool-select").click()
+
+  console.log("== 设置")
+  await page.getByTestId("settings-btn").click()
+  await page.getByTestId("set-backup").fill("7")
+  await page.getByTestId("set-zoom").selectOption("1.5")
+  await act(() => page.getByTestId("set-save").click(), /设置已保存/)
+  const saved = await (await fetch(`${BASE}/api/settings`)).json()
+  check(saved.backupDays === 7 && saved.defaultZoom === "1.5", "设置已写入 settings.json")
+  await fetch(`${BASE}/api/settings`, { method: "POST", body: JSON.stringify({ ...saved, backupDays: 30, defaultZoom: "fit-width" }) })
+
 }
 
-console.log("== 多标签与关闭提醒")
-await page.goto(`${BASE}/?open=${encodeURIComponent(work)}&open=${encodeURIComponent(path.join(ROOT, "testdata/samples/02-表格.pdf"))}`)
-await page.waitForFunction(() => document.querySelectorAll('[data-testid="tab"]').length === 2)
-check(true, "同时打开两个文件")
-await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
-await page.getByTestId("tool-edit").click()
-await page.waitForSelector('[data-page="0"] .para')
-await page.locator('[data-page="0"] .para[aria-label*="笔记本电脑"]').click()
-await ta.waitFor()
-await ta.fill("笔记本")
-await act(() => ta.press("Enter"), /已修改/)
-check((await page.locator('[data-testid="tab"]').nth(1).innerText()).includes("●"), "修改后标签显示未保存标记")
-await page.locator('[data-testid="tab"]').first().click()
-await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
-check((await page.title()).includes("通知"), "切换标签")
-await page.locator('[data-testid="tab"]').nth(1).locator(".x").click()
-await page.getByTestId("close-dialog").waitFor()
-check(true, "关闭未保存的标签时弹出提醒")
-await page.getByTestId("close-cancel").click()
-check((await page.locator('[data-testid="tab"]').count()) === 2, "取消后标签还在")
-await page.locator('[data-testid="tab"]').nth(1).locator(".x").click()
-await page.getByTestId("close-discard").click()
-await page.waitForFunction(() => document.querySelectorAll('[data-testid="tab"]').length === 1)
-check(true, "选择不保存后关闭标签")
-await page.getByTestId("tool-select").click()
-
-console.log("== 设置")
-await page.getByTestId("settings-btn").click()
-await page.getByTestId("set-backup").fill("7")
-await page.getByTestId("set-zoom").selectOption("1.5")
-await act(() => page.getByTestId("set-save").click(), /设置已保存/)
-const saved = await (await fetch(`${BASE}/api/settings`)).json()
-check(saved.backupDays === 7 && saved.defaultZoom === "1.5", "设置已写入 settings.json")
-await fetch(`${BASE}/api/settings`, { method: "POST", body: JSON.stringify({ ...saved, backupDays: 30, defaultZoom: "fit-width" }) })
-
-console.log("== 图片编辑")
-{
+if (part("图片编辑")) {
   await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/09-图片.pdf"))}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
   await page.getByTestId("tool-image").click()
@@ -301,8 +355,7 @@ console.log("== 图片编辑")
   await page.getByTestId("tool-select").click()
 }
 
-console.log("== 红章（正文图片、图章批注、电子签章、屏幕批注）")
-{
+if (part("红章（正文图片、图章批注、电子签章、屏幕批注）")) {
   await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/10-红章.pdf"))}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
   await page.getByTestId("tool-image").click()
@@ -366,8 +419,7 @@ console.log("== 红章（正文图片、图章批注、电子签章、屏幕批�
   await page.getByTestId("tool-select").click()
 }
 
-console.log("== 涂黑")
-{
+if (part("涂黑")) {
   await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/02-表格.pdf"))}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
   await page.getByTestId("tool-redact").click()
@@ -408,8 +460,7 @@ console.log("== 涂黑")
   await page.getByTestId("tool-select").click()
 }
 
-console.log("== 打印预览（浏览器打印）")
-{
+if (part("打印预览（浏览器打印）")) {
   const mixed = path.join(ROOT, "testdata/samples/08-横向纵向混排.pdf")
   await page.goto(`${BASE}/?open=${encodeURIComponent(mixed)}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
@@ -455,112 +506,114 @@ console.log("== 打印预览（浏览器打印）")
   await page.locator('[data-testid="print-dialog"] button.ghost').click()
 }
 
-console.log("== 最近打开：删除与清空")
-await page.goto(`${BASE}/`)
-await page.waitForSelector(".recent .ritem")
-const n0 = await page.locator(".recent .ritem").count()
-check(n0 >= 3, `首页列出 ${n0} 个最近文件`)
-await page.locator(".recent .ritem").first().hover()
-await page.locator(".recent .ritem .rx").first().click()
-await page.waitForFunction((n) => document.querySelectorAll(".recent .ritem").length === n - 1, n0)
-check(true, "删除一项")
-await page.getByTestId("recent-btn").click()
-await page.getByTestId("recent-clear").click()
-await page.waitForFunction(() => !document.querySelector(".recent"))
-check((await (await fetch(`${BASE}/api/recent`)).json()).length === 0, "清除最近打开")
+if (part("最近打开、加密、大文件、放不下的选择框")) {
+  console.log("== 最近打开：删除与清空")
+  await page.goto(`${BASE}/`)
+  await page.waitForSelector(".recent .ritem")
+  const n0 = await page.locator(".recent .ritem").count()
+  check(n0 >= 3, `首页列出 ${n0} 个最近文件`)
+  await page.locator(".recent .ritem").first().hover()
+  await page.locator(".recent .ritem .rx").first().click()
+  await page.waitForFunction((n) => document.querySelectorAll(".recent .ritem").length === n - 1, n0)
+  check(true, "删除一项")
+  await page.getByTestId("recent-btn").click()
+  await page.getByTestId("recent-clear").click()
+  await page.waitForFunction(() => !document.querySelector(".recent"))
+  check((await (await fetch(`${BASE}/api/recent`)).json()).length === 0, "清除最近打开")
 
-console.log("== 加密文件")
-await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/06-加密-密码1234.pdf"))}`)
-await page.getByTestId("password").fill("0000")
-await page.keyboard.press("Enter")
-await page.waitForSelector("text=密码不正确")
-check(true, "错误密码有提示")
-await page.getByTestId("password").fill("1234")
-await page.keyboard.press("Enter")
-await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
-check(true, "输入正确密码后打开")
+  console.log("== 加密文件")
+  await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/06-加密-密码1234.pdf"))}`)
+  await page.getByTestId("password").fill("0000")
+  await page.keyboard.press("Enter")
+  await page.waitForSelector("text=密码不正确")
+  check(true, "错误密码有提示")
+  await page.getByTestId("password").fill("1234")
+  await page.keyboard.press("Enter")
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
+  check(true, "输入正确密码后打开")
 
-console.log("== 大文件（600 页）")
-t = Date.now()
-await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/07-大文件-600页.pdf"))}`)
-await page.waitForSelector('[data-page="0"] canvas[data-rendered]', { timeout: 60000 })
-check(true, `打开并显示第 1 页 ${Date.now() - t} ms：${await status()}`)
-const rendered = await page.locator("canvas[data-rendered]").count()
-check(rendered < 20, `只渲染了可见附近的 ${rendered} 页（按需渲染）`)
-t = Date.now()
-await page.locator('[data-page="599"]').scrollIntoViewIfNeeded()
-await page.waitForSelector('[data-page="599"] canvas[data-rendered]', { timeout: 30000 })
-check(true, `跳到第 600 页并渲染 ${Date.now() - t} ms`)
-await page.waitForFunction(() => !document.querySelector('[data-page="0"] canvas[data-rendered]'))
-check(true, "离得远的页面释放了图像（第 1 页）")
-console.log("== 书签、缩略图、跳页、旋转、单页")
-await page.getByTestId("side-outline").click()
-await page.waitForSelector("[data-outline]")
-check((await page.locator("[data-outline]").count()) === 36, `书签共 ${await page.locator("[data-outline]").count()} 项`)
-await page.locator("[data-outline]", { hasText: "第 3 章" }).click()
-await page.waitForFunction(() => document.querySelector('[data-testid="page-input"]').value === "201")
-check(true, "点书签跳到第 201 页")
-await page.getByTestId("side-thumbs").click()
-await page.waitForSelector('[data-thumb="200"]')
-await page.locator('[data-thumb="201"]').click()
-await page.waitForFunction(() => document.querySelector('[data-testid="page-input"]').value === "202")
-check(true, "点缩略图跳到第 202 页")
-await page.getByTestId("page-input").fill("450")
-await page.getByTestId("page-input").press("Enter")
-await page.waitForSelector('[data-page="449"] canvas[data-rendered]')
-check((await page.getByTestId("page-input").inputValue()) === "450", "输入页码跳到第 450 页")
-await viewItem("rotate-btn")
-check((await page.getByTestId("rotate-btn").innerText()).includes("当前 90°"), "旋转视图 90°")
-await viewItem("rotate-btn")
-await viewItem("rotate-btn")
-await viewItem("rotate-btn")
-await viewItem("single-btn")
-await page.keyboard.press("Escape")
-await page.locator(".menu-bg").click()
-check((await page.locator(".page-wrap").count()) === 1, "单页模式只显示一页")
-const before451 = Number(await page.getByTestId("page-input").inputValue())
-await page.keyboard.press("PageDown")
-await page.waitForFunction((n) => document.querySelector('[data-testid="page-input"]').value === String(n + 1), before451)
-check(true, "单页模式 PageDown 翻到下一页")
-await viewItem("single-btn")
-await page.locator(".menu-bg").click()
-await page.getByTestId("zoom").selectOption("fit-page")
-await page.waitForTimeout(300)
-const pageBox = await page.locator('[data-page="450"]').boundingBox()
-check(pageBox.height < 900, `适合页面：整页高度 ${Math.round(pageBox.height)}px`)
+  console.log("== 大文件（600 页）")
+  let t = Date.now()
+  await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/07-大文件-600页.pdf"))}`)
+  await page.waitForSelector('[data-page="0"] canvas[data-rendered]', { timeout: 60000 })
+  check(true, `打开并显示第 1 页 ${Date.now() - t} ms：${await status()}`)
+  const rendered = await page.locator("canvas[data-rendered]").count()
+  check(rendered < 20, `只渲染了可见附近的 ${rendered} 页（按需渲染）`)
+  t = Date.now()
+  await page.locator('[data-page="599"]').scrollIntoViewIfNeeded()
+  await page.waitForSelector('[data-page="599"] canvas[data-rendered]', { timeout: 30000 })
+  check(true, `跳到第 600 页并渲染 ${Date.now() - t} ms`)
+  await page.waitForFunction(() => !document.querySelector('[data-page="0"] canvas[data-rendered]'))
+  check(true, "离得远的页面释放了图像（第 1 页）")
+  console.log("== 书签、缩略图、跳页、旋转、单页")
+  await page.getByTestId("side-outline").click()
+  await page.waitForSelector("[data-outline]")
+  check((await page.locator("[data-outline]").count()) === 36, `书签共 ${await page.locator("[data-outline]").count()} 项`)
+  await page.locator("[data-outline]", { hasText: "第 3 章" }).click()
+  await page.waitForFunction(() => document.querySelector('[data-testid="page-input"]').value === "201")
+  check(true, "点书签跳到第 201 页")
+  await page.getByTestId("side-thumbs").click()
+  await page.waitForSelector('[data-thumb="200"]')
+  await page.locator('[data-thumb="201"]').click()
+  await page.waitForFunction(() => document.querySelector('[data-testid="page-input"]').value === "202")
+  check(true, "点缩略图跳到第 202 页")
+  await page.getByTestId("page-input").fill("450")
+  await page.getByTestId("page-input").press("Enter")
+  await page.waitForSelector('[data-page="449"] canvas[data-rendered]')
+  check((await page.getByTestId("page-input").inputValue()) === "450", "输入页码跳到第 450 页")
+  await viewItem("rotate-btn")
+  check((await page.getByTestId("rotate-btn").innerText()).includes("当前 90°"), "旋转视图 90°")
+  await viewItem("rotate-btn")
+  await viewItem("rotate-btn")
+  await viewItem("rotate-btn")
+  await viewItem("single-btn")
+  await page.keyboard.press("Escape")
+  await page.locator(".menu-bg").click()
+  check((await page.locator(".page-wrap").count()) === 1, "单页模式只显示一页")
+  const before451 = Number(await page.getByTestId("page-input").inputValue())
+  await page.keyboard.press("PageDown")
+  await page.waitForFunction((n) => document.querySelector('[data-testid="page-input"]').value === String(n + 1), before451)
+  check(true, "单页模式 PageDown 翻到下一页")
+  await viewItem("single-btn")
+  await page.locator(".menu-bg").click()
+  await page.getByTestId("zoom").selectOption("fit-page")
+  await page.waitForTimeout(300)
+  const pageBox = await page.locator('[data-page="450"]').boundingBox()
+  check(pageBox.height < 900, `适合页面：整页高度 ${Math.round(pageBox.height)}px`)
 
-await page.getByTestId("tool-edit").click()
-await page.locator('[data-page="599"]').scrollIntoViewIfNeeded()
-await page.waitForSelector('[data-page="599"] canvas[data-rendered]', { timeout: 30000 })
-t = Date.now()
-await page.locator('[data-page="599"] .para').first().click()
-await ta.waitFor()
-await ta.fill((await ta.innerText()) + "（已修改）")
-await act(() => ta.press("Control+Enter"), /已修改/)
-check(true, `第 600 页段落编辑 ${Date.now() - t} ms`)
-await page.screenshot({ path: path.join(OUT, "4-大文件.png") })
+  await page.getByTestId("tool-edit").click()
+  await page.locator('[data-page="599"]').scrollIntoViewIfNeeded()
+  await page.waitForSelector('[data-page="599"] canvas[data-rendered]', { timeout: 30000 })
+  t = Date.now()
+  await page.locator('[data-page="599"] .para').first().click()
+  await ta.waitFor()
+  await ta.fill((await ta.innerText()) + "（已修改）")
+  await act(() => ta.press("Control+Enter"), /已修改/)
+  check(true, `第 600 页段落编辑 ${Date.now() - t} ms`)
+  await page.screenshot({ path: path.join(OUT, "4-大文件.png") })
 
-console.log("== 本页放不下时的选择框")
-await page.locator('[data-page="1"]').scrollIntoViewIfNeeded()
-await page.waitForSelector('[data-page="1"] .para')
-await page.locator('[data-page="1"] .para').last().click()
-await ta.waitFor()
-const long = (await ta.innerText()) + "这是为了测试页面放不下而加入的很长一段文字。".repeat(40)
-await ta.fill(long)
-await page.getByTestId("para-apply").click()
-await page.getByTestId("fit-dialog").waitFor()
-check(true, "加很多字后弹出选择框")
-check(await page.getByTestId("fit-compress").isDisabled(), "差得太多时不提供压缩")
-await page.screenshot({ path: path.join(OUT, "5-放不下.png") })
-await page.getByTestId("fit-back").click()
-check((await ta.innerText()).replace(/\s/g, "") === long.replace(/\s/g, ""), "返回修改后编辑框内容还在")
-await page.getByTestId("para-apply").click()
-await page.getByTestId("fit-dialog").waitFor()
-await act(() => page.getByTestId("fit-force").click(), /已修改/)
-check((await page.getByTestId("warn").innerText()).includes("重叠"), "仍然修改后提示重叠")
+  console.log("== 本页放不下时的选择框")
+  await page.locator('[data-page="1"]').scrollIntoViewIfNeeded()
+  await page.waitForSelector('[data-page="1"] .para')
+  await page.locator('[data-page="1"] .para').last().click()
+  await ta.waitFor()
+  const long = (await ta.innerText()) + "这是为了测试页面放不下而加入的很长一段文字。".repeat(40)
+  await ta.fill(long)
+  await page.getByTestId("para-apply").click()
+  await page.getByTestId("fit-dialog").waitFor()
+  check(true, "加很多字后弹出选择框")
+  check(await page.getByTestId("fit-compress").isDisabled(), "差得太多时不提供压缩")
+  await page.screenshot({ path: path.join(OUT, "5-放不下.png") })
+  await page.getByTestId("fit-back").click()
+  check((await ta.innerText()).replace(/\s/g, "") === long.replace(/\s/g, ""), "返回修改后编辑框内容还在")
+  await page.getByTestId("para-apply").click()
+  await page.getByTestId("fit-dialog").waitFor()
+  await act(() => page.getByTestId("fit-force").click(), /已修改/)
+  check((await page.getByTestId("warn").innerText()).includes("重叠"), "仍然修改后提示重叠")
 
-console.log("== 页面操作（缩略图面板）")
-{
+}
+
+if (part("页面操作（缩略图面板）")) {
   await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/07-大文件-600页.pdf"))}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
   await page.getByTestId("side-thumbs").click()
@@ -624,8 +677,7 @@ console.log("== 页面操作（缩略图面板）")
   await page.screenshot({ path: path.join(OUT, "10-页面操作.png") })
 }
 
-console.log("== 书签编辑")
-{
+if (part("书签编辑")) {
   await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/07-大文件-600页.pdf"))}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
   await page.getByTestId("side-outline").click()
@@ -664,8 +716,7 @@ console.log("== 书签编辑")
   await page.screenshot({ path: path.join(OUT, "11-书签编辑.png") })
 }
 
-console.log("== 裁剪页面")
-{
+if (part("裁剪页面")) {
   await page.goto(`${BASE}/?open=${encodeURIComponent(path.join(ROOT, "testdata/samples/08-横向纵向混排.pdf"))}`)
   await page.waitForSelector('[data-page="0"] canvas[data-rendered]')
   await page.getByTestId("tool-crop").click()
@@ -701,16 +752,12 @@ console.log("== 裁剪页面")
   await page.getByTestId("tool-select").click()
 }
 
-console.log("== 工具箱：合并、拆分")
-{
+if (part("工具箱：合并、拆分")) {
   const S = (n) => path.join(ROOT, "testdata/samples", n)
   const TB = path.join(OUT, "toolbox")
   fs.rmSync(TB, { recursive: true, force: true })
   fs.mkdirSync(TB, { recursive: true })
-  // 模拟 Windows 版的拖放：Wails 运行时把拖入文件的路径交给页面注册的 OnFileDrop 回调
-  await page.addInitScript(() => {
-    window.runtime = { OnFileDrop: (cb) => (window.__fileDrop = cb), OnFileDropOff() {}, EventsOn: () => () => {} }
-  })
+  await fakeDrop()
   await page.goto(BASE)
   await page.getByTestId("empty-toolbox").click()
   await page.getByTestId("toolbox").waitFor()
@@ -793,8 +840,7 @@ console.log("== 工具箱：合并、拆分")
   page.removeAllListeners("dialog")
 }
 
-console.log("== 水印、页码 / 页眉页脚")
-{
+if (part("水印、页码 / 页眉页脚")) {
   const S = (n) => path.join(ROOT, "testdata/samples", n)
   const TB = path.join(OUT, "toolbox")
   const mupdf = await import("mupdf")
@@ -856,8 +902,7 @@ console.log("== 水印、页码 / 页眉页脚")
   check(text(saveTo, 0).includes("机密") && text(saveTo, 0).includes("-1-"), "另存为后文件里有水印和页码")
 }
 
-console.log("== 压缩、加密 / 解密")
-{
+if (part("压缩、加密 / 解密")) {
   const S = (n) => path.join(ROOT, "testdata/samples", n)
   const TB = path.join(OUT, "toolbox")
   const mupdf = await import("mupdf")
@@ -917,8 +962,7 @@ console.log("== 压缩、加密 / 解密")
   page.removeAllListeners("dialog")
 }
 
-console.log("== 批注：文字标记")
-{
+if (part("批注：文字标记")) {
   const mupdf = await import("mupdf")
   const src = path.join(OUT, `批注-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
@@ -985,8 +1029,7 @@ console.log("== 批注：文字标记")
   check(await page.locator('[data-testid="annot-color"][data-color="#7c3aed"]').evaluate((e) => e.classList.contains("on")), "各工具的颜色分别记住")
 }
 
-console.log("== 批注：绘图")
-{
+if (part("批注：绘图")) {
   const mupdf = await import("mupdf")
   const src = path.join(OUT, `绘图-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
@@ -1068,8 +1111,7 @@ console.log("== 批注：绘图")
   check(list.find((a) => a.getType() === "Circle")?.getColor()[2] > 0.9, "椭圆是蓝色")
 }
 
-console.log("== 批注：文本框、便签")
-{
+if (part("批注：文本框、便签")) {
   const mupdf = await import("mupdf")
   const src = path.join(OUT, `文本框-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
@@ -1160,8 +1202,7 @@ console.log("== 批注：文本框、便签")
   check(apText === (boxText + "（已改）").replace(/\s+/g, ""), "保存后：文本框显示的字和内容一致（没有缺字）")
   check(list.find((a) => a.getType() === "Text")?.getContents() === "日期已核对" && list.find((a) => a.getType() === "Square")?.getContents() === "这块要删", "保存后：便签内容、矩形的备注")
 }
-console.log("== 批注：图片、签名、图章；关于")
-{
+if (part("批注：图片、签名、图章；关于")) {
   const mupdf = await import("mupdf")
   const zlib = await import("node:zlib")
   // 测试图片：白底红圈（导入图章时白底要去掉）、左红右透明
@@ -1325,13 +1366,12 @@ console.log("== 批注：图片、签名、图章；关于")
   await page.getByTestId("about-dialog").waitFor()
   await page.waitForFunction(() => document.querySelector('[data-testid="about-data"]'))
   const about = await page.getByTestId("about-dialog").innerText()
-  check(about.includes("vdev") && about.includes("cyx_98") && about.includes("MuPDF") && about.includes("AGPL-3.0") && (await page.getByTestId("about-data").innerText()).includes("devdata"), "关于：版本、作者、开源组件、数据目录")
+  check(about.includes("vdev") && about.includes("cyx_98") && about.includes("MuPDF") && about.includes("AGPL-3.0") && (await page.getByTestId("about-data").innerText()).includes(`data${process.env.PART}`), "关于：版本、作者、开源组件、数据目录")
   await page.screenshot({ path: path.join(OUT, "25-关于.png") })
   await page.keyboard.press("Escape")
   check(!(await page.getByTestId("about-dialog").isVisible().catch(() => false)), "Esc 关闭“关于”")
 }
-console.log("== 批注：列表、固化")
-{
+if (part("批注：列表、固化")) {
   const mupdf = await import("mupdf")
   const src = path.join(OUT, `固化-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
@@ -1422,8 +1462,7 @@ console.log("== 批注：列表、固化")
   check(pg.getAnnotations().length === 0 && pg.toStructuredText("").asText().includes("固化测试文字"), "保存后：没有批注，文字在页面里")
   await page.getByTestId("side-thumbs").click()
 }
-console.log("== 表单：填写")
-{
+if (part("表单：填写")) {
   const mupdf = await import("mupdf")
   const src = path.join(OUT, `表单-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/samples/05-表单.pdf"), src)
@@ -1504,8 +1543,7 @@ console.log("== 表单：填写")
   await page.waitForTimeout(300)
   check((await page.getByTestId("form-bar").count()) === 0, "没有表单的文件不显示表单提示")
 }
-console.log("== 表单：创建、修改、删除；导入导出、重置、固化")
-{
+if (part("表单：创建、修改、删除；导入导出、重置、固化")) {
   const mupdf = await import("mupdf")
   const src = path.join(OUT, `建表单-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/samples/01-通知-混合字体.pdf"), src)
@@ -1647,8 +1685,8 @@ console.log("== 表单：创建、修改、删除；导入导出、重置、固�
     check(doc.loadPage(0).getWidgets().length === 0 && doc.loadPage(0).toStructuredText("").asText().includes("王五"), "保存后：没有表单，填的字在页面里")
   }
 }
-console.log("== 损坏的文件")
-{
+if (part("损坏的文件")) {
+  await fakeDrop()
   const BAD = path.join(ROOT, "testdata/manual/08-损坏文件")
   const dir = path.join(OUT, `坏文件-${Date.now()}`)
   fs.cpSync(BAD, dir, { recursive: true })
@@ -1789,8 +1827,7 @@ console.log("== 损坏的文件")
   const made = fs.readdirSync(path.join(dir, "大文件_图片")).length
   check(made >= 3 && made < 100 && (await page.getByTestId("tb-stop").count()) === 0, `停止：${await page.getByTestId("tb-progress").innerText()}（文件夹里 ${made} 张）`)
 }
-console.log("== 链接")
-{
+if (part("链接")) {
   const src = path.join(OUT, `链接-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/manual/08-链接.pdf"), src)
   await page.goto(`${BASE}/?open=${encodeURIComponent(src)}`)
@@ -1858,8 +1895,7 @@ console.log("== 链接")
   check((await page.getByTestId("page-link").count()) === 0, "编辑工具下链接不挡文字")
   await page.getByTestId("tool-select").click()
 }
-console.log("== 带数字签名的文件")
-{
+if (part("带数字签名的文件")) {
   const mupdf = await import("mupdf")
   const orig = fs.readFileSync(path.join(ROOT, "testdata/manual/08-数字签名.pdf"))
   const src = path.join(OUT, `数字签名-${Date.now()}.pdf`)
@@ -1910,8 +1946,8 @@ console.log("== 带数字签名的文件")
   await act(() => page.keyboard.press("Control+s"), /已保存/)
   check(!(await status()).includes("数字签名已"), "重新整理后再保存：不再提数字签名")
 }
-console.log("== 文字识别（OCR）")
-{
+if (part("文字识别（OCR）")) {
+  await fakeDrop()
   const mupdf = await import("mupdf")
   const src = path.join(OUT, `扫描件-${Date.now()}.pdf`)
   fs.copyFileSync(path.join(ROOT, "testdata/samples/04-扫描件.pdf"), src)
@@ -2083,8 +2119,8 @@ console.log("== 文字识别（OCR）")
     }
   }
 }
-console.log("== 格式转换：PDF 转图片、PDF 转文字、图片转 PDF")
-{
+if (part("格式转换：PDF 转图片、PDF 转文字、图片转 PDF")) {
+  await fakeDrop()
   const S = (n) => path.join(ROOT, "testdata/samples", n)
   const CV = path.join(OUT, "convert")
   fs.rmSync(CV, { recursive: true, force: true })
@@ -2215,8 +2251,8 @@ console.log("== 格式转换：PDF 转图片、PDF 转文字、图片转 PDF")
   page.removeAllListeners("dialog")
 }
 
-console.log("== PDF 转 Word")
-{
+if (part("PDF 转 Word")) {
+  await fakeDrop()
   const S = (n) => path.join(ROOT, "testdata/samples", n)
   const WD = path.join(OUT, "word")
   fs.rmSync(WD, { recursive: true, force: true })
@@ -2263,8 +2299,8 @@ console.log("== PDF 转 Word")
   page.removeAllListeners("dialog")
 }
 
-console.log("== Office 转 PDF")
-{
+if (part("Office 转 PDF")) {
+  await fakeDrop()
   const OF = path.join(OUT, "office")
   fs.rmSync(OF, { recursive: true, force: true })
   fs.mkdirSync(OF, { recursive: true })
@@ -2322,6 +2358,35 @@ console.log("== Office 转 PDF")
   }
 }
 
+if (part("使用说明")) {
+  await page.goto(BASE + "/")
+  await page.getByTestId("help-btn").waitFor()
+  await page.keyboard.press("F1")
+  const help = page.frameLocator('[data-testid="help"] iframe')
+  await help.locator("h1").waitFor()
+  const r = await help.locator("html").evaluate((h) => ({
+    pics: [...h.querySelectorAll("img")].filter((i) => i.naturalWidth > 0).length,
+    all: h.querySelectorAll("figure").length,
+    dead: [...h.querySelectorAll("nav a")].filter((a) => !h.querySelector(a.getAttribute("href"))).length,
+    left: /\{\{/.test(h.innerHTML.replace(/base64,[^"]+/g, "")),
+    text: h.innerText,
+  }))
+  const version = /const Version = "([^"]+)"/.exec(fs.readFileSync(path.resolve(import.meta.dirname, "../../main.go"), "utf8"))[1]
+  check(r.pics === r.all && r.pics >= 6 && !r.dead && !r.left, `F1 打开，${r.pics} 张图都能显示，目录 ${r.dead ? "有" : "没有"}失效的链接`)
+  check(r.text.includes("版本 " + version + " "), "说明里的版本号和程序一致：" + version)
+  await page.screenshot({ path: path.join(OUT, "49-使用说明.png") })
+  await help.locator("h1").click()
+  await page.keyboard.press("Escape")
+  await page.getByTestId("help").waitFor({ state: "detached" })
+  check(true, "焦点在说明里时按 Esc 也能关闭")
+  await page.getByTestId("about-btn").click()
+  await page.getByTestId("about-help").click()
+  check(await page.getByTestId("help").isVisible(), "从「关于」打开")
+  await page.getByTestId("help-close").click()
+}
+
+lap()
+check(!mine.size, "计划的部分都运行了" + [...mine].join("、"))
 await browser.close()
 console.log(fails ? `\n失败 ${fails} 项` : "\n全部通过")
 process.exit(fails ? 1 : 0)

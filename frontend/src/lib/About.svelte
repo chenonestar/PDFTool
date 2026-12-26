@@ -5,8 +5,9 @@
 
   interface Props {
     onclose: () => void
+    onhelp: () => void
   }
-  let { onclose }: Props = $props()
+  let { onclose, onhelp }: Props = $props()
 
   let info = $state<AboutInfo | null>(null)
   onMount(() => {
@@ -92,6 +93,7 @@
     </ul>
     <p class="note">MuPDF 以 GNU AGPL-3.0 许可发布。本程序仅供个人使用，不对外分发。</p>
     <div class="end">
+      <button onclick={onhelp} data-testid="about-help">使用说明 (F1)</button>
       <button class="primary" onclick={onclose} data-testid="about-close">确定</button>
     </div>
   </div>
@@ -218,6 +220,7 @@
   .end {
     display: flex;
     justify-content: flex-end;
+    gap: 8px;
     margin-top: 14px;
   }
 </style>

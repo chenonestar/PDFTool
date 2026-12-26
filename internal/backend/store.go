@@ -180,7 +180,12 @@ func (s *Store) backup(path string) (string, error) {
 		return "", err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	// 不同文件夹里的同名文件在同一秒保存：加编号，不覆盖前一份备份
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	for i := 2; os.IsExist(err) && i < 1000; i++ {
+		dst = filepath.Join(s.BackupDir(), fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), i, ext))
+		out, err = os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	}
 	if err != nil {
 		return "", err
 	}

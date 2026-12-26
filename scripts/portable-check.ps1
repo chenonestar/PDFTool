@@ -78,6 +78,29 @@ try {
   [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
   $bmp.Save((Join-Path (Resolve-Path $Out) "screen.png"))
 } catch { "截图失败：$_" }
+
+# 网络：程序自己不能有任何对外连接（WebView2 是 Windows 组件，它自己的连接只列出来）
+$procs = @(Get-CimInstance Win32_Process)
+$family = New-Object System.Collections.Generic.List[int]
+$family.Add($p.Id)
+for ($i = 0; $i -lt $family.Count; $i++) { $procs | Where-Object { $_.ParentProcessId -eq $family[$i] } | ForEach-Object { $family.Add([int]$_.ProcessId) } }
+$conns = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $family -contains $_.OwningProcess -and $_.State -ne "Listen" -and $_.RemoteAddress -notmatch "^(127\.|::1$|0\.0\.0\.0$|::$)" })
+$listen = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $family -contains $_.OwningProcess })
+$netOwn = @($conns + $listen | Where-Object { $_.OwningProcess -eq $p.Id })
+$net = @($conns + $listen | ForEach-Object { $id = $_.OwningProcess; "{0} {1} {2}:{3} {4}" -f $id, ($procs | Where-Object { $_.ProcessId -eq $id }).Name, $_.RemoteAddress, $_.RemotePort, $_.State })
+Step "网络连接：程序自己 $($netOwn.Count) 个，全部 $($net.Count) 个"
+
+# 再双击一个 PDF：第二个窗口也要能打开（两个程序共用 data 文件夹）
+$sample2 = Join-Path $work "sample2.pdf"
+Copy-Item -LiteralPath $sample $sample2
+$q = Start-Process -FilePath (Join-Path $work "PDFTool.exe") -ArgumentList "`"$sample2`"" -PassThru -WorkingDirectory $env:SystemDrive\
+$second = $false
+for ($i = 0; $i -lt 30 -and -not $second; $i++) { Start-Sleep 1; $q.Refresh(); $second = (-not $q.HasExited) -and $q.MainWindowTitle -match "sample2" }
+$title2 = $q.MainWindowTitle; $p.Refresh(); $title1 = $p.MainWindowTitle
+[void]$q.CloseMainWindow()
+if (-not $q.WaitForExit(15000)) { & taskkill.exe /PID $q.Id /T /F | Out-Null }
+Step "同时开第二个窗口：$second（$title1 | $title2）"
+
 [void]$p.CloseMainWindow()
 $closed = $p.WaitForExit(15000)
 if (-not $closed) { & taskkill.exe /PID $p.Id /T /F | Out-Null }
@@ -88,6 +111,8 @@ $f2 = Files; $r2 = Reg
 $files = @(Added $f1 $f2); $regs = @(Added $r1 $r2)
 $report = @(
   "程序启动：$started；正常关闭：$closed"
+  "同时开第二个窗口：$second；$title1 | $title2"
+  "网络连接（程序自己 $($netOwn.Count) 个）：", $net
   "空等 $Seconds 秒时系统自己新增：文件 $(@(Added $f0 $f1).Count) 个，注册表 $(@(Added $r0 $r1).Count) 项"
   "", "== 运行期间新增的文件（程序文件夹以外）：$($files.Count) 个", $files
   "", "== 运行期间新增的注册表项：$($regs.Count) 项", $regs
@@ -103,4 +128,20 @@ $report | Select-Object -First 200
 $own = @($files + $regs | Where-Object { $_ -match "pdftool" -and $_ -notmatch "MuiCache|UserAssist|AppCompatFlags|BagMRU|Recent|FeatureUsage|CrashDumps" })
 if (-not $started) { "::warning::程序没有启动成功，便携性检查没有意义"; exit 0 }
 if ($own.Count) { "::error::PDFTool 在程序文件夹以外留下了内容："; $own; exit 1 }
-"合格：没有在程序文件夹以外留下内容"
+if ($netOwn.Count) { "::error::PDFTool 有网络连接："; $net; exit 1 }
+if (-not $second) { "::error::第二个窗口没有打开"; exit 1 }
+
+# 放在不能写入的文件夹里：要说明原因，不能没有反应
+$ro = Join-Path $env:SystemDrive "PDFTool-readonly"
+Remove-Item -Recurse -Force $ro -ErrorAction SilentlyContinue
+New-Item -ItemType Directory $ro | Out-Null
+Copy-Item (Join-Path $work "PDFTool.exe") $ro
+& icacls.exe $ro /deny "$($env:USERNAME):(OI)(CI)(W)" | Out-Null
+$r = Start-Process -FilePath (Join-Path $ro "PDFTool.exe") -PassThru
+$msg = ""
+for ($i = 0; $i -lt 15 -and -not $msg; $i++) { Start-Sleep 1; $r.Refresh(); if ($r.HasExited) { break }; $msg = $r.MainWindowTitle }
+if (-not $r.HasExited) { & taskkill.exe /PID $r.Id /T /F | Out-Null }
+& icacls.exe $ro /remove:d $env:USERNAME | Out-Null
+Step "不能写入的文件夹：窗口标题「$msg」"
+if ($msg -notmatch "无法启动") { "::error::放在不能写入的文件夹里时没有提示"; exit 1 }
+"合格：没有在程序文件夹以外留下内容，没有网络连接，可以同时开两个窗口"

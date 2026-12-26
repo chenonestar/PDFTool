@@ -15,7 +15,9 @@
 | `frontend/src/lib/`、`App.svelte` | 界面 |
 | `testdata/gen_samples.py` | 生成测试样本（输出到 `testdata/samples/`，不入库） |
 | `testdata/gen_bad.py` | 生成损坏文件样本（`testdata/manual/08-损坏文件/`，入库） |
-| `scripts/portable-check.ps1` | 便携性检查：在 Windows 上对比运行前后的 AppData 和注册表（构建时自动运行） |
+| `scripts/portable-check.ps1` | 便携性检查：在 Windows 上对比运行前后的 AppData 和注册表，并检查网络连接、同时开两个窗口、放在不能写入的文件夹时的提示（构建时自动运行） |
+| `docs/使用说明.src.html`、`scripts/gen-help.mjs` | 使用说明的源文件；脚本自动截图并生成 `frontend/public/help.html`（程序里按 F1 打开，构建时复制为 `使用说明.html`）。改了界面、说明或版本号以后要重新生成 |
+| `scripts/licenses.mjs` | 汇总开源组件的许可，生成 `第三方组件许可.txt`（构建时自动运行） |
 | `scripts/startup-bench.ps1` | 启动测速：在构建机上比较冷、热启动用时（改动这个脚本时自动运行） |
 
 ## 构建 Windows 版
@@ -39,7 +41,10 @@ python3 testdata/gen_samples.py                                     # 生成样�
 cd frontend
 npm test            # 断行单元测试
 npm run test:edit   # 引擎端到端：编辑 / 撤销 / 保存 / 重新打开（需先启动 devserver）
-npm run test:e2e    # 浏览器端到端（Playwright）
+npm run test:e2e    # 浏览器端到端（Playwright，自己启动开发服务器；只跑一部分：ONLY=涂黑 npm run test:e2e）
+npm run test:odd    # 特殊字体、特殊写法的小样本：编辑和涂黑
+npm run test:perf   # 大文件速度和内存（单独跑）
+node scripts/stress.ts <文件夹> 4   # 用一批真实 PDF 做压力测试，4 个进程并行
 ```
 
 `go test ./internal/...` 运行后端测试。
@@ -52,6 +57,7 @@ npm run test:e2e    # 浏览器端到端（Playwright）
 | 快捷键 | 功能 |
 | --- | --- |
 | Ctrl+O / Ctrl+S / Ctrl+Shift+S | 打开 / 保存 / 另存为 |
+| F1 | 使用说明 |
 | Ctrl+P | 打印 |
 | Ctrl+W / Ctrl+Tab | 关闭标签 / 切换标签 |
 | Ctrl+F，回车 / Shift+回车 / F3 | 搜索，下一个 / 上一个 |

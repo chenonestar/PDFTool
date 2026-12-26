@@ -60,6 +60,14 @@ jobs:
           echo "VC 运行库：$crt"
           cp "$crt"/msvcp140.dll "$crt"/msvcp140_1.dll "$crt"/vcruntime140.dll "$crt"/vcruntime140_1.dll build/bin/ocr/
           ls -l build/bin build/bin/ocr
+      # 使用说明、开源组件许可，和程序放在一起
+      - shell: bash
+        run: |
+          v=$(sed -n 's/^const Version = "\(.*\)"/\1/p' main.go)
+          grep -q "版本 $v " frontend/public/help.html || { echo "::error::使用说明的版本号不是 $v，请重新运行 scripts/gen-help.mjs"; exit 1; }
+          cp frontend/public/help.html "build/bin/使用说明.html"
+          node scripts/licenses.mjs "build/bin/第三方组件许可.txt"
+          ls -l build/bin
       # 在 Windows 上实际加载 onnxruntime.dll 跑一次模型
       - shell: bash
         run: PDFTOOL_OCR_DIR="$PWD/build/bin/ocr" go test -v ./internal/ocr

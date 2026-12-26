@@ -32,10 +32,15 @@ case $os in
   *) echo "不支持的系统：$os" >&2; exit 1 ;;
 esac
 py=$(command -v python3 || command -v python)
-"$py" - "$tmp/ort.nupkg" "$member" "$dest/$out" <<'PY'
-import shutil, sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as z, z.open(sys.argv[2]) as src, open(sys.argv[3], "wb") as dst:
-    shutil.copyfileobj(src, dst)
+"$py" - "$tmp/ort.nupkg" "$member" "$dest/$out" "$dest" <<'PY'
+import os, shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    with z.open(sys.argv[2]) as src, open(sys.argv[3], "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    # 许可文件跟着一起放
+    for name, to in (("LICENSE", "onnxruntime-LICENSE.txt"), ("ThirdPartyNotices.txt", "onnxruntime-ThirdPartyNotices.txt")):
+        with z.open(name) as src, open(os.path.join(sys.argv[4], to), "wb") as dst:
+            shutil.copyfileobj(src, dst)
 PY
 cp "$here/ocr/keys.txt" "$dest/keys.txt"
 ls -l "$dest"
